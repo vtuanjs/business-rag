@@ -1,0 +1,12 @@
+[tools]
+python = "3.12"
+node = "22"
+ollama = "latest"
+just = "latest"
+"go:github.com/pressly/goose/v3/cmd/goose" = "latest"
+sops = "latest"
+age = "latest"
+
+[env]
+_.python.venv = { path = ".venv", create = true }
+SOPS_AGE_KEY_FILE = "./secrets/age.txt"

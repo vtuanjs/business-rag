@@ -1,0 +1,7 @@
+task: solution
+question: A mother is 4 times as old as her daughter. In 8 years, she will be 3 times as old. How old
+  is the daughter now?
+expected_answer: '16'
+criteria:
+- final_answer_correct
+- steps_complete

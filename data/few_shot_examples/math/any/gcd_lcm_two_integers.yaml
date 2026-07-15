@@ -1,0 +1,17 @@
+key: gcd_lcm_two_integers
+question: Find the GCD and LCM of $12$ and $18$.
+hint_output:
+  hints:
+  - |-
+    Break each number down into its prime factors first — that's the systematic way to find the GCD and LCM instead of guessing.
+  - |-
+    The GCD takes the lowest power of each shared prime factor; the LCM takes the highest power of every prime factor that appears in either number.
+solution_output:
+  overview: |-
+    Factor both numbers into primes, then read the GCD off the shared factors (lowest powers) and the LCM off every factor (highest powers).
+  steps:
+  - 'Prime-factorize both: $12 = 2^2 \cdot 3$ and $18 = 2 \cdot 3^2$.'
+  - 'GCD takes the lowest power of each shared prime: $2^1 \cdot 3^1 = 6$.'
+  - |-
+    LCM takes the highest power of each prime appearing in either: $2^2 \cdot 3^2 = 36$.
+  final_answer: $\gcd = 6$, $\mathrm{lcm} = 36$

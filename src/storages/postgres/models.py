@@ -1,0 +1,927 @@
+"""Persisted tables. SQLModel classes double as the Pydantic schema that
+would otherwise be hand-written for these, per the "everything crossing a
+boundary is a typed model" style rule.
+"""
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from enum import StrEnum
+
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import JSON, Column, Index, String, UniqueConstraint
+from sqlalchemy.dialects import postgresql
+from sqlmodel import Field, SQLModel
+
+from pkg.utils import naive_utcnow, uuid7
+
+# The escalation audit trail's default `source` — the product/app that
+# raised the escalation. A plain string (not an enum) since new sources are
+# expected as the platform grows; only the current default is named here.
+DEFAULT_ESCALATION_SOURCE = "ai_tutor"
+
+# Default page size for the escalation-backlog CLI (`just list-escalations`);
+# the `/admin` API has its own separate default (`admin.DEFAULT_ESCALATION_LIST_LIMIT`).
+DEFAULT_PENDING_ESCALATION_LIMIT = 50
+
+
+class UserType(StrEnum):
+    """Account role. `ADMIN` unlocks the `/admin` escalation-review surface
+    (`api.admin`, gated by `auth.get_current_admin`); everyone else
+    is a plain `USER`. New registrations default to `USER` — an admin is
+    seeded, not self-promoted (see `db/seed/`)."""
+
+    USER = "USER"
+    ADMIN = "ADMIN"
+
+
+class EscalationStatus(StrEnum):
+    """Review lifecycle of a `ToolEscalation` row, moved forward by an admin
+    in `/admin` as a developer builds the real tool that would cover the
+    escalated question: newly recorded → being worked on → in QA → shipped
+    (`DONE`), or triaged as not worth a tool (`SKIPPED`). Both terminal
+    states (`DONE`/`SKIPPED`) also retire the row's cached answer: a semantic
+    cache entry linked to a `DONE`/`SKIPPED` escalation is no longer served
+    (`PostgresSemanticCacheStore.find_similar`), so the stale
+    fallback-reasoning answer stops being reused the moment it's resolved —
+    `DONE` because a real tool now covers it, `SKIPPED` because an admin has
+    judged the cached answer not trustworthy enough to keep serving."""
+
+    NEW = "NEW"
+    IN_PROGRESS = "IN_PROGRESS"
+    QA = "QA"
+    DONE = "DONE"
+    SKIPPED = "SKIPPED"
+
+
+# all-MiniLM-L6-v2's output dimension (ai_gateway.embeddings' default
+# embedding model) — pgvector's `vector` column type is fixed-dimension, so
+# this must match whatever model Settings.embedding_model_chain resolves to.
+EMBEDDING_DIM = 384
+
+# `SemanticCacheEntry.embedding`'s column type: a pgvector `vector(EMBEDDING_DIM)`
+# on Postgres — enabling `PostgresSemanticCacheStore.find_similar` to run its
+# cosine-distance comparison in SQL instead of pulling rows into Python —
+# falling back to plain JSON on any other dialect. `with_variant` (not a
+# `TypeDecorator`) is required here: pgvector's `cosine_distance`/etc. are
+# defined on `Vector`'s comparator, and only `with_variant` preserves a
+# type's own comparator for query construction while swapping the
+# dialect-level column type — a `TypeDecorator` would use its own generic
+# comparator instead and lose `cosine_distance`. SQLite (the in-memory
+# engine `tests/conftest.py` uses for every Postgres-backed test per this
+# project's testing rule) has no pgvector extension, so tests exercise the
+# JSON fallback path instead.
+EmbeddingType = Vector(EMBEDDING_DIM).with_variant(JSON(), "sqlite")
+
+# `AiTool.tool_metadata`'s column type: JSONB on Postgres (so a GIN index can
+# accelerate the tenant/grade/role `WHERE` filters the 2-layer tool router
+# will eventually push down — see `AiTool`), falling back to plain JSON on
+# any other dialect (the in-memory SQLite test engine). Base type is JSON so
+# SQLite keeps working; `with_variant` swaps in JSONB only on Postgres.
+MetadataType = JSON().with_variant(postgresql.JSONB(), "postgresql")
+
+
+class User(SQLModel, table=True):
+    __tablename__ = "users"
+
+    id: int | None = Field(default=None, primary_key=True)
+    email: str = Field(unique=True, index=True)
+    password: str
+    is_active: bool = True
+    # Stored as a plain string column (not a native Postgres enum): keeps the
+    # in-memory SQLite test engine happy and lets the role vocabulary grow
+    # without an enum-type migration; pydantic re-validates it into UserType.
+    type: UserType = Field(
+        default=UserType.USER,
+        sa_column=Column(String, nullable=False, server_default=UserType.USER.value),
+    )
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class ChatThreadOwner(SQLModel, table=True):
+    """Maps a LangGraph chat `thread_id` to the user who started it, so
+    `/tutor/chat/*` can scope listing/reading to the caller — the
+    checkpointer itself has no notion of ownership. The sidebar's ordering
+    is a real `ORDER BY pinned_at DESC NULLS LAST, created_at DESC
+    LIMIT/OFFSET` SQL query (`PostgresChatThreadStore.list_owners_for_user`)
+    rather than sorting in application code: pinned threads (`pinned_at` set
+    via `set_pinned`) float to the top, most-recently-pinned first, then
+    everything else newest-created first."""
+
+    __tablename__ = "chat_thread_owners"
+
+    thread_id: str = Field(primary_key=True)
+    user_id: int = Field(foreign_key="users.id", index=True)
+    created_at: datetime = Field(default_factory=naive_utcnow, index=True)
+    pinned_at: datetime | None = Field(default=None, index=True)
+    custom_title: str | None = Field(default=None)
+
+
+class RefreshToken(SQLModel, table=True):
+    """Tracks the currently-valid refresh token issued to a user. The token
+    itself is a signed JWT (verified without a DB lookup); this row only
+    tracks its `jti` so a presented token can be checked for revocation and
+    rotated in place on `/auth/refresh` — one live row per issuance, not an
+    audit trail of every past token."""
+
+    __tablename__ = "refresh_tokens"
+
+    id: int | None = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="users.id", index=True)
+    jti: str = Field(index=True)
+    expires_at: datetime
+    revoked_at: datetime | None = None
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class UploadedFile(SQLModel, table=True):
+    """Ownership metadata for a blob in the `ObjectStore` (RustFS today).
+    The bytes themselves never touch Postgres — only who uploaded which
+    object key, so `GET /files/{key}` can scope access to the
+    uploader."""
+
+    __tablename__ = "uploaded_files"
+
+    id: int | None = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="users.id", index=True)
+    object_key: str = Field(unique=True, index=True)
+    content_type: str
+    size_bytes: int
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class ToolEscalation(SQLModel, table=True):
+    """Audit trail of escalation-tool-domain invocations — a computational
+    question none of the domain tool domains could answer with their own
+    tools, and the stronger-model, thinking-mode answer generated instead
+    (`tools.escalation`). Pure record-keeping, no similarity search
+    of its own: reuse of a semantically similar prior answer is a separate
+    concern, handled by `SemanticCacheEntry`/`PostgresSemanticCacheStore`
+    below (a row here and a row there both stem from the same escalation
+    call, linked only loosely via `SemanticCacheEntry.source_ref` — see that
+    model's docstring for why they aren't the same table). `reply_schema`/
+    `reply_payload` store the generated reply generically (the output
+    model's class name + its `model_dump(mode="json")`) so this table
+    doesn't need to import the tutor-domain packages' types. `tool_domain` scopes
+    listing (today always `"escalation"`, but any caller-chosen namespace
+    works). Reviewed later to decide whether a recurring gap deserves a real
+    tool — `promoted_at` marks that decision, so `WHERE promoted_at IS NULL`
+    finds the backlog. `reply_payload`/`model_chain` are plain `JSON`
+    columns (not Postgres `ARRAY`/native JSONB quirks) so this table also
+    works against the in-memory SQLite engine `tests/conftest.py` uses for
+    every other Postgres-backed test.
+
+    Admin-review fields (managed from `/admin`, `api.admin`):
+    `source` is the product/app that raised the escalation (default
+    `ai_tutor`); `name` is a human label an admin gives a triaged row
+    (unique, nullable until set); `status` is the review lifecycle
+    (`EscalationStatus`). All three are plain string columns for the same
+    SQLite-friendliness reason as `User.type`."""
+
+    __tablename__ = "tool_escalations"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    tool_domain: str = Field(index=True)
+    source: str = Field(
+        default=DEFAULT_ESCALATION_SOURCE,
+        sa_column=Column(
+            String, nullable=False, index=True, server_default=DEFAULT_ESCALATION_SOURCE
+        ),
+    )
+    name: str | None = Field(default=None, sa_column=Column(String, nullable=True, unique=True))
+    status: EscalationStatus = Field(
+        default=EscalationStatus.NEW,
+        sa_column=Column(
+            String, nullable=False, index=True, server_default=EscalationStatus.NEW.value
+        ),
+    )
+    question: str
+    model_chain: list[str] = Field(sa_column=Column(JSON, nullable=False))
+    thinking_budget_tokens: int
+    reply_schema: str
+    reply_payload: dict = Field(sa_column=Column(JSON, nullable=False))
+    thread_id: str | None = Field(default=None)
+    user_id: int | None = Field(default=None)
+    request_id: str | None = Field(default=None)
+    created_at: datetime = Field(default_factory=naive_utcnow, index=True)
+    promoted_at: datetime | None = Field(default=None)
+
+
+class SemanticCacheEntry(SQLModel, table=True):
+    """Backend row for `ai_gateway.cache.SemanticCache` — a generic
+    embedding-similarity reply cache, deliberately its own table rather than
+    reusing `ToolEscalation`. The two look similar (both pair an embedding
+    with a cached reply) but serve different lifecycles: `ToolEscalation` is
+    an audit trail meant to record *every* escalation invocation for later
+    review, while this table is a pure cost-saving cache that a hit reads
+    from without generating a new audit event. Sharing one table conflated
+    them — a repeat question became a cache hit and silently stopped
+    appearing in the audit trail at all, undercounting exactly the
+    "recurring gap" signal `promoted_at`'s review workflow depends on.
+    `namespace` is the output schema's class name (mirrors `ToolEscalation.
+    reply_schema`), scoping lookups so different structured-output types
+    sharing this table never collide. `source_ref` is an opaque, optional
+    caller-supplied id (e.g. a `ToolEscalation.id`) with no meaning to this
+    table itself — `PostgresSemanticCacheStore.delete_by_ref` lets a caller
+    invalidate every cache row tied to that ref, which is how promoting an
+    escalation (`ToolEscalation.promoted_at`) stops a stale cached answer
+    from being served: `tools.escalation.admin`'s promote command
+    invalidates by the escalation's own id."""
+
+    __tablename__ = "semantic_cache_entries"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    namespace: str = Field(index=True)
+    payload: dict = Field(sa_column=Column(JSON, nullable=False))
+    embedding: list[float] | None = Field(
+        default=None, sa_column=Column(EmbeddingType, nullable=True)
+    )
+    # The turn-scoped question this entry was embedded/matched against (see
+    # `pkg.utils.current_turn_question`) — stored so a cache hit can tell the
+    # caller *which* prior question it's reusing an answer for, and so
+    # `/admin`'s Semantic Cache browser doesn't have to decode `payload` to
+    # show what was asked.
+    question: str | None = Field(default=None)
+    source_ref: str | None = Field(default=None, index=True)
+    created_at: datetime = Field(default_factory=naive_utcnow, index=True)
+
+
+class AiTool(SQLModel, table=True):
+    """Layer-2 tool catalog for the 2-layer routing architecture: the
+    discovery metadata of every model-invokable raw tool, one row per tool,
+    so tool *selection* can be a `domain_id`-filtered, embedding-ranked SQL
+    query instead of binding every tool's schema into the prompt. Only
+    *routing* metadata lives here — `schema_json` (the function-calling arg
+    schema, for reference/debugging), `description` (what the tool is for),
+    `domain_id` (the `ToolDomain` slug the Layer-1 router classifies into).
+    Ranking is done over `AiToolExemplar`, not a parent-row embedding, so this
+    table carries no embedding column. Execution never touches this table: a
+    retrieved `name` is resolved back to the actual in-code `@tool` callable
+    via `tools.TOOL_REGISTRY`, since a Python callable can't be
+    persisted — the catalog is a discovery index over the code, kept in sync
+    by `tools.catalog.sync_tool_catalog` (`just sync-tools`).
+
+    `tool_metadata` (JSONB on Postgres) is reserved for the deferred
+    multi-tenant ACL layer — tenant/grade/role properties the retriever will
+    filter on at the SQL `WHERE` before ranking (spec §4); empty `{}` today,
+    so no filtering happens yet. `domain_id`/`name` are plain string columns
+    (not native enums) for the same SQLite-friendliness reason as
+    `User.type`; `name` is unique — it *is* the registry key.
+
+    `enabled` is a separate, admin-owned on/off switch (`PATCH
+    /admin/tools/{name}`) — a deploy kill-switch for a tool that's flaky or
+    not yet safe in production, independent of the deferred ACL layer above.
+    `Layer2CatalogStore.retrieve` filters it out at the SQL `WHERE`, same
+    spot `metadata_filter` will eventually join in. `sync_tool_catalog`
+    never writes this field, so a re-sync can't silently re-enable a tool an
+    admin turned off."""
+
+    __tablename__ = "ai_tools"
+    # GIN over `tool_metadata` (JSONB) for the deferred ACL filter. Declared
+    # here so SQLModel.metadata is the source of truth Alembic autogenerate
+    # diffs against — otherwise it reflects it from the DB, finds no match, and
+    # proposes dropping it on every run. `postgresql_*` kwargs are dropped on
+    # the SQLite test dialect, degrading to a plain (harmless) index.
+    __table_args__ = (Index("ix_ai_tools_metadata", "tool_metadata", postgresql_using="gin"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = Field(unique=True, index=True)
+    domain_id: str = Field(index=True)
+    description: str
+    # DB column is `schema_json`; the Python attribute is `tool_schema` to
+    # avoid shadowing SQLModel/pydantic's own deprecated `schema_json` method.
+    tool_schema: dict = Field(sa_column=Column("schema_json", JSON, nullable=False))
+    tool_metadata: dict = Field(
+        default_factory=dict, sa_column=Column("tool_metadata", MetadataType, nullable=False)
+    )
+    # Content hash of everything last synced+embedded for this tool (see
+    # `tools.catalog.tool_content_hash`). `sync_tool_catalog` skips
+    # re-embedding this tool when it equals the current in-code hash, so an
+    # unchanged deploy does no embedding work — independently of its sibling
+    # tools and its domain. Default "" so a brand-new row never matches a real
+    # hash and gets its first sync.
+    content_hash: str = Field(default="")
+    enabled: bool = Field(default=True, index=True)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class AiToolDomain(SQLModel, table=True):
+    """Layer-1 domain catalog for the 2-layer routing architecture: one row
+    per `ToolDomain` (the routing taxonomy — "math", "physics", ...), each
+    with a `description` (the same text `tools.
+    TOOL_DOMAIN_DESCRIPTIONS` uses), so classifying a query into a domain can
+    start as an `id IN (...)`-filtered, embedding-ranked SQL query over
+    `AiToolDomainExemplar` — narrowing to a handful of candidates — before
+    `modules.router.RouterModule` (an LLM call) confirms one of them.
+    Unlike `AiTool`, there's no `schema_json`/`tool_metadata`: a domain isn't a
+    callable tool, just a taxonomy entry whose exemplars are embed-searched
+    over. Kept in sync by `tools.catalog.sync_tool_catalog` (`just
+    sync-tools`), same as `AiTool`."""
+
+    __tablename__ = "ai_tool_domains"
+
+    # The `ToolDomain` slug ("math", "physics", ...) is the natural primary key —
+    # no surrogate id, so the `domain_id` on `AiTool`/`AiToolExemplar`/
+    # `AiToolDomainExemplar` references this `id` directly.
+    id: str = Field(primary_key=True)
+    description: str
+    # Content hash of this domain's domain-level content last synced+embedded —
+    # its description + domain exemplars only, NOT its tools (each `AiTool`
+    # carries its own `content_hash` and is skipped independently). See
+    # `tools.catalog.domain_content_hash`. `sync_tool_catalog` skips
+    # re-embedding this domain's exemplars when it equals the current in-code
+    # hash, so an unchanged deploy does no embedding work. Default "" so a
+    # brand-new row never matches a real hash and gets its first sync.
+    catalog_hash: str = Field(default="")
+    # Admin-owned kill-switch (`PATCH /admin/tool-domains/{domain_id}`), same
+    # shape as `AiTool.enabled` — disabling a domain removes it from Layer 1a
+    # candidates entirely, so every query in that domain falls through to
+    # escalation_tools_agent. Never written by `sync_tool_catalog`.
+    enabled: bool = Field(default=True, index=True)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class AiToolDomainExemplar(SQLModel, table=True):
+    """Layer-1a retrieval index: concrete example queries for a `ToolDomain`,
+    many rows per domain, each embedded on its own. Exists because a short/
+    low-signal query (e.g. "2313 x 3333 = ?") matches a *description* vector
+    ("math: solve equations, ...") only at noise level — query↔query
+    similarity is far stronger than query↔abstract-description — so a domain
+    is ranked by the MAX similarity across its exemplars — the domain has no
+    single description-level embedding of its own. Kept separate from
+    `AiTool*Exemplar` (rather than deriving domain rank from tool exemplars) so
+    a domain's identity is embedded once, as a small curated set representing
+    the domain's breadth, independent of how many tools it holds — the set
+    doesn't grow with tool count. Populated by
+    `tools.catalog.sync_tool_catalog` (`just sync-tools`); `embedding`
+    nullable and skipped-if-null on retrieve, same best-effort rule as
+    `PostgresSemanticCacheStore`."""
+
+    __tablename__ = "ai_tool_domain_exemplars"
+    # pgvector HNSW over `embedding` (cosine) for Layer-1a exemplar retrieval —
+    # see AiTool.__table_args__ for why it's declared on the model.
+    __table_args__ = (
+        Index(
+            "ix_ai_tool_domain_exemplars_embedding",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    domain_id: str = Field(index=True)
+    exemplar_text: str
+    embedding: list[float] | None = Field(
+        default=None, sa_column=Column(EmbeddingType, nullable=True)
+    )
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class AiToolExemplar(SQLModel, table=True):
+    """Layer-2 retrieval index: concrete example queries for a single raw
+    tool, many rows per tool, each embedded on its own — the tool-level
+    counterpart of `AiToolDomainExemplar`, for the same query↔exemplar-beats-
+    query↔description reason. A tool is ranked within its confirmed domain by
+    the MAX similarity across its exemplars — the tool has no single
+    description-level embedding of its own. `domain_id` is denormalized from
+    the tool's `AiTool.domain_id` so Layer 2 can filter to one domain without
+    joining `ai_tools`. Populated by
+    `tools.catalog.sync_tool_catalog`; `embedding` nullable and
+    skipped-if-null on retrieve, same best-effort rule as
+    `PostgresSemanticCacheStore`."""
+
+    __tablename__ = "ai_tool_exemplars"
+    # pgvector HNSW over `embedding` (cosine) for Layer-2 exemplar retrieval —
+    # see AiTool.__table_args__ for why it's declared on the model.
+    __table_args__ = (
+        Index(
+            "ix_ai_tool_exemplars_embedding",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    tool_name: str = Field(index=True)
+    domain_id: str = Field(index=True)
+    exemplar_text: str
+    embedding: list[float] | None = Field(
+        default=None, sa_column=Column(EmbeddingType, nullable=True)
+    )
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class ExampleOutputField(StrEnum):
+    """Which output column of `FewShotExample` a caller wants to retrieve
+    against — a question row may have either, both, or (in a future Chat
+    caller) neither yet. A fixed vocabulary referenced by both
+    `storages.interface.FewShotExampleStore` and
+    `examples.retriever.ExampleRetriever`, so it's an enum rather
+    than a raw `"hint_output"`/`"solution_output"` string repeated at both
+    call sites."""
+
+    HINT = "hint_output"
+    SOLUTION = "solution_output"
+
+
+class FewShotExample(SQLModel, table=True):
+    """Curated worked example for dynamic few-shot prompt injection: one row
+    per question, embedded on `question` — same embed-authored-content-then-
+    retrieve pattern as the 2-layer tool router's catalogs (`AiTool`/
+    `AiToolExemplar`), applied to few-shot examples instead of tool
+    selection. `DEFAULT_HINT_PROMPT`/`DEFAULT_SOLUTION_PROMPT` carry no
+    examples of their own — this table is the sole source, so keeping it
+    synced (`just sync-examples`) and covering every domain matters more
+    than it would if this were merely supplementary.
+
+    One row per question, not per task: `hint_output`/`solution_output` are
+    independent nullable JSON payloads (`HintOutput`/`SolutionOutput.
+    model_dump()`) — a question may have either or both, so a caller
+    retrieves whichever column it needs (`examples.retriever`
+    filters to rows where that column is non-null) rather than the table
+    having a `task` discriminator and one row per task duplicating the same
+    question. This also means a future caller (e.g. Chat, once its own
+    reply is structured) can retrieve from this same table and ground on
+    `solution_output` with no schema change here.
+
+    `key` is the in-code identifier from `examples.bank`, unique
+    table-wide, so a sync can upsert/prune by identity rather than by
+    content. Kept in sync by `examples.catalog.sync_examples`
+    (`just sync-examples`), the same ops-step shape as `just sync-tools`.
+    `embedding` nullable and skipped-if-null on retrieve, same best-effort
+    rule as `PostgresSemanticCacheStore`/`AiToolExemplar`."""
+
+    __tablename__ = "few_shot_examples"
+    __table_args__ = (
+        Index(
+            "ix_few_shot_examples_embedding",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    key: str = Field(unique=True, index=True)
+    question: str
+    # Denormalized from `ExampleSpec.domain`/`.grade`/`.school` so `retrieve`
+    # can filter before ranking instead of scanning the whole bank. Plain
+    # string columns, same as `AiTool.domain_id` — the tutor-domain
+    # `ToolDomain` enum and `examples.grades.GRADES` chain both live above
+    # this layer, never imported here. `grade`'s ordering (an example
+    # authored for a lower grade is usable for a higher-grade student,
+    # never the reverse) is resolved by the caller (`ExampleRetriever`)
+    # into an explicit `grade_in` list before it reaches `retrieve` — this
+    # column has no ordering of its own.
+    domain_id: str | None = Field(default=None, index=True)
+    grade: str | None = Field(default=None, index=True)
+    school: str | None = Field(default=None, index=True)
+    # `none_as_null=True`: SQLAlchemy's JSON type otherwise persists a Python
+    # `None` as the JSON literal `null` (a non-NULL value at the SQL level),
+    # not SQL `NULL` — which would make `retrieve`'s `column.is_not(None)`
+    # filter a no-op and leak a question with no hint example into HINT
+    # retrieval (and vice versa for SOLUTION).
+    hint_output: dict | None = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True), nullable=True)
+    )
+    solution_output: dict | None = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True), nullable=True)
+    )
+    embedding: list[float] | None = Field(
+        default=None, sa_column=Column(EmbeddingType, nullable=True)
+    )
+    content_hash: str = Field(default="")
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class TraceSessionKind(StrEnum):
+    """What produced a trace session — a live tutor request (one per graph
+    invocation: chat/hint/solution) or an admin-triggered eval run. Grouping
+    every span/score under a session is what lets `/admin` show one logical
+    interaction instead of a flat stream of gateway calls (see
+    `docs/tracing-in-admin.md` / ADR 0008)."""
+
+    CHAT = "CHAT"
+    HINT = "HINT"
+    SOLUTION = "SOLUTION"
+    EVAL = "EVAL"
+
+
+class SpanKind(StrEnum):
+    """The layer a `TraceSpan` was emitted from. `MODEL_ATTEMPT` carries the
+    `ai_gateway.tracing.CallEvent` fields (one provider attempt);
+    `GATEWAY_CALL` is the enclosing `AIGateway.chat`/`stream` orchestration;
+    `FLOW_METHOD` a `TutorFlow`/orchestration step with no more specific kind
+    below (e.g. `evals.runner`'s whole-case span); `TOOL` a bounded tool-loop
+    execution;
+    `KV_CACHE_HIT` a reply served from `AIGateway.chat`'s exact-match Redis
+    cache (`ai_gateway.cache.KVCache`) without a model attempt;
+    `SEMANTIC_CACHE_HIT` a reply served from the escalation embedding-
+    similarity cache (`ai_gateway.cache.SemanticCache`) instead of a fresh
+    `EscalationModule` call; `AI_TOOL_DOMAIN_EXEMPLARS` the tool router's
+    Layer 1a embedding-ranked vector lookup over `AiToolDomainExemplar`
+    (`ToolRouter._retrieve_domain_candidates`) that narrows the query to
+    candidate `ToolDomain`s; `AI_TOOL_EXEMPLARS` the router's Layer 2
+    embedding-ranked vector lookup over `AiToolExemplar`
+    (`ToolRouter._retrieve`) that ranks tools within the confirmed domain;
+    `FEW_SHOT_EXEMPLARS` the few-shot example bank's embedding-ranked vector
+    lookup over `FewShotExample` (`ExampleRetriever.retrieve`).
+
+    The remaining members replace the old catch-all `FLOW_METHOD` with one
+    kind per `TutorFlow`/orchestration step, so the `/admin` waterfall reads
+    as "what kind of work" instead of every step showing the same generic
+    label: `CHAT`/`HINT`/`SOLUTION` are `TutorFlow.chat_reply`/
+    `.generate_hints`/`.generate_solution`; `ROUTING` is
+    `ToolRouter.select_tools` (both routing layers, bounding the
+    `AI_TOOL_DOMAIN_EXEMPLARS`/`AI_TOOL_EXEMPLARS` spans nested under it);
+    `SUMMARY` is `agents.memory.condense_history`; `ESCALATION` is
+    `EscalationAgent.run` (bounding a `SEMANTIC_CACHE_HIT` span on a cache
+    hit); `JUDGE` is one `JudgeModule` scoring call in `evals.runner`."""
+
+    GATEWAY_CALL = "GATEWAY_CALL"
+    MODEL_ATTEMPT = "MODEL_ATTEMPT"
+    FLOW_METHOD = "FLOW_METHOD"
+    TOOL = "TOOL"
+    KV_CACHE_HIT = "KV_CACHE_HIT"
+    SEMANTIC_CACHE_HIT = "SEMANTIC_CACHE_HIT"
+    AI_TOOL_DOMAIN_EXEMPLARS = "AI_TOOL_DOMAIN_EXEMPLARS"
+    AI_TOOL_EXEMPLARS = "AI_TOOL_EXEMPLARS"
+    FEW_SHOT_EXEMPLARS = "FEW_SHOT_EXEMPLARS"
+    CHAT = "CHAT"
+    HINT = "HINT"
+    SOLUTION = "SOLUTION"
+    ROUTING = "ROUTING"
+    SUMMARY = "SUMMARY"
+    ESCALATION = "ESCALATION"
+    JUDGE = "JUDGE"
+
+
+class ScoreType(StrEnum):
+    """Value shape of a `TraceScore` — mirrors the data types
+    `score_current_trace` already emits (NUMERIC cost/latency, CATEGORICAL
+    router-degraded cause, BOOLEAN pass/fail)."""
+
+    NUMERIC = "NUMERIC"
+    CATEGORICAL = "CATEGORICAL"
+    BOOLEAN = "BOOLEAN"
+
+
+class TraceSession(SQLModel, table=True):
+    """One logical interaction — the root every `TraceSpan`/`TraceScore` hangs
+    off. Replaces a Langfuse *trace* with a row in our own Postgres so `/admin`
+    can browse and join it against the rest of the operational data (ADR 0008).
+    Seeded from the request/thread/user context already propagated by
+    `middlewares` + `pkg.logging_utils`, so a session links back to the request
+    that produced it. Roll-up columns are denormalized on session end so the
+    list view needn't aggregate child spans. Plain string enum + no vector
+    columns, same SQLite-friendliness as `ToolEscalation`."""
+
+    __tablename__ = "trace_sessions"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    kind: TraceSessionKind = Field(sa_column=Column(String, nullable=False, index=True))
+    user_id: int | None = Field(default=None, index=True)
+    thread_id: str | None = Field(default=None, index=True)
+    request_id: str | None = Field(default=None, index=True)
+    # Set only when `kind == EVAL`, linking the session to the `EvalRun` whose
+    # case produced it (so an eval result drills down to its own trace).
+    eval_run_id: str | None = Field(default=None, index=True)
+    total_cost_usd: float | None = Field(default=None)
+    total_tokens: int | None = Field(default=None)
+    span_count: int = Field(default=0)
+    started_at: datetime = Field(default_factory=naive_utcnow, index=True)
+    ended_at: datetime | None = Field(default=None)
+    # Set by the archiver (`observability/archive.py`, ADR 0010) once every
+    # `trace_spans`/`trace_scores` row for this session's day has been
+    # exported+verified in RustFS and its source partition dropped — lets
+    # `/admin`'s session detail show an archive pointer instead of querying
+    # spans/scores that no longer exist.
+    archived_at: datetime | None = Field(default=None, index=True)
+    archive_key: str | None = Field(default=None)
+
+
+class TraceSpan(SQLModel, table=True):
+    """One span within a `TraceSession`. Carries the
+    `ai_gateway.tracing.CallEvent` fields directly for `MODEL_ATTEMPT` spans.
+    `error` is PII-redacted before it's written, the same stance
+    `ai_gateway.tracing.LoggingTracer` holds — no raw prompt/completion text
+    ever lands here. `attributes` is a free-form JSON bag for span-kind-specific
+    detail (tool name, cache key shape, ...).
+
+    `id`/`parent_id` are OTel's own span-id space (16 hex chars,
+    `f"{span_id:016x}"`, set by `_span_to_row` — not `pkg.utils.uuid7()`,
+    deliberately: reusing the id OTel already assigned the span means a
+    child's `parent_id` resolves directly against its parent row's `id`, no
+    second join key needed to reconstruct the parent/child tree within one
+    session (`/admin`'s trace waterfall).
+
+    Native-partitioned by day on `started_at` (ADR 0010, `pg_partman`) —
+    Postgres requires the partition key in the primary key, hence the
+    composite `(id, started_at)` PK rather than bare `id`. Collision risk is
+    unchanged in practice: `id` is already OTel's random 64-bit span id."""
+
+    __tablename__ = "trace_spans"
+
+    id: str = Field(primary_key=True)
+    session_id: str = Field(foreign_key="trace_sessions.id", index=True)
+    parent_id: str | None = Field(default=None, index=True)
+    name: str
+    kind: SpanKind = Field(sa_column=Column(String, nullable=False, index=True))
+    model_id: str | None = Field(default=None)
+    provider: str | None = Field(default=None)
+    outcome: str | None = Field(default=None)  # success | failure | skipped_circuit_open
+    input_tokens: int | None = Field(default=None)
+    output_tokens: int | None = Field(default=None)
+    cost_usd: float | None = Field(default=None)
+    ttft_ms: float | None = Field(default=None)
+    duration_ms: float | None = Field(default=None)
+    error: str | None = Field(default=None)
+    attributes: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    started_at: datetime = Field(default_factory=naive_utcnow, primary_key=True, index=True)
+
+
+class TraceScore(SQLModel, table=True):
+    """A deterministic or judge score attached to a session (optionally a
+    specific span) — the sink for what `score_current_trace` emits today
+    (`cost_usd`, `tool_compliance`, `router_degraded`) plus every eval
+    `Criterion` result, now queryable in our own DB rather than only in
+    Langfuse. `value_num` xor `value_str` per `data_type`.
+
+    Native-partitioned by day on `created_at` (ADR 0010, `pg_partman`),
+    same composite-PK rationale as `TraceSpan`."""
+
+    __tablename__ = "trace_scores"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    session_id: str = Field(foreign_key="trace_sessions.id", index=True)
+    span_id: str | None = Field(default=None, index=True)
+    name: str = Field(index=True)
+    data_type: ScoreType = Field(sa_column=Column(String, nullable=False))
+    value_num: float | None = Field(default=None)
+    value_str: str | None = Field(default=None)
+    comment: str | None = Field(default=None)
+    created_at: datetime = Field(default_factory=naive_utcnow, primary_key=True, index=True)
+
+
+class JobCheckpoint(SQLModel, table=True):
+    """One row per `(name, run_date)` — a durable, queryable claim +
+    completion marker for a self-scheduled job's daily run (e.g.
+    `observability.scheduler`'s trace-archive job, `name="archive_trace"`,
+    ADR 0010), so it doesn't need its own bespoke persistence and multiple
+    processes/replicas racing to run the same day's job can't both succeed
+    at once: inserting the row *is* the atomic claim — a unique-constraint
+    violation on a concurrent insert for the same `(name, run_date)` means
+    someone else already claimed it
+    (`storages.postgres.store.PostgresJobCheckpointStore.claim_daily_run`).
+
+    Two-phase (`claimed_at` set immediately, `completed_at` only once the
+    job actually finishes) rather than one timestamp so a crash mid-run
+    doesn't strand the day unretried until tomorrow: a claim whose
+    `completed_at` is still `NULL` after `claim_daily_run`'s staleness
+    window is treated as orphaned and can be re-claimed (stolen) by the
+    next caller to check, self-instance or otherwise. The composite PK also
+    means every past run stays as a row, a free audit trail."""
+
+    # Not "checkpoints" — LangGraph's own `AsyncPostgresSaver` already owns
+    # a table by that name in this DB (chat_graph's thread state), and this
+    # is a distinct, unrelated concept.
+    __tablename__ = "job_checkpoints"
+
+    name: str = Field(primary_key=True)
+    run_date: date = Field(primary_key=True)
+    claimed_at: datetime = Field(default_factory=naive_utcnow)
+    completed_at: datetime | None = Field(default=None)
+
+
+class DailyStat(SQLModel, table=True):
+    """One denormalized rollup row per UTC day, computed by
+    `observability.daily_stats` (mirrors the trace-archive job's
+    two-phase-claim shape, ADR 0010) from `trace_spans`/`trace_sessions`/
+    `chat_thread_owners` once that day is fully over — so a dashboard reads
+    one row instead of re-aggregating potentially-archived trace partitions.
+    `date` is `YYYYMMDD` (not a native `date` column) since nothing here
+    ever needs range comparisons on it — every query is by exact day, and
+    the archiver's own partition-day encoding (`trace_spans_p<YYYYMMDD>`)
+    uses the same string shape. `models` is a JSON list of per-
+    `"provider:model"` breakdowns (`{"id", "provider", "model",
+    "input_tokens", "output_tokens", "cost_usd", "success_calls",
+    "error_calls"}` — the latter two counting `MODEL_ATTEMPT` spans by
+    `TraceSpan.outcome`) — no separate table since it's small and always
+    read as a unit with its parent day."""
+
+    __tablename__ = "daily_stats"
+
+    date: str = Field(primary_key=True)
+    total_input_tokens: int = Field(default=0)
+    total_output_tokens: int = Field(default=0)
+    total_cost_usd: float = Field(default=0.0)
+    total_threads_created: int = Field(default=0)
+    total_sessions_created: int = Field(default=0)
+    models: list[dict] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class SyncedPrompt(SQLModel, table=True):
+    """A named system prompt, synced from source (`data/prompts/*.yaml`,
+    via `prompts.loader.all_prompts`) by `just sync-prompts`. The YAML file
+    stays the runtime source of truth (`prompts.loader.load_prompt`) — this
+    row only lets a future admin dashboard browse/version the catalog
+    without reading the repo. `content_hash` drives incremental re-sync,
+    same shape as `EvalSuite`/`FewShotExample`, minus any embedding column
+    (prompts aren't retrieved by similarity)."""
+
+    __tablename__ = "prompts"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    name: str = Field(unique=True, index=True)
+    description: str = Field(default="")
+    prompt: str
+    content_hash: str = Field(default="")
+    synced_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class SyncedPromptVersion(SQLModel, table=True):
+    """A superseded snapshot of a `SyncedPrompt` row, captured the moment a
+    content-changing `just sync-prompts` is about to overwrite it — the
+    live YAML file (`data/prompts/*.yaml`) only ever holds the *current*
+    text, so this is the only place a prior version survives. One row per
+    replaced version; `/admin`'s prompt detail view lists these newest
+    first by `archived_at`."""
+
+    __tablename__ = "prompt_versions"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    prompt_name: str = Field(index=True)
+    description: str = Field(default="")
+    prompt: str
+    content_hash: str = Field(default="")
+    synced_at: datetime
+    archived_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class SyncedCriterion(SQLModel, table=True):
+    """A named eval criterion, synced from source (`evals.runner.Criterion`
+    + `JUDGE_RUBRICS`/`CODE_CRITERION_DESCRIPTIONS`/`CRITERION_THRESHOLDS`)
+    by `just sync-criteria`. Code stays the runtime source of truth (a
+    criterion still only actually scores through `CODE_CRITERIA`/
+    `JUDGE_RUBRICS`) — this row lets `/admin` list every criterion and its
+    description/threshold without importing Python, same shape as
+    `SyncedPrompt` except `id` holds the criterion's own name value directly
+    rather than a generated uuid — `evals.runner.Criterion` already gives it
+    a fixed, stable identity, so a separate uuid would just be a second name
+    for the same thing."""
+
+    __tablename__ = "criteria"
+
+    id: str = Field(primary_key=True)
+    case_type: str
+    description: str = Field(default="")
+    threshold: float | None = Field(default=None)
+    content_hash: str = Field(default="")
+    synced_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class EvalSuite(SQLModel, table=True):
+    """A named eval suite, synced from source (`evals` `GOLDEN_SET`)
+    by `just sync-evals`. Source stays the source of truth for *what* is
+    correct; this row just lets the dashboard know the suite exists without
+    importing Python, so an admin can run it. `content_hash` drives
+    incremental re-sync, the same embed-authored-content/hash-and-upsert shape
+    as the tool catalog / few-shot bank (minus the embedding — eval cases
+    aren't embedded)."""
+
+    __tablename__ = "eval_suites"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    name: str = Field(unique=True, index=True)
+    description: str | None = Field(default=None)
+    content_hash: str = Field(default="")
+    synced_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class EvalCaseRow(SQLModel, table=True):
+    """One synced `evals.runner.EvalCase`. Columns mirror that model;
+    `criteria` is a plain JSON list of criterion names. `case_type` is
+    `evals.runner.CaseType`, derived (not authored) from `criteria` by
+    `evals.catalog.case_row`. `case_id` is the source case's own id (unique
+    within a suite), `content_hash` scopes incremental re-sync to the
+    individual case. `student_attempt`/`grade`/`school`/`expected_tool_args`
+    are only ever populated for admin-imported datasets (`evals.dataset_io`)
+    — the golden-set's `case_row` mapping leaves them `None`, since nothing
+    reads them back for that suite today; they exist so an imported suite
+    round-trips through export byte-for-byte."""
+
+    __tablename__ = "eval_cases"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    suite_id: str = Field(foreign_key="eval_suites.id", index=True)
+    case_id: str = Field(index=True)
+    task: str
+    question: str
+    student_attempt: str | None = Field(default=None)
+    grade: str | None = Field(default=None)
+    school: str | None = Field(default=None)
+    expected_answer: str | None = Field(default=None)
+    expected_tool: str | None = Field(default=None)
+    expected_tool_domain: str | None = Field(default=None)
+    expected_tool_args: dict | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    criteria: list[str] = Field(sa_column=Column(JSON, nullable=False))
+    case_type: str = Field(default="CODE_EVAL")
+    content_hash: str = Field(default="")
+
+
+class EvalRun(SQLModel, table=True):
+    """One admin-triggered run of a suite against a chosen model. `model` /
+    `judge_model` record the admin's selection — the model *under test* — with
+    `None` meaning "the settings-driven chains" (see the model-selection
+    section of `docs/tracing-in-admin.md`). `case_ids` records which cases of
+    the suite were requested (`None` = the whole suite), so a later query can
+    tell which cases a still-RUNNING run covers. Aggregates are filled in on
+    completion so the runs list needn't re-aggregate `EvalCaseResult`."""
+
+    __tablename__ = "eval_runs"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    suite_id: str = Field(foreign_key="eval_suites.id", index=True)
+    triggered_by: int | None = Field(default=None)  # admin user id
+    model: str | None = Field(default=None)  # "provider:model" under test
+    judge_model: str | None = Field(default=None)
+    case_ids: list[str] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    status: str = Field(default="RUNNING", index=True)  # RUNNING | DONE | ERROR
+    passed_count: int | None = Field(default=None)
+    total_count: int | None = Field(default=None)
+    criterion_means: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    started_at: datetime = Field(default_factory=naive_utcnow, index=True)
+    ended_at: datetime | None = Field(default=None)
+
+
+class EvalCaseResult(SQLModel, table=True):
+    """Per-case outcome of an `EvalRun`. `provider`/`model` are the *served*
+    model captured by `evals.runner._ModelCaptureTracer`, which can
+    differ from the run's requested `model` when no single model was pinned.
+    `session_id` links to the `TraceSession` this case produced, for
+    drill-down from a result to its full trace. Unique on `(run_id, case_id)`
+    so a Celery case task redelivered after a worker crash (`task_acks_late`)
+    upserts in place instead of duplicating the row — see
+    `PostgresEvalRunStore.add_result`. `passed` is `None` for a placeholder
+    row written the moment the case's trace session opens, before the case
+    has actually finished (`evals.tasks._score_and_persist`'s
+    `on_session_open` callback) — this is what lets `session_id` (and thus a
+    trace link) show up in `/admin` while the case is still running, rather
+    than only once it completes; the same row is updated in place with the
+    real outcome when scoring finishes."""
+
+    __tablename__ = "eval_case_results"
+    __table_args__ = (UniqueConstraint("run_id", "case_id", name="uq_eval_case_results_run_case"),)
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    run_id: str = Field(foreign_key="eval_runs.id", index=True)
+    case_id: str = Field(index=True)
+    session_id: str | None = Field(default=None)
+    passed: bool | None = Field(default=None)
+    scores: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    provider: str | None = Field(default=None)
+    model: str | None = Field(default=None)
+    duration_ms: float | None = Field(default=None)
+    notes: str | None = Field(default=None)
+
+
+@dataclass
+class EvalCaseStatus:
+    """The latest outcome for one case across all of a suite's runs — not a
+    table, just `PostgresEvalRunStore.case_statuses_for_suite`'s per-case
+    query result."""
+
+    latest_result: EvalCaseResult
+    latest_run: EvalRun
+
+
+@dataclass
+class SuiteCaseStatuses:
+    """Result of `EvalRunStore.case_statuses_for_suite` — `by_case_id` only
+    has entries for cases with at least one result ever; a case missing from
+    it has never been run. `universal_running_since`/`running_case_started_at`
+    together tell the caller which cases a currently-RUNNING run covers, keyed
+    by *when* that run started rather than a flat bool/set: a case is only
+    truly "in progress" if the covering RUNNING run started after that case's
+    own latest result, not merely because some RUNNING run exists somewhere.
+    Without that comparison, one orphaned whole-suite run (`case_ids=None`)
+    that never finishes would permanently show every case as "in progress" —
+    including a case re-run individually afterward with a fresher completed
+    result. `universal_running_since` is the latest `started_at` among RUNNING
+    runs with `case_ids=None` (the whole suite), or `None` if none are
+    running; `running_case_started_at` maps each case id touched by a scoped
+    (`case_ids` not `None`) RUNNING run to that run's `started_at` (the max,
+    if more than one covers the same case)."""
+
+    by_case_id: dict[str, EvalCaseStatus]
+    universal_running_since: datetime | None
+    running_case_started_at: dict[str, datetime]

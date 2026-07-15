@@ -1,0 +1,7 @@
+task: chat
+question: What is the kinetic energy of a 2 kg object moving at 3 m/s, and what is the pH of a solution
+  with a hydrogen ion concentration of 1e-3 mol/L? Give both numeric answers.
+expected_answer: '9'
+criteria:
+- tool_was_called
+- answer_correct

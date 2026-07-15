@@ -1,0 +1,17 @@
+key: difference_of_squares_x2_16_eq_0
+question: Solve $x^2 - 16 = 0$.
+hint_output:
+  hints:
+  - |-
+    This is a difference of squares: $x^2 - 16$ factors as $(x - a)(x + a)$ for whatever number $a$ satisfies $a^2 = 16$. Find that $a$ and write the factored form.
+  - |-
+    A factored equation set to zero gives you two separate equations, one per factor — solving only the first one and stopping there misses a valid solution. Set each factor equal to zero on its own and solve both.
+solution_output:
+  overview: |-
+    This is a difference of squares, so factor it as $(x - a)(x + a)$ and apply the zero-product property to both factors — a quadratic like this has two roots, not one.
+  steps:
+  - 'Recognize $x^2 - 16$ as a difference of squares: $x^2 - 4^2 = (x - 4)(x + 4)$.'
+  - 'Set the factored equation to zero: $(x - 4)(x + 4) = 0$.'
+  - |-
+    By the zero-product property, $x - 4 = 0$ or $x + 4 = 0$, giving both $x = 4$ and $x = -4$.
+  final_answer: $x = 4 \text{ or } x = -4$

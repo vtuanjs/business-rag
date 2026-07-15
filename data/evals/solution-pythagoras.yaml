@@ -1,0 +1,6 @@
+task: solution
+question: A right triangle has legs of length 3 and 4. How long is the hypotenuse?
+expected_answer: '5'
+criteria:
+- final_answer_correct
+- solution_correct

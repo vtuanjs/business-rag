@@ -1,0 +1,22 @@
+key: free_fall_time_to_ground
+question: |-
+  A ball is dropped from $20\,\text{m}$. How long until it hits the ground? ($g = 9.8\,\text{m/s}^2$)
+hint_output:
+  hints:
+  - |-
+    This is free fall from rest, so start from the kinematics equation relating distance, initial velocity, acceleration, and time: $d = v_0 t + \tfrac{1}{2} g t^2$.
+  - |-
+    Since it's dropped (not thrown), $v_0 = 0$, which simplifies the equation to just the $\tfrac{1}{2} g t^2$ term — substitute $d = 20$ and $g = 9.8$ and isolate $t^2$.
+  - |-
+    Solve for $t^2$ first, then take the square root — remember only the positive root makes physical sense for a time.
+solution_output:
+  overview: |-
+    This is free fall from rest, so apply the kinematics equation for distance under constant acceleration with zero initial velocity, then solve for time.
+  steps:
+  - |-
+    Start from $d = v_0 t + \tfrac{1}{2} g t^2$. Since the ball is dropped, $v_0 = 0$, so $d = \tfrac{1}{2} g t^2$.
+  - |-
+    Substitute $d = 20$ and $g = 9.8$: $20 = \tfrac{1}{2}(9.8)t^2 = 4.9 t^2$, so $t^2 = 20 / 4.9 \approx 4.08$.
+  - |-
+    Take the square root, keeping only the positive root: $t \approx 2.02\,\text{s}$.
+  final_answer: $t \approx 2.02\,\text{s}$

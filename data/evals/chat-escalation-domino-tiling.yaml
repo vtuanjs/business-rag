@@ -1,0 +1,9 @@
+task: chat
+question: Find a closed-form for the number of ways to tile a 3xn board with 1x2 dominoes, and compute
+  the value for n=10.
+expected_answer: '571'
+expected_tool: escalation_tools_agent
+criteria:
+- tool_was_called
+- expected_tool_called
+- answer_correct

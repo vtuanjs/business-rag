@@ -1,0 +1,13 @@
+key: quadratic_solve_x2_5x_6_eq_0
+question: Solve $x^2 - 5x + 6 = 0$.
+solution_output:
+  overview: |-
+    This is a quadratic that factors cleanly, so solve it by finding two numbers that multiply to the constant term and add to the linear coefficient, then apply the zero-product property.
+  steps:
+  - |-
+    Compare $x^2 - 5x + 6$ to the standard form $x^2 + bx + c$: here $b = -5$ and $c = 6$, so look for two numbers whose product is $6$ and sum is $-5$.
+  - |-
+    Those numbers are $-2$ and $-3$, since $(-2) \cdot (-3) = 6$ and $(-2) + (-3) = -5$. So the expression factors as $(x - 2)(x - 3) = 0$.
+  - |-
+    By the zero-product property, either $x - 2 = 0$ or $x - 3 = 0$, giving $x = 2$ or $x = 3$.
+  final_answer: $x = 2 \text{ or } x = 3$

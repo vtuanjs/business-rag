@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  # Fast gate: stubbed test suite + lint/format. No API keys, no network —
+  # runs on every push and PR (see .claude/rules/style-and-tests.md).
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync
+      - run: uv run pytest -q
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+
+  # Golden-set regression gate against the live stack. Whichever cloud
+  # provider keys are populated as secrets (below) are live; unset ones
+  # behave like a blank .env and are skipped, letting the chain fall through
+  # to Ollama Cloud — the project's own last-resort fallback (see CLAUDE.md)
+  # — using OLLAMA_API_KEY from repo secrets. Kept off the PR critical path —
+  # a real model call is slower and noisier than the deterministic test
+  # suite above — and instead runs post-merge and nightly so a regression is
+  # caught within a day, not blocking every PR.
+  eval:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    env:
+      # Provider keys — every provider the gateway's fallback chains can use
+      # (see CLAUDE.md's cloud-first chain). Blank/unset secrets behave the
+      # same as a blank .env: that provider is skipped, never an error.
+      OPENAI_API_URL: ${{ secrets.OPENAI_API_URL }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      OPENROUTER_API_URL: ${{ secrets.OPENROUTER_API_URL }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      ALIBABA_API_KEY: ${{ secrets.ALIBABA_API_KEY }}
+      ALIBABA_OPENAI_API_URL: ${{ secrets.ALIBABA_OPENAI_API_URL }}
+      ANYAPI_API_URL: ${{ secrets.ANYAPI_API_URL }}
+      ANYAPI_API_KEY: ${{ secrets.ANYAPI_API_KEY }}
+      GROQ_API_URL: ${{ secrets.GROQ_API_URL }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      GITHUB_MODEL_KEY: ${{ secrets.GITHUB_MODEL_KEY }}
+      HYPERBOLIC_API_KEY: ${{ secrets.HYPERBOLIC_API_KEY }}
+      CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+      SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
+      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
+      OLLAMA_API_URL: ${{ secrets.OLLAMA_API_URL }}
+      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+      # Auth/persistence/log-level vars (DATABASE_URL, CHECKPOINT_DATABASE_URL,
+      # JWT_SECRET_KEY, SECURE_COOKIES, RUSTFS_*, REDIS_CHAT_CACHE_TTL_SECONDS,
+      # LOG_LEVEL) are deliberately NOT set here. `just eval` calls flows
+      # directly (no HTTP/auth), and unlike the provider keys above these all
+      # have a working Settings default — setting an empty secret would
+      # override that default with "" and break startup (e.g. an empty
+      # DATABASE_URL fails SQLAlchemy's URL parser; an empty
+      # SECURE_COOKIES/REDIS_CHAT_CACHE_TTL_SECONDS fails pydantic's bool/int
+      # coercion). Only add one of these here once its secret is actually
+      # populated with a real value.
+      #
+      # REDIS_URL/CIRCUIT_REDIS_MANAGEMENT are hardcoded (not `secrets.*`)
+      # rather than following that same rule: they're not credentials, just
+      # point at the redis compose service started below on its
+      # host-published port (local/docker-compose.yml), so there's no
+      # "unset secret degrades to empty string" risk — exercises the
+      # Redis-backed exact-match reply cache and RedisCircuitBreakerStore
+      # (persisted breaker state) in eval, instead of the in-memory-only,
+      # per-process defaults.
+      REDIS_URL: redis://localhost:6380/0
+      CIRCUIT_REDIS_MANAGEMENT: "true"
+      # In-process embedding model download (sentence-transformers via the
+      # `huggingface` extra) — optional, only needed for gated HF models.
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      # Embeddings run in-process via the `huggingface` extra (installed
+      # below) — no server to reach — so the default embedding chain is left
+      # enabled here. Postgres is started below, so the Layer-2 tool catalog
+      # (synced with `just sync-tools`) and the escalation store are both
+      # live, exercising the full 2-layer routing path rather than its
+      # fail-safe degraded fallback.
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: jdx/mise-action@v3
+      # Cache the in-process embedding weights (all-MiniLM-L6-v2) that
+      # sync-tools/sync-examples/eval download on first use — static key
+      # since the model is pinned in Settings.embedding_model_chain.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ runner.os }}-all-minilm-l6-v2
+      # Build the custom postgres image (postgres:18 + partman + pgvector)
+      # with a GHA layer cache so the apt-install layer is reused across runs.
+      # Tag matches the `image:` pinned on the compose service, and `load:
+      # true` puts it in the local daemon so `compose up` (no --build) reuses
+      # it instead of rebuilding.
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: local/postgres
+          load: true
+          tags: ai-tutor-postgres:latest
+          cache-from: type=gha,scope=postgres
+          cache-to: type=gha,mode=max,scope=postgres
+      # Postgres for the tool catalog (ai_tools) + escalation/semantic-cache
+      # tables. The custom image carries pgvector (needed by the catalog and
+      # embedding-cache migrations); --wait blocks until its healthcheck
+      # passes. Redis backs the gateway's chat-reply cache + persisted
+      # circuit-breaker state (REDIS_URL/CIRCUIT_REDIS_MANAGEMENT above) —
+      # rustfs still isn't needed, eval never touches uploaded images.
+      - run: docker compose -f local/docker-compose.yml up -d --wait postgres redis
+      # `--extra huggingface` pulls in the in-process embedding model
+      # (sentence-transformers) that sync-tools and Layer-2 routing need.
+      # `--extra anthropic/google/mistral` install those providers'
+      # dedicated LangChain SDK packages — required whenever the matching
+      # secret (ANTHROPIC_API_KEY/GOOGLE_API_KEY/MISTRAL_API_KEY, set above)
+      # is populated for real; every other provider in the chain is
+      # OpenAI-wire-format and needs no extra.
+      - run: uv sync --extra huggingface --extra anthropic --extra google --extra mistral
+      - run: just db-migrate
+      # First-use download of the embedding weights (all-MiniLM-L6-v2) must run
+      # online: the recipe defaults to HF_HUB_OFFLINE=1, which on a cold GHA
+      # cache blocks the download the cache is meant to hold — collapsing tool
+      # routing to its degraded escalation fallback (expected_tool_called → 0).
+      # Force it online here so the weights land in ~/.cache/huggingface (saved
+      # by the cache step above); `just eval` below then resolves them offline.
+      - run: HF_HUB_OFFLINE=0 just sync-tools
+      - run: HF_HUB_OFFLINE=0 just sync-examples
+      - run: just eval

@@ -1,0 +1,16 @@
+key: mean_and_population_stddev
+question: |-
+  Find the mean and population standard deviation of the dataset $2, 4, 4, 4, 5, 5, 7, 9$.
+hint_output:
+  hints:
+  - Start with the mean — add every value and divide by how many values there are.
+  - |-
+    For the standard deviation, find each value's squared distance from the mean, average those squared distances, then take the square root of that average.
+solution_output:
+  overview: |-
+    Compute the mean first, then the population variance (the average squared deviation from the mean), then take its square root to get the standard deviation.
+  steps:
+  - 'Mean: $(2+4+4+4+5+5+7+9)/8 = 40/8 = 5$.'
+  - 'Squared deviations from the mean: $9, 1, 1, 1, 0, 0, 4, 16$, summing to $32$.'
+  - 'Population variance: $32 / 8 = 4$. Standard deviation: $\sqrt{4} = 2$.'
+  final_answer: Mean $= 5$, population standard deviation $= 2$

@@ -1,0 +1,25 @@
+domain: foreign_language
+description: regular-verb conjugation, noun pluralization, definite articles, and number-to-words spelling in English/Spanish/French/German
+domain_exemplars:
+- conjugate hablar in spanish for yo
+- how do you say I speak in french
+- what is the plural of gato in spanish
+- what article goes with the spanish word gato
+- how do you say 71 in french
+- spell out the number 21 in german
+tool_exemplars:
+  conjugate_verb:
+  - conjugate hablar in spanish for yo
+  - how do you say I speak in french
+  - conjugate the verb parler for je
+  pluralize_noun:
+  - what is the plural of gato in spanish
+  - how do you pluralize box in english
+  definite_article:
+  - what article goes with the spanish word gato
+  - le or la for the french word amie
+  - der die or das for the german word Haus
+  number_to_words:
+  - how do you say 71 in french
+  - spell out the number 21 in german
+  - write 345 in words in spanish

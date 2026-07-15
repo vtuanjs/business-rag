@@ -1,0 +1,9 @@
+domain: measurement
+description: unit conversion (length, weight, speed, temperature, ...) and geometry
+domain_exemplars:
+- convert 10 km to miles
+- how many pounds is 5 kg
+- what is 100 fahrenheit in celsius
+- area of a circle with radius 3
+- volume of a sphere of radius 2
+tool_exemplars: {}

@@ -1,0 +1,6 @@
+task: hint
+question: Differentiate f(x) = x^3
+expected_answer: 3x^2
+criteria:
+- answer_not_in_hints
+- hints_progressive

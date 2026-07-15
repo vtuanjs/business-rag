@@ -1,0 +1,8 @@
+domain: quant
+description: descriptive statistics and finance calculations
+domain_exemplars:
+- what is the average of 3, 5, 8, 12
+- standard deviation of these numbers
+- compound interest on $1000 at 5% for 3 years
+- compute the median of this dataset
+tool_exemplars: {}

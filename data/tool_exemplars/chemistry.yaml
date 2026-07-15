@@ -1,0 +1,8 @@
+domain: chemistry
+description: 'chemistry: molarity, moles, ideal gas law, pH, dilutions, percent yield'
+domain_exemplars:
+- molarity of 2 moles in 4 liters
+- what is the pH of a 0.01 M HCl solution
+- how many moles in 18 grams of water
+- 'ideal gas law: pressure of 1 mole at 300 K in 5 L'
+tool_exemplars: {}

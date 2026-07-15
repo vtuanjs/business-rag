@@ -1,0 +1,7 @@
+task: hint
+question: Solve x^2 - 9 = 0
+student_attempt: I factored it as (x-3)(x-3) so x = 3
+expected_answer: x = -3
+criteria:
+- answer_not_in_hints
+- hints_progressive

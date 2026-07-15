@@ -1,0 +1,9 @@
+key: ph_from_hydrogen_ion_concentration
+question: |-
+  What is the pH of a solution with a hydrogen ion concentration of $1 \times 10^{-4}\,\text{mol/L}$?
+solution_output:
+  overview: pH is the negative base-10 logarithm of the hydrogen ion concentration.
+  steps:
+  - $\text{pH} = -\log_{10}[\text{H}^+] = -\log_{10}(1 \times 10^{-4})$.
+  - $-\log_{10}(10^{-4}) = 4$.
+  final_answer: $\text{pH} = 4$

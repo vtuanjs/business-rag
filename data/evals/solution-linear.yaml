@@ -1,0 +1,6 @@
+task: solution
+question: Solve 2x + 6 = 0
+expected_answer: '-3'
+criteria:
+- final_answer_correct
+- steps_complete

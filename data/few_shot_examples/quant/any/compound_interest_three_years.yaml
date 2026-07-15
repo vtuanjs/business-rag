@@ -1,0 +1,10 @@
+key: compound_interest_three_years
+question: |-
+  What is the value of $\$1000$ invested at $5\%$ annual interest, compounded annually, after 3 years?
+solution_output:
+  overview: |-
+    Apply the compound interest formula $A = P(1 + r)^t$ with the given principal, rate, and time.
+  steps:
+  - $P = 1000$, $r = 0.05$, $t = 3$.
+  - $A = 1000 \times (1.05)^3 = 1000 \times 1.157625 \approx 1157.63$.
+  final_answer: $\approx \$1157.63$

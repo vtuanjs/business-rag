@@ -1,0 +1,6 @@
+task: solution
+question: What is 15% of 240?
+expected_answer: '36'
+criteria:
+- final_answer_correct
+- steps_complete

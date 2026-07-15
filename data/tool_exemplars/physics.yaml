@@ -1,0 +1,8 @@
+domain: physics
+description: 'physics: kinematics, energy, momentum, work/power, waves, circuits, electrostatics'
+domain_exemplars:
+- a car accelerates from 0 to 60 mph in 5 seconds, what is its acceleration
+- kinetic energy of a 2 kg object moving at 10 m/s
+- how much work is done lifting 5 kg by 2 meters
+- wavelength of a 440 Hz wave
+tool_exemplars: {}

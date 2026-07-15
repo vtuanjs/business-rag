@@ -1,0 +1,13 @@
+key: quadratic_solve_x2_5x_6_eq_0_grade9_formula
+question: Solve $x^2 - 5x + 6 = 0$ using the quadratic formula.
+solution_output:
+  overview: |-
+    Apply the quadratic formula directly with $a = 1$, $b = -5$, $c = 6$ — the grade-9 approach, usable even when the expression doesn't factor as cleanly as this one does.
+  steps:
+  - |-
+    Identify the coefficients: $a = 1$, $b = -5$, $c = 6$.
+  - |-
+    Compute the discriminant: $\Delta = b^2 - 4ac = (-5)^2 - 4(1)(6) = 25 - 24 = 1$.
+  - |-
+    Apply the quadratic formula: $x = \dfrac{-b \pm \sqrt{\Delta}}{2a} = \dfrac{5 \pm 1}{2}$, giving $x = 3$ or $x = 2$.
+  final_answer: $x = 2 \text{ or } x = 3$

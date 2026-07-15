@@ -1,0 +1,471 @@
+// Wire-shape types mirroring the FastAPI Pydantic schemas this client talks
+// to (src/auth/schemas.py, src/ai_tutor/api/schemas.py) — kept here rather
+// than colocated with each hook since several features share them.
+
+export type UserType = "USER" | "ADMIN";
+
+export interface User {
+  id: number;
+  email: string;
+  type: UserType;
+  created_at: string;
+}
+
+export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
+
+export interface AuthState {
+  status: AuthStatus;
+  user: User | null;
+}
+
+export type MessageRole = "user" | "assistant" | "error";
+
+export interface ChatMessage {
+  role: MessageRole;
+  content: string;
+  need_verified: boolean;
+}
+
+export interface ChatThreadSummary {
+  thread_id: string;
+  title: string;
+  created_at: string;
+  pinned: boolean;
+}
+
+export interface ChatThreadPage {
+  threads: ChatThreadSummary[];
+  has_more: boolean;
+}
+
+export interface ChatThreadDetail {
+  thread_id: string;
+  messages: ChatMessage[];
+  has_more: boolean;
+  next_before: number | null;
+}
+
+export interface Solution {
+  overview: string;
+  steps: string[];
+  final_answer: string;
+}
+
+export type Hints = string[];
+
+export type CircuitState = Record<string, string>;
+
+// Admin escalation-review types — mirror ai_tutor.api.schemas'
+// EscalationSummary/EscalationDetail/EscalationPage/UpdateEscalationRequest.
+export type EscalationStatus = "NEW" | "IN_PROGRESS" | "QA" | "DONE" | "SKIPPED";
+
+export interface EscalationSummary {
+  id: string;
+  tool_domain: string;
+  source: string;
+  name: string | null;
+  status: EscalationStatus;
+  question: string;
+  created_at: string;
+  promoted_at: string | null;
+}
+
+export interface EscalationDetail extends EscalationSummary {
+  model_chain: string[];
+  thinking_budget_tokens: number;
+  reply_schema: string;
+  reply_payload: Record<string, unknown>;
+  thread_id: string | null;
+  user_id: number | null;
+  request_id: string | null;
+}
+
+export interface EscalationPage {
+  items: EscalationSummary[];
+  has_more: boolean;
+  total: number;
+}
+
+export interface UpdateEscalationRequest {
+  name?: string | null;
+  status?: EscalationStatus | null;
+}
+
+// Admin sessions/traces types — mirror ai_tutor.api.schemas'
+// SessionSummary/SessionDetail/SpanSummary/ScoreSummary/SessionPage (ADR 0008).
+export type TraceSessionKind = "CHAT" | "HINT" | "SOLUTION" | "EVAL";
+
+export interface SessionSummary {
+  id: string;
+  kind: TraceSessionKind;
+  user_id: number | null;
+  thread_id: string | null;
+  request_id: string | null;
+  eval_run_id: string | null;
+  total_cost_usd: number | null;
+  total_tokens: number | null;
+  span_count: number;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface SpanSummary {
+  id: string;
+  session_id: string;
+  thread_id: string | null;
+  parent_id: string | null;
+  name: string;
+  kind: string;
+  model_id: string | null;
+  provider: string | null;
+  outcome: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cost_usd: number | null;
+  ttft_ms: number | null;
+  duration_ms: number | null;
+  error: string | null;
+  attributes: Record<string, unknown>;
+  started_at: string;
+}
+
+export interface ScoreSummary {
+  id: string;
+  session_id: string;
+  span_id: string | null;
+  name: string;
+  data_type: string;
+  value_num: number | null;
+  value_str: string | null;
+  comment: string | null;
+  created_at: string;
+}
+
+export interface SessionDetail extends SessionSummary {
+  spans: SpanSummary[];
+  scores: ScoreSummary[];
+}
+
+export interface SessionPage {
+  items: SessionSummary[];
+  has_more: boolean;
+  total: number;
+}
+
+// Flat, cross-session observation list — Langfuse's "Tracing" table (one row
+// per span, not per trace). Mirrors ai_tutor.api.schemas.SpanPage.
+export interface SpanPage {
+  items: SpanSummary[];
+  has_more: boolean;
+}
+
+// Admin dashboard types — mirror ai_tutor.api.schemas'
+// DailyStatPoint/DashboardModelStat/DashboardStatsResponse.
+export type DashboardRange = "1d" | "7d" | "30d";
+
+export interface DailyStatPoint {
+  date: string;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cost_usd: number;
+  total_threads_created: number;
+  total_sessions_created: number;
+}
+
+export interface DashboardModelStat {
+  id: string;
+  provider: string | null;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  success_calls: number;
+  error_calls: number;
+}
+
+export interface DashboardStatsResponse {
+  range_days: number;
+  days: DailyStatPoint[];
+  totals: DailyStatPoint;
+  models: DashboardModelStat[];
+}
+
+// Admin evals types — mirror ai_tutor.api.schemas'
+// EvalSuiteSummary/EvalCaseSummary/EvalModelsResponse/TriggerEvalRunRequest/
+// EvalRunSummary/EvalCaseResultSummary/EvalRunDetail/EvalRunPage.
+export interface EvalSuiteSummary {
+  id: string;
+  name: string;
+  description: string | null;
+  content_hash: string;
+  synced_at: string;
+}
+
+// Mirrors ai_tutor.evals.runner.CaseType — LLM_EVAL if any of a case's
+// criteria is judge-scored, CODE_EVAL only if every criterion is a
+// deterministic code check.
+export type EvalCaseType = "LLM_EVAL" | "CODE_EVAL";
+
+export interface EvalCaseSummary {
+  id: string;
+  case_id: string;
+  task: string;
+  question: string;
+  expected_answer: string | null;
+  expected_tool: string | null;
+  expected_tool_domain: string | null;
+  criteria: string[];
+  case_type: EvalCaseType;
+}
+
+export interface EvalModelsResponse {
+  models: string[];
+}
+
+// Mirrors ai_tutor.api.schemas.CriterionInfo — GET /admin/evals/criteria.
+// Static metadata for every evals.runner.Criterion: what it checks, whether
+// it's code-checked or judge-scored, and its check_thresholds minimum.
+export interface CriterionInfo {
+  name: string;
+  case_type: EvalCaseType;
+  description: string | null;
+  threshold: number | null;
+}
+
+// Mirrors ai_tutor.api.schemas.DatasetImportResponse — POST /admin/datasets/import.
+export interface DatasetImportResponse {
+  suite: EvalSuiteSummary;
+  imported_count: number;
+}
+
+export type DatasetFormat = "yaml" | "csv" | "json";
+
+// Admin prompts types (read-only) — mirror ai_tutor.api.schemas'
+// PromptSummary/PromptDetail. data/prompts/*.yaml stays the runtime source
+// of truth (ADR 0009); this is a browsable mirror only.
+export interface PromptSummary {
+  id: string;
+  name: string;
+  description: string;
+  content_hash: string;
+  synced_at: string;
+}
+
+export interface PromptDetail extends PromptSummary {
+  prompt: string;
+}
+
+export interface PromptVersionSummary {
+  id: string;
+  description: string;
+  prompt: string;
+  content_hash: string;
+  synced_at: string;
+  archived_at: string;
+}
+
+// Admin tool-catalog types (read-only) — mirror ai_tutor.api.schemas'
+// ToolExemplarSummary/ToolSummary/ToolDetail/ToolPage/ToolDomainSummary/
+// ToolDomainDetail. `just sync-tools` stays the runtime source of truth.
+export interface ToolExemplarSummary {
+  id: string;
+  exemplar_text: string;
+}
+
+export interface ToolSummary {
+  id: number;
+  name: string;
+  domain_id: string;
+  description: string;
+  content_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ToolDetail extends ToolSummary {
+  tool_schema: Record<string, unknown>;
+  tool_metadata: Record<string, unknown>;
+  exemplars: ToolExemplarSummary[];
+}
+
+export interface ToolPage {
+  items: ToolSummary[];
+  has_more: boolean;
+  total: number;
+}
+
+export interface ToolDomainSummary {
+  id: string;
+  description: string;
+  catalog_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ToolDomainDetail extends ToolDomainSummary {
+  exemplars: ToolExemplarSummary[];
+}
+
+// Admin few-shot example types (read-only) — mirror ai_tutor.api.schemas'
+// FewShotExampleSummary/FewShotExampleDetail/FewShotExamplePage. `just
+// sync-examples` stays the runtime source of truth.
+export interface FewShotExampleSummary {
+  id: string;
+  key: string;
+  question: string;
+  has_hint: boolean;
+  has_solution: boolean;
+  content_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FewShotExampleDetail extends FewShotExampleSummary {
+  hint_output: Record<string, unknown> | null;
+  solution_output: Record<string, unknown> | null;
+}
+
+export interface FewShotExamplePage {
+  items: FewShotExampleSummary[];
+  has_more: boolean;
+  total: number;
+}
+
+export interface TriggerEvalRunRequest {
+  suite_id: string;
+  model?: string | null;
+  judge_model?: string | null;
+  case_ids?: string[] | null;
+}
+
+export type EvalRunStatus = "RUNNING" | "DONE" | "ERROR";
+
+export interface EvalRunSummary {
+  id: string;
+  suite_id: string;
+  suite_name: string | null;
+  triggered_by: number | null;
+  model: string | null;
+  judge_model: string | null;
+  case_ids: string[] | null;
+  status: EvalRunStatus;
+  passed_count: number | null;
+  total_count: number | null;
+  criterion_means: Record<string, number>;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface EvalCaseResultSummary {
+  id: string;
+  run_id: string;
+  case_id: string;
+  session_id: string | null;
+  passed: boolean | null;
+  scores: Record<string, number>;
+  provider: string | null;
+  model: string | null;
+  duration_ms: number | null;
+  notes: string | null;
+}
+
+export interface EvalRunDetail extends EvalRunSummary {
+  results: EvalCaseResultSummary[];
+}
+
+export interface EvalRunPage {
+  items: EvalRunSummary[];
+  has_more: boolean;
+  total: number;
+}
+
+// Test-case-first Evaluate view — mirror ai_tutor.api.schemas'
+// EvalCaseStatusSummary/EvalCaseStatusPage/EvalCaseHistoryEntry/EvalCaseHistoryResponse.
+export type EvalCaseStatusValue = "NEVER_RUN" | "PASSED" | "FAILED" | "RUNNING";
+
+export interface EvalCaseStatusSummary {
+  id: string;
+  case_id: string;
+  task: string;
+  question: string;
+  expected_tool: string | null;
+  criteria: string[];
+  case_type: EvalCaseType;
+  status: EvalCaseStatusValue;
+  last_run_id: string | null;
+  last_run_started_at: string | null;
+  last_passed: boolean | null;
+  last_model: string | null;
+}
+
+export interface EvalCaseStatusPage {
+  items: EvalCaseStatusSummary[];
+  has_more: boolean;
+  total: number;
+}
+
+export interface EvalCaseHistoryEntry {
+  run_id: string;
+  run_status: EvalRunStatus;
+  model: string | null;
+  judge_model: string | null;
+  started_at: string;
+  ended_at: string | null;
+  passed: boolean | null;
+  scores: Record<string, number>;
+  duration_ms: number | null;
+  notes: string | null;
+  session_id: string | null;
+}
+
+export interface EvalCaseHistoryResponse {
+  case_id: string;
+  entries: EvalCaseHistoryEntry[];
+}
+
+// Admin AI Gateway panel types — mirror ai_tutor.api.schemas'
+// CircuitBreakerSummary/CircuitBreakerListResponse/KVCacheEntrySummary/
+// KVCachePage/SemanticCacheEntrySummary/SemanticCacheEntryDetail/
+// SemanticCacheEntryPage.
+export interface CircuitBreakerSummary {
+  model_id: string;
+  state: string;
+  failure_count: number;
+  opened_at: string | null;
+  recovery_seconds: number;
+  retry_after_seconds: number | null;
+}
+
+export interface CircuitBreakerListResponse {
+  items: CircuitBreakerSummary[];
+}
+
+export interface KVCacheEntrySummary {
+  key: string;
+  value_preview: string;
+  ttl_seconds: number | null;
+}
+
+export interface KVCachePage {
+  items: KVCacheEntrySummary[];
+  next_cursor: number;
+}
+
+export interface SemanticCacheEntrySummary {
+  id: string;
+  namespace: string;
+  question: string | null;
+  source_ref: string | null;
+  created_at: string;
+  payload_preview: string;
+}
+
+export interface SemanticCacheEntryDetail extends SemanticCacheEntrySummary {
+  payload: Record<string, unknown>;
+}
+
+export interface SemanticCacheEntryPage {
+  items: SemanticCacheEntrySummary[];
+  has_more: boolean;
+  total: number;
+}

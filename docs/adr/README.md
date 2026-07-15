@@ -1,0 +1,15 @@
+# Architecture Decision Records
+
+The "why" behind non-obvious design choices — the rationale that used to bloat `CLAUDE.md`. CLAUDE.md and the code stay focused on *what* the system does and *how* to work in it; these records explain *why it's shaped this way*, so a change doesn't silently undo a deliberate trade-off.
+
+Read the relevant record before reworking the area it covers.
+
+- [0001 — Provider fallback ordering](0001-provider-fallback-ordering.md)
+- [0002 — Two-layer exemplar-based tool routing](0002-two-layer-exemplar-tool-routing.md)
+- [0003 — Escalation: audit trail vs. semantic cache split](0003-escalation-audit-vs-cache-split.md)
+- [0004 — Standalone packages & enforced import direction](0004-standalone-packages-import-direction.md)
+- [0005 — Uploaded images stored as paths, not bytes](0005-uploaded-images-path-not-bytes.md)
+- [0006 — Two caches: exact-match vs. semantic](0006-caching-exact-vs-semantic.md)
+- [0007 — Auth: refresh-token rotation & 404-not-403](0007-auth-refresh-rotation-existence-hiding.md)
+- [0008 — In-app observability on OpenTelemetry, not Langfuse](0008-observability-in-app-otel-not-langfuse.md)
+- [0009 — Prompt text moved to `data/prompts/*.yaml`, mirrored (not sourced) from Postgres](0009-file-based-prompt-catalog.md)

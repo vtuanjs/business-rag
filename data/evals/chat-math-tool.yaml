@@ -1,0 +1,8 @@
+task: chat
+question: What is sqrt(3^2 + 4^2)?
+expected_answer: '5'
+expected_tool_domain: math
+criteria:
+- tool_was_called
+- expected_tool_called
+- answer_correct

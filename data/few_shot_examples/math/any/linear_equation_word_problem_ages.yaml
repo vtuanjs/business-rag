@@ -1,0 +1,18 @@
+key: linear_equation_word_problem_ages
+question: |-
+  A father is 3 times as old as his son. In 12 years, he will be twice as old. How old is the son now?
+hint_output:
+  hints:
+  - |-
+    Let the son's current age be $x$, so the father's current age is $3x$ — write both ages in 12 years in terms of $x$.
+  - |-
+    The condition "twice as old in 12 years" gives one linear equation relating those two future ages — set it up and solve for $x$.
+solution_output:
+  overview: |-
+    Assign a variable to the son's age, express both ages (now and in 12 years) in terms of it, then translate the future-age relationship into a linear equation.
+  steps:
+  - Let the son's age now be $x$; the father's age now is $3x$.
+  - |-
+    In 12 years: son is $x + 12$, father is $3x + 12$. "Twice as old" means $3x + 12 = 2(x + 12)$.
+  - 'Expand and solve: $3x + 12 = 2x + 24 \Rightarrow x = 12$.'
+  final_answer: The son is $12$ years old now.

@@ -1,0 +1,97 @@
+[project]
+name = "ai-tutor"
+version = "0.1.0"
+description = "Multi-agent AI tutor backend built on LangGraph with a multi-provider AI gateway"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "langgraph>=0.4",
+    "langchain>=0.3",
+    "langchain-openai>=0.3",
+    "langchain-ollama>=0.3",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.34",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.8",
+    "sse-starlette>=2.2",
+    "tenacity>=9.0",
+    "sqlmodel>=0.0.22",
+    "asyncpg>=0.30",
+    "alembic>=1.14",
+    "passlib[argon2]>=1.7.4",
+    # passlib 1.7.4 reads bcrypt.__about__.__version__, removed in bcrypt>=4.1
+    "bcrypt<4.1",
+    "pyjwt>=2.10",
+    "email-validator>=2.2",
+    "greenlet>=3.1",
+    "opentelemetry-api>=1.27",
+    "opentelemetry-sdk>=1.27",
+    "langgraph-checkpoint-postgres>=3.1.0",
+    "aioboto3>=13.0",
+    "python-multipart>=0.0.20",
+    "redis>=5.0",
+    "pgvector>=0.3",
+    "httpx>=0.27",
+    "celery[redis]>=5.4",
+    "pyyaml>=6.0.3",
+    "duckdb>=1.5.4",
+]
+
+[project.optional-dependencies]
+anthropic = ["langchain-anthropic>=0.3"]
+google = ["langchain-google-genai>=2.1"]
+mistral = ["langchain-mistralai>=0.2"]
+# In-process embeddings (ai_gateway.embeddings) — pulls in torch, so it's an
+# opt-in extra rather than a core dep; without it, embed_text degrades to
+# "no embedding available" (the escalation dedup cache just always escalates).
+huggingface = ["langchain-huggingface>=0.1", "sentence-transformers>=3"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.26",
+    "ruff>=0.11",
+    "langgraph-cli[inmem]>=0.2",
+    "aiosqlite>=0.20",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+filterwarnings = [
+    # passlib 1.7.4 (vendored, unfixable here) imports the stdlib `crypt` module
+    # and reads argon2.__version__, both deprecated. Scope the ignores to passlib
+    # so real DeprecationWarnings from our own code still surface.
+    "ignore:'crypt' is deprecated:DeprecationWarning:passlib",
+    "ignore:Accessing argon2.__version__ is deprecated:DeprecationWarning:passlib",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = [
+    "src/agents",
+    "src/evals",
+    "src/examples",
+    "src/modules",
+    "src/prompts",
+    "src/tools",
+    "src/api",
+    "src/ai_gateway",
+    "src/observability",
+    "src/auth",
+    "src/storages",
+    "src/middlewares",
+    "src/pkg",
+]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/settings.py" = "settings.py"
+"src/status.py" = "status.py"
+"src/task_type.py" = "task_type.py"
+"src/tool_names.py" = "tool_names.py"

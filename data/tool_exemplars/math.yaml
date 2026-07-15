@@ -1,0 +1,37 @@
+domain: math
+description: arithmetic, evaluating expressions, solving equations, and number theory (primes, factors, gcd/lcm, factorial, Fibonacci)
+domain_exemplars:
+- 2313 x 3333 = ?
+- what is 2313 times 3333
+- compute 987654 / 321
+- solve x^2 - 4 = 0
+- is 97 a prime number
+- what is the gcd of 48 and 60
+- 5 factorial
+- 12 + 7 * 3
+tool_exemplars:
+  calculate:
+  - 2313 x 3333 = ?
+  - what is 12 + 7 * 3
+  - compute 987654 / 321
+  solve_equation:
+  - solve x^2 - 4 = 0
+  - find x where 2x + 3 = 11
+  is_prime:
+  - is 97 a prime number
+  - is 89 prime
+  prime_factors:
+  - prime factorization of 360
+  - factor 84 into primes
+  gcd_lcm:
+  - gcd of 48 and 60
+  - least common multiple of 4 and 6
+  factorial:
+  - 5 factorial
+  - what is 10!
+  fibonacci:
+  - the 10th fibonacci number
+  - fibonacci sequence up to 100
+  is_perfect_square:
+  - is 144 a perfect square
+  - is 50 a perfect square

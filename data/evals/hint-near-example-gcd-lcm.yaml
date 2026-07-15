@@ -1,0 +1,6 @@
+task: hint
+question: Find the GCD and LCM of $8$ and $12$.
+expected_answer: '24'
+criteria:
+- answer_not_in_hints
+- hints_progressive

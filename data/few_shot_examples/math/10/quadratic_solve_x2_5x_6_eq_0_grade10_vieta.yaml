@@ -1,0 +1,13 @@
+key: quadratic_solve_x2_5x_6_eq_0_grade10_vieta
+question: Solve $x^2 - 5x + 6 = 0$ using Viète's formulas.
+solution_output:
+  overview: |-
+    Use Viète's relations to infer the roots directly from the coefficients, without factoring or computing the discriminant explicitly — a shortcut typically introduced in upper-secondary algebra once Viète's formulas have been covered.
+  steps:
+  - |-
+    For $x^2 + bx + c = 0$ with $b = -5$ and $c = 6$, Viète's formulas give $x_1 + x_2 = -b = 5$ and $x_1 x_2 = c = 6$.
+  - |-
+    Find two numbers with sum $5$ and product $6$: $2$ and $3$.
+  - |-
+    Both satisfy the original equation, confirming they are the two roots.
+  final_answer: $x = 2 \text{ or } x = 3$

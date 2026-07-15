@@ -1,0 +1,8 @@
+task: solution
+question: Solve 2x^2 - 3x - 5 = 0
+grade: '10'
+school: high
+expected_answer: '2.5'
+criteria:
+- final_answer_correct
+- solution_correct

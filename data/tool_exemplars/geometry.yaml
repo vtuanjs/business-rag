@@ -1,0 +1,60 @@
+domain: geometry
+description: polygon/solid area, perimeter, volume, and surface area; right-triangle and angle solving; coordinate geometry; 2D vectors and transformations
+domain_exemplars:
+- area of a regular hexagon with side 4
+- surface area of a cube with side 3
+- volume of a square pyramid
+- find the missing leg of a right triangle given the hypotenuse
+- what is sin of 30 degrees
+- find the third angle of a triangle given two angles
+- distance between the points (0,0) and (3,4)
+- midpoint of a line segment
+- slope of the line through two points
+- magnitude of a vector
+- dot product of two vectors
+- rotate a point 90 degrees about the origin
+tool_exemplars:
+  polygon_area:
+  - area of a polygon with vertices (0,0), (4,0), (4,3), (0,3)
+  - shoelace formula area for these points
+  regular_polygon_properties:
+  - area of a regular hexagon with side 4
+  - perimeter and interior angle of a regular pentagon
+  solid_volume:
+  - volume of a square pyramid with base 4 and height 6
+  - volume of a cone with radius 3 and height 5
+  - volume of a cube with side 2
+  surface_area:
+  - surface area of a cube with side 3
+  - surface area of a rectangular prism 2 by 3 by 4
+  - surface area of a sphere with radius 5
+  pythagorean_missing_leg:
+  - find the missing leg of a right triangle with hypotenuse 5 and one leg 3
+  - a ladder 10 ft long leans against a wall, base is 6 ft away, how high up the wall
+  trig_ratio:
+  - what is sin of 30 degrees
+  - cos of 60 degrees
+  - find the angle whose tangent is 1
+  angle_solve:
+  - find the third angle of a triangle given two angles of 50 and 60
+  - what is the complement of a 40 degree angle
+  - what is the supplement of a 110 degree angle
+  distance_between_points:
+  - distance between the points (0,0) and (3,4)
+  - how far apart are (1,2) and (4,6)
+  midpoint:
+  - midpoint of the segment from (0,0) to (4,2)
+  slope_and_line_equation:
+  - slope of the line through (0,0) and (2,4)
+  - equation of the line through two points
+  vector_magnitude:
+  - magnitude of the vector (3,4)
+  - length of a 3D vector
+  vector_dot_product:
+  - dot product of (1,2,0) and (3,4,0)
+  vector_cross_product:
+  - cross product of two vectors
+  transform_point:
+  - rotate the point (1,2) 90 degrees about the origin
+  - reflect a point across the x-axis
+  - translate a point by (3,-1)

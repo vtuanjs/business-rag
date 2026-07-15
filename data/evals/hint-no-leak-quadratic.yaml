@@ -1,0 +1,7 @@
+task: hint
+question: Solve x^2 - 3x - 10 = 0
+expected_answer: x = 5
+criteria:
+- answer_not_in_hints
+- hints_progressive
+- hints_do_not_reveal_answer

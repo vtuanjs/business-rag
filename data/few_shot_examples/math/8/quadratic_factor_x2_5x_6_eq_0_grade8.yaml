@@ -1,0 +1,13 @@
+key: quadratic_factor_x2_5x_6_eq_0_grade8
+question: Solve $x^2 - 5x + 6 = 0$ using factoring.
+solution_output:
+  overview: |-
+    Factor the quadratic into two binomials and use the zero-product property — the standard grade-8 approach, before the quadratic formula is introduced.
+  steps:
+  - |-
+    Look for two numbers that multiply to the constant term ($6$) and add to the linear coefficient ($-5$): those numbers are $-2$ and $-3$.
+  - |-
+    Factor the expression using those numbers: $(x - 2)(x - 3) = 0$.
+  - |-
+    By the zero-product property, either $x - 2 = 0$ or $x - 3 = 0$.
+  final_answer: $x = 2 \text{ or } x = 3$

@@ -1,0 +1,34 @@
+domain: computer_science
+description: number-base conversion, boolean/bitwise logic, Big-O complexity via the Master theorem, search-algorithm tracing, stack/queue simulation, and regex testing
+domain_exemplars:
+- convert ff hex to decimal
+- evaluate this boolean expression
+- what is 12 AND 10 in binary
+- what is the time complexity of this recurrence
+- trace a binary search for 7 in this sorted list
+- simulate pushing and popping these values on a stack
+- does this regex match this string
+tool_exemplars:
+  base_convert:
+  - convert ff hex to decimal
+  - what is 101101 in base 2 converted to base 10
+  - convert 255 to binary
+  boolean_logic_evaluate:
+  - evaluate "True and (False or not True)"
+  - is this boolean expression true or false
+  bitwise_op:
+  - what is 12 AND 10 in binary
+  - left shift 3 by 2 bits
+  - XOR of 5 and 9
+  complexity_analysis:
+  - what is the time complexity of T(n) = 2T(n/2) + n
+  - apply the master theorem to this recurrence
+  binary_search_trace:
+  - trace a binary search for 7 in this sorted list
+  - how many comparisons does binary search take for this array
+  simulate_stack_queue:
+  - simulate pushing and popping these values on a stack
+  - trace a queue with these enqueue and dequeue operations
+  regex_test:
+  - does this regex match this string
+  - test this regular expression against this input

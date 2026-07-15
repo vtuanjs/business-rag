@@ -1,0 +1,5 @@
+creation_rules:
+  - path_regex: \.env\.enc$
+    age: >-
+      age1jspm94djzcq2704u9tc2wt8m5dyhh8y4dzfzaf29u2dxnuc0xamqvqm97y,
+      age10gvu3f3xekttt7kp0v4dl4aughrqemh64zjfskqys8snxr93rdpsnaqyrq

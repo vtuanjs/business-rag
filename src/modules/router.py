@@ -1,0 +1,70 @@
+"""Layer-1b intent-confirmation module for the 2-layer tool router.
+
+`tools.router.ToolRouter` narrows a query to a handful of candidate
+`ToolDomain`s by embedding search (Layer 1a, over `storages.postgres.
+AiToolDomain`) before calling this module to confirm — or reject — one of
+those candidates, rather than classifying from the full taxonomy of every
+domain a task is allowed to use. Given a user request and that narrowed
+candidate list, it returns the single domain the request most likely needs —
+or `None` when no candidate clearly applies. A normal `BaseModule` (its
+reply is schema-validated by the gateway, not free text), so it gets gateway
+fallback/circuit-breaking like every other LLM call; routed through
+`TaskType.ROUTER` (LIGHT tier) by its caller.
+
+Reasoning-before-verdict (same idiom as `JudgeModule`) so the domain choice is
+conditioned on a brief rationale rather than guessed; `domain_id` is a bare
+string (not an enum) because the *candidate* set varies per call — the
+caller validates the returned id against the candidates it offered and
+treats anything unrecognized, or `None`, as "domain not found"."""
+
+from pydantic import BaseModel, Field
+
+from modules.base import BaseModule, ModuleConfig
+from prompts.loader import load_prompt
+
+DEFAULT_ROUTER_PROMPT = load_prompt("router").prompt
+
+
+class ToolDomainChoice(BaseModel):
+    """One selectable domain in the router's taxonomy."""
+
+    domain_id: str
+    description: str
+
+
+class RouterInput(BaseModel):
+    query: str
+    domains: list[ToolDomainChoice]
+
+
+class RouterOutput(BaseModel):
+    # Reasoning first so the id is conditioned on it, not the other way round.
+    reasoning: str
+    domain_id: str | None = Field(
+        default=None, description="The chosen domain's id, or null if none clearly applies."
+    )
+    # Defaults to fully-confident so a model/schema that omits it (or a test
+    # constructing the output by hand) behaves as a normal confident route;
+    # the router only *falls back* on an explicit low score.
+    confidence: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="0-1 confidence that the chosen domain's routine tools can handle the "
+        "request; low for hard/unusual/multi-domain problems.",
+    )
+
+
+class RouterModule(BaseModule[RouterInput, RouterOutput]):
+    output_schema = RouterOutput
+
+    def render_input(self, data: RouterInput) -> str:
+        lines = [f"- {choice.domain_id}: {choice.description}" for choice in data.domains]
+        taxonomy = "\n".join(lines)
+        return f"Tool domains:\n{taxonomy}\n\nStudent message:\n{data.query}"
+
+
+def default_router_config(model_chain: list[str] | None) -> ModuleConfig:
+    return ModuleConfig(
+        model_chain=model_chain, system_prompt=DEFAULT_ROUTER_PROMPT, temperature=0.0
+    )

@@ -1,0 +1,4 @@
+task: chat
+question: I don't understand why a negative times a negative is positive.
+criteria:
+- explains_reasoning

@@ -1,0 +1,6 @@
+task: solution
+question: A ball is dropped from $44.1\,\text{m}$. How long until it hits the ground? ($g = 9.8\,\text{m/s}^2$)
+expected_answer: '3'
+criteria:
+- final_answer_correct
+- steps_complete

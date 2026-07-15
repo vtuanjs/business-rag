@@ -1,0 +1,8 @@
+key: convert_km_to_miles
+question: Convert $10\,\text{km}$ to miles.
+solution_output:
+  overview: Multiply by the fixed conversion factor between kilometers and miles.
+  steps:
+  - $1\,\text{km} \approx 0.621371\,\text{miles}$.
+  - $10 \times 0.621371 \approx 6.21\,\text{miles}$.
+  final_answer: $\approx 6.21\,\text{miles}$

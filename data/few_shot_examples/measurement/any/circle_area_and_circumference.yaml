@@ -1,0 +1,17 @@
+key: circle_area_and_circumference
+question: |-
+  A circle has radius $7\,\text{cm}$. What are its area and circumference? (use $\pi \approx 3.14159$)
+hint_output:
+  hints:
+  - |-
+    Area and circumference each come from a formula in terms of the radius — area is $\pi r^2$, circumference is $2\pi r$. Write down both formulas before substituting anything.
+  - |-
+    Substitute $r = 7$ into each formula separately and simplify $r^2$ first for the area before multiplying by $\pi$.
+solution_output:
+  overview: |-
+    Apply the standard circle formulas, area $= \pi r^2$ and circumference $= 2\pi r$, substituting the given radius into each.
+  steps:
+  - |-
+    Area: $\pi r^2 = 3.14159 \times 7^2 = 3.14159 \times 49 \approx 153.94\,\text{cm}^2$.
+  - 'Circumference: $2\pi r = 2 \times 3.14159 \times 7 \approx 43.98\,\text{cm}$.'
+  final_answer: Area $\approx 153.94\,\text{cm}^2$, circumference $\approx 43.98\,\text{cm}$

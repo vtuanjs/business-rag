@@ -1,0 +1,14 @@
+key: molarity_from_moles_and_volume
+question: |-
+  What is the molarity of a solution containing $0.5$ moles of NaCl dissolved in $2$ liters of water?
+hint_output:
+  hints:
+  - |-
+    Molarity relates moles of solute to the volume of solution it's dissolved in — write down that relationship before plugging in numbers.
+  - Divide the given moles by the given volume in liters.
+solution_output:
+  overview: Molarity is moles of solute divided by liters of solution.
+  steps:
+  - $M = \dfrac{\text{moles}}{\text{liters}} = \dfrac{0.5}{2}$.
+  - $0.5 / 2 = 0.25$.
+  final_answer: $0.25\,\text{M}$

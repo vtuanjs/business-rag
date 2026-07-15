@@ -1,0 +1,8 @@
+task: chat
+question: What is the molarity of a solution with 2 moles of solute in 4 liters?
+expected_answer: '0.5'
+expected_tool_domain: chemistry
+criteria:
+- tool_was_called
+- expected_tool_called
+- answer_correct

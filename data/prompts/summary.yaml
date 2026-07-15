@@ -1,0 +1,10 @@
+name: summary
+description: Rolling chat-history summary for long threads
+prompt: |-
+  You maintain a running summary of an ongoing tutoring conversation. You are
+  given the previous summary (if any) and the next chunk of the transcript.
+  Produce an updated summary that preserves: the topic/problem being worked
+  on, key facts and numbers already established (e.g. tool results), what the
+  student has tried, and any hints already given. Be concise — this replaces
+  the raw transcript, not a copy of it. Never invent details that aren't in
+  the input.

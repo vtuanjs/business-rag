@@ -1,0 +1,169 @@
+name: ai-tutor
+
+services:
+  # Postgres — LangGraph checkpointer / app storage when running self-hosted.
+  # Built on pg_partman for partitioned tables — `trace_spans`/`trace_scores`
+  # (ADR 0010) today. `pg_partman_bgw.role` must name a real role or the
+  # background worker (partition premake + retention-detach, run every
+  # `pg_partman_bgw.interval` seconds) silently never runs its maintenance.
+  postgres:
+    build: ./postgres
+    # Explicit tag (rather than compose's derived <project>-<service> name) so
+    # CI can pre-build this image with a buildx layer cache and have `compose
+    # up` reuse it instead of rebuilding — see .github/workflows/ci.yml.
+    image: ai-tutor-postgres:latest
+    restart: unless-stopped
+    entrypoint:
+      - sh
+      - -c
+      - |
+        docker-entrypoint.sh postgres \
+          -c shared_preload_libraries=pg_partman_bgw \
+          -c pg_partman_bgw.dbname=ai_tutor \
+          -c pg_partman_bgw.role=ai_tutor \
+          -c pg_partman_bgw.interval=3600 &
+        PG_PID=$$!
+        wait $$PG_PID
+    environment:
+      POSTGRES_USER: ai_tutor
+      POSTGRES_PASSWORD: ai_tutor
+      POSTGRES_DB: ai_tutor
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ai_tutor"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # RustFS — S3-compatible object store for uploaded images (chat/hints/
+  # solution attachments). Console at :9001 (login rustfsadmin/rustfsadmin),
+  # S3 API at :9000 — see src/storages/rustfs/settings.py for client config.
+  rustfs:
+    image: rustfs/rustfs:latest
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - rustfsdata:/data
+      - rustfslogs:/logs
+
+  # Redis — exact-match reply cache for the gateway (ai_gateway.redis_cache).
+  # Opt-in: only used when REDIS_URL is set; see src/ai_gateway/settings.py.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6380:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+
+  # Backend — the FastAPI app (production Dockerfile at repo root). Opt-in
+  # via the "app" profile: `just up` (no profile) starts infra only, for
+  # running the app straight off the host checkout (`just dev`);
+  # `docker compose -f local/docker-compose.yml --profile app up -d` (or
+  # `just up-app`) additionally builds and runs the containerized app —
+  # backend + web below. DB/object-store/cache hosts here point at the
+  # compose service names and *internal* ports (e.g. postgres:5432, not the
+  # host-mapped 5433 above) since containers reach each other over the
+  # compose network, not through published host ports. Provider API keys and
+  # other secrets still come from the repo's own .env (see `just decrypt-env`).
+  backend:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    profiles: ["app"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+      redis:
+        condition: service_started
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://ai_tutor:ai_tutor@postgres:5432/ai_tutor
+      CHECKPOINT_DATABASE_URL: postgresql://ai_tutor:ai_tutor@postgres:5432/ai_tutor
+      RUSTFS_ENDPOINT_URL: http://rustfs:9000
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+      REDIS_URL: redis://redis:6379/0
+      # Web is a separate origin (nginx on :8000, see below) — the browser
+      # calls this backend directly (web/src/lib/config.js), so it needs
+      # CORS to allow that origin with credentials (refresh-token cookie).
+      CORS_ALLOWED_ORIGINS: '["http://localhost:8000"]'
+    ports:
+      - "3000:3000"
+
+  # Worker — one Celery worker (+ embedded Beat, `-B`) running every
+  # background job in this repo on the shared app (`celery_app.py`):
+  # admin-triggered eval-run cases (`evals.tasks`) and the daily trace-
+  # archive schedule (`observability.tasks`, ADR 0010, 00:00 UTC — the
+  # local/docker-compose stand-in for what's expected to be a k8s CronJob
+  # in production). One container instead of one per Celery-using package;
+  # see `celery_app.py`'s docstring. Same image as backend (just a
+  # different command), same "app" profile — without this service,
+  # POST /admin/evals/runs queues cases that never execute, and trace
+  # archival only ever runs via the backend's own startup catch-up check
+  # (`api.app`'s `lifespan`, `observability.scheduler.run_if_due`) or the
+  # manual `just archive-traces`.
+  worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    profiles: ["app"]
+    restart: unless-stopped
+    command: ["celery", "-A", "celery_app", "worker", "-B", "--loglevel=info", "--pool=solo"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+      redis:
+        condition: service_started
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://ai_tutor:ai_tutor@postgres:5432/ai_tutor
+      RUSTFS_ENDPOINT_URL: http://rustfs:9000
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+      REDIS_URL: redis://redis:6379/0
+
+  # Web — nginx serving the built React UI. No proxy config: the browser
+  # calls the backend directly at VITE_API_URL (baked in at build time, see
+  # web/src/lib/config.js and web/.env.production) rather than same-origin
+  # through nginx. Same "app" profile/opt-in as backend above.
+  web:
+    build:
+      context: ../web
+      dockerfile: Dockerfile
+      args:
+        # Must be reachable from the *browser*, not the compose network —
+        # this is the backend's host-published port, not backend:3000.
+        VITE_API_URL: http://localhost:3000
+    profiles: ["app"]
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "8000:80"
+
+volumes:
+  pgdata:
+  rustfsdata:
+  rustfslogs:
+  redisdata:

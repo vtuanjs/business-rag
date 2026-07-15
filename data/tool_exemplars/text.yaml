@@ -1,0 +1,9 @@
+domain: text
+description: string manipulation and base64/URL encoding/decoding
+domain_exemplars:
+- reverse the string 'hello world'
+- encode this text in base64
+- how many characters are in this sentence
+- url-encode https://example.com/a b
+- convert this to uppercase
+tool_exemplars: {}

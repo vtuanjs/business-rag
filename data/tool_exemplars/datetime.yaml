@@ -1,0 +1,8 @@
+domain: datetime
+description: calendar/date arithmetic and the current time
+domain_exemplars:
+- how many days until christmas
+- what day of the week was 1 Jan 2000
+- what is the current time
+- add 90 days to 2024-03-15
+tool_exemplars: {}

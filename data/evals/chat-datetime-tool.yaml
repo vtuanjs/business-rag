@@ -1,0 +1,8 @@
+task: chat
+question: How many days are there between 2024-01-01 and 2024-03-01?
+expected_answer: '60'
+expected_tool_domain: datetime
+criteria:
+- tool_was_called
+- expected_tool_called
+- answer_correct

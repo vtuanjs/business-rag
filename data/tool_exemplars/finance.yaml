@@ -1,0 +1,32 @@
+domain: finance
+description: savings growth with regular contributions, loan amortization, net present value, internal rate of return, progressive tax estimation, budget splitting, and tipping
+domain_exemplars:
+- how much will my savings grow to if I contribute $100 a month for 10 years
+- monthly payment on a 30 year mortgage
+- net present value of these cash flows at a 10% discount rate
+- what is the internal rate of return of this investment
+- how much tax do I owe with these brackets
+- split my paycheck using the 50/30/20 rule
+- how much should I tip on an $80 bill split four ways
+tool_exemplars:
+  savings_with_contributions:
+  - how much will my savings grow to if I contribute $100 a month for 10 years
+  - future value of a savings account with regular monthly deposits
+  loan_amortization:
+  - monthly payment on a $200,000 30 year mortgage at 6%
+  - total interest paid on a car loan
+  npv:
+  - net present value of these cash flows at a 10% discount rate
+  - is this project worth investing in given these cash flows
+  irr:
+  - what is the internal rate of return of this investment
+  - find the irr of these cash flows
+  tax_estimate:
+  - how much tax do I owe on $50,000 with these brackets
+  - estimate my tax bill given this bracket schedule
+  budget_split:
+  - split my $4000 paycheck using the 50/30/20 rule
+  - divide this budget into needs, wants, and savings
+  tip_calc:
+  - how much should I tip on an $80 bill split four ways
+  - 20% tip on a $45 check

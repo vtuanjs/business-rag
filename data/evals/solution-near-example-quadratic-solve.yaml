@@ -1,0 +1,6 @@
+task: solution
+question: Solve $x^2 - 7x + 12 = 0$.
+expected_answer: '4'
+criteria:
+- final_answer_correct
+- steps_complete

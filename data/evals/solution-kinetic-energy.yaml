@@ -1,0 +1,6 @@
+task: solution
+question: What is the kinetic energy of a 2 kg object moving at 3 m/s?
+expected_answer: '9'
+criteria:
+- final_answer_correct
+- steps_complete
