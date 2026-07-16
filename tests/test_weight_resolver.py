@@ -1,9 +1,9 @@
 """Tests for input-size tier escalation: ai_gateway.weight_resolver and
-TutorSettings.model_chain_for's char-to-token conversion."""
+RagSettings.model_chain_for's char-to-token conversion."""
 
 from ai_gateway.model_tier import ModelTier
 from ai_gateway.weight_resolver import escalate_for_input_size
-from settings import TutorSettings
+from settings import RagSettings
 from task_type import TaskType
 
 
@@ -24,11 +24,11 @@ def test_model_chain_for_escalates_on_estimated_tokens_not_raw_chars():
     # crossed at 4000 chars, not 1000 — model_chain_for must convert chars
     # to the same token estimate the gateway itself uses for context-window
     # narrowing, not compare raw char counts against a token threshold.
-    settings = TutorSettings(_env_file=None, task_weights={TaskType.HINT: ModelTier.LIGHT})
+    settings = RagSettings(_env_file=None, task_weights={TaskType.CHAT: ModelTier.LIGHT})
 
-    below = settings.model_chain_for(TaskType.HINT, input_chars=1000)
-    at_threshold = settings.model_chain_for(TaskType.HINT, input_chars=4000)
+    below = settings.model_chain_for(TaskType.CHAT, input_chars=1000)
+    at_threshold = settings.model_chain_for(TaskType.CHAT, input_chars=4000)
 
-    light_chain = settings.model_chain_for(TaskType.HINT, input_chars=0)
+    light_chain = settings.model_chain_for(TaskType.CHAT, input_chars=0)
     assert below == light_chain
     assert at_threshold != light_chain

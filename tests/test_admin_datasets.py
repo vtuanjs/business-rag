@@ -14,30 +14,30 @@ from storages.postgres.store import PostgresEvalCatalogStore
 
 _YAML_DATASET = """
 - id: case-1
-  task: hint
-  question: What is 2 + 2?
-  expected_answer: "4"
-  criteria: [answer_not_in_hints]
+  task: chat
+  question: What does our refund policy say?
+  expected_answer: "30 days"
+  criteria: [answer_correct]
 - id: case-2
-  task: solution
-  question: What is 3 + 3?
-  expected_answer: "6"
-  criteria: [final_answer_correct]
+  task: chat
+  question: What does our warranty policy say?
+  expected_answer: "1 year"
+  criteria: [answer_correct]
 """
 
 _CSV_DATASET = (
     "id,task,question,expected_answer,criteria\n"
-    'case-1,hint,"What is 2 + 2?",4,answer_not_in_hints\n'
+    'case-1,chat,"What does our refund policy say?",30 days,answer_correct\n'
 )
 
 _JSON_DATASET = json.dumps(
     [
         {
             "id": "case-1",
-            "task": "hint",
-            "question": "What is 2 + 2?",
-            "expected_answer": "4",
-            "criteria": ["answer_not_in_hints"],
+            "task": "chat",
+            "question": "What does our refund policy say?",
+            "expected_answer": "30 days",
+            "criteria": ["answer_correct"],
         }
     ]
 )
@@ -51,10 +51,10 @@ async def _seed_golden_set(session_factory):
             EvalCaseRow(
                 suite_id="",
                 case_id="g1",
-                task="hint",
+                task="chat",
                 question="golden question",
                 expected_answer="1",
-                criteria=["answer_not_in_hints"],
+                criteria=["answer_correct"],
             )
         ]
         await store.upsert_suite(suite, case_rows)
@@ -132,7 +132,7 @@ class TestImportDataset:
         assert response.status_code == 409
 
     async def test_import_malformed_file_returns_row_errors(self, client, admin_headers):
-        bad_yaml = "- id: case-1\n  task: hint\n  question: no criteria here\n"
+        bad_yaml = "- id: case-1\n  task: chat\n  question: no criteria here\n"
         response = await client.post(
             "/admin/datasets/import",
             data={"name": "bad-dataset"},

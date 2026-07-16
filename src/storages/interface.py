@@ -12,28 +12,27 @@ from langchain_core.messages import AIMessage, BaseMessage
 from pydantic import BaseModel
 
 from storages.postgres.models import (
-    DEFAULT_PENDING_ESCALATION_LIMIT,
     AiTool,
     AiToolDomain,
     AiToolDomainExemplar,
     AiToolExemplar,
     ChatThreadOwner,
+    Chunk,
     DailyStat,
-    EscalationStatus,
+    Document,
     EvalCaseResult,
     EvalCaseRow,
     EvalRun,
     EvalSuite,
     SuiteCaseStatuses,
-    ExampleOutputField,
-    FewShotExample,
+    Figure,
+    IngestionJob,
     RefreshToken,
     SemanticCacheEntry,
     SpanKind,
     SyncedCriterion,
     SyncedPrompt,
     SyncedPromptVersion,
-    ToolEscalation,
     TraceScore,
     TraceSession,
     TraceSessionKind,
@@ -202,9 +201,8 @@ class EmbeddingCacheStore(Protocol):
     `tools.escalation.agent`) builds one via that factory and
     injects it into a `SemanticCache`. Backed by Postgres+pgvector — see
     `storages.postgres.PostgresEmbeddingCacheStore`/`SemanticCacheEntry`, a
-    table of its own, deliberately not shared with `ToolEscalation` (see
-    that model's docstring for why). `source_ref` is an opaque id a caller
-    may attach to a saved entry (e.g. a `ToolEscalation.id`) purely so it can
+    table of its own. `source_ref` is an opaque id a caller
+    may attach to a saved entry purely so it can
     later invalidate that entry via `delete_by_ref` — this Protocol doesn't
     interpret it."""
 
@@ -406,7 +404,7 @@ class PromptCatalogStore(Protocol):
     sync-prompts`, `data/prompts/*.yaml` via `prompts.loader.all_prompts`):
     upsert a prompt by `content_hash`, list/read the catalog for a future
     admin dashboard, and prune rows for removed prompt files. Same
-    incremental-sync shape as `FewShotExampleStore`/`EvalCatalogStore`,
+    incremental-sync shape as `EvalCatalogStore`,
     minus any embedding column — prompts aren't retrieved by similarity, and
     the DB is never read back into a live call (`prompts.loader` reads the
     YAML files directly at runtime)."""
@@ -466,157 +464,96 @@ class CriteriaCatalogStore(Protocol):
         ...
 
 
-class FewShotExampleStore(Protocol):
-    """Contract for the dynamic few-shot example bank
-    (`storages.postgres.FewShotExample`): `retrieve` runs an embedding-ranked
-    lookup over questions that have a non-null `output_field`, returning the
-    top-`limit` nearest examples; `upsert`/`prune` keep the bank in sync with
-    the in-code `examples.bank.EXAMPLES` (called by
-    `examples.catalog.sync_examples`, the `just sync-examples` ops
-    step — same shape as `just sync-tools`). One row per question: a
-    question with only a `hint_output` is invisible to a `SOLUTION` retrieve
-    and vice versa. `domain_id`/`grade_in`/`school` optionally scope
-    `retrieve` before ranking, same filter-then-rank shape as the tool
-    router's `domain_id`-scoped catalogs. Backed by Postgres+pgvector — see
-    `storages.postgres.PostgresFewShotExampleStore`."""
+class DocumentStore(Protocol):
+    """Contract for `documents` — one row per ingested source (a PDF,
+    report, policy, ...). `sync_document` (`ingestion.sync`) upserts by
+    `content_hash` (skip-if-unchanged); `IngestionJobStore` tracks each
+    (re)ingestion run separately."""
 
-    async def retrieve(
+    async def upsert(self, document: Document) -> Document:
+        """Insert a new document, or update an existing one matched by
+        `source_uri` (a document is re-ingested from the same upload key,
+        not duplicated)."""
+        ...
+
+    async def get(self, document_id: str) -> Document | None: ...
+
+    async def get_by_source_uri(self, source_uri: str) -> Document | None: ...
+
+    async def list_documents(
+        self, *, collection_id: str | None = None, limit: int, offset: int
+    ) -> tuple[Sequence[Document], bool, int]: ...
+
+    async def set_status(
+        self, document_id: str, *, status: str, page_count: int | None = None
+    ) -> Document | None: ...
+
+    async def prune_missing(self, keep_source_uris: Sequence[str]) -> int:
+        """Delete document rows (and their chunks/figures, cascade) whose
+        `source_uri` is not in `keep_source_uris`. Returns the number of
+        document rows deleted."""
+        ...
+
+
+class ChunkStore(Protocol):
+    """Contract for `chunks` — the retrieval unit. `dense_search`/
+    `sparse_search` back `retrieval.dense`/`retrieval.sparse`;
+    `replace_for_document` is `ingestion.sync`'s wholesale-rewrite-on-change
+    step (never a partial update — a document's chunk boundaries can shift
+    on any re-ingest)."""
+
+    async def replace_for_document(self, document_id: str, chunks: Sequence[Chunk]) -> None: ...
+
+    async def dense_search(
         self,
         *,
-        output_field: ExampleOutputField,
         embedding: list[float] | None,
         limit: int,
-        domain_id: str | None = None,
-        grade_in: list[str] | None = None,
-        school: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """`[{"question": str, "output": dict}, ...]` ranked by cosine
-        similarity of `question` to `embedding`, restricted to rows where
-        `output_field` is non-null. `domain_id` is a hard filter when given
-        — a row belongs to exactly one domain or none. `school`, when
-        given, additionally restricts to rows whose `school` column equals
-        the value *or is NULL* (a NULL `school` marks a
-        generically-applicable example, not "unknown," so it stays eligible
-        for every requested value rather than only surfacing when the
-        caller passes no filter at all). `grade_in`, when given, restricts
-        to rows whose `grade` is NULL *or* a member of the list — the
-        caller (`ExampleRetriever`) is responsible for expanding one
-        requested grade into "every grade at or below it" via
-        `examples.grades.GRADES` before calling this, since ordering
-        `grade`'s plain string values is not this layer's job. When
-        `grade_in` is given, it *also* becomes the primary sort key ahead
-        of similarity: the last (highest, i.e. requested) grade in the
-        list ranks best, each grade below it ranks progressively worse,
-        and a NULL-grade (generic) row ranks worst — so a grade-10 query
-        prefers a grade-10-authored example over a grade-8 or generic one
-        for the same question, falling back to lower grades only when
-        nothing at the requested grade is close enough. Cosine similarity
-        is the tiebreaker within a priority tier, and the only sort key
-        when `grade_in` is `None`. `None` (the default for all three)
-        leaves that dimension unscoped. `[]` when `embedding` is `None` (no
-        query embedding available — the caller degrades to "no examples")
-        or nothing matches."""
+        collection_id: str | None = None,
+        principal_ids: Sequence[tuple[str, str]] | None = None,
+    ) -> list[tuple[Chunk, float]]:
+        """Cosine-distance-ranked chunks (lower distance = closer) —
+        `[]` when `embedding` is `None`. `principal_ids`, when given
+        (even `[]`), fails closed via `document_acl` — a document with no
+        matching ACL row is excluded; `None` skips the ACL join entirely."""
         ...
 
-    async def get_content_hashes(self) -> dict[str, str]:
-        """`{key: content_hash}` for every banked example — the last-synced
-        content hash, which `sync_examples` compares against the in-code hash
-        to skip unchanged examples. A key absent from the map has never been
-        synced."""
-        ...
-
-    async def upsert(
+    async def sparse_search(
         self,
         *,
-        key: str,
-        question: str,
-        hint_output: dict[str, Any] | None,
-        solution_output: dict[str, Any] | None,
-        embedding: list[float] | None,
-        content_hash: str = "",
-        domain_id: str | None = None,
-        grade: str | None = None,
-        school: str | None = None,
-    ) -> None: ...
-
-    async def prune(self, keep_keys: Sequence[str]) -> int:
-        """Delete bank rows whose `key` is not in `keep_keys` (examples
-        removed from the code). Returns the number of rows deleted."""
-        ...
-
-    async def list_examples(
-        self,
-        *,
-        has_hint: bool | None = None,
-        has_solution: bool | None = None,
-        search: str | None = None,
+        query: str,
         limit: int,
-        offset: int,
-    ) -> tuple[Sequence[FewShotExample], bool, int]:
-        """Paginated, filterable browse of the whole bank for `/admin`'s
-        Few-shot examples list — distinct from `retrieve` (embedding-ranked).
-        `has_hint`/`has_solution` filter on whether that output column is
-        populated; `search` matches `key`/`question` case-insensitively.
-        Newest first. Returns `(rows, has_more, total)`."""
+        collection_id: str | None = None,
+        principal_ids: Sequence[tuple[str, str]] | None = None,
+    ) -> list[tuple[Chunk, float]]:
+        """Postgres full-text search (`ts_rank`, higher = more relevant) —
+        raises `NotImplementedError` on a non-Postgres dialect (no silent
+        fallback)."""
         ...
 
-    async def get_example(self, key: str) -> FewShotExample | None: ...
+
+class FigureStore(Protocol):
+    """Contract for `figures` — cropped+captioned images extracted from a
+    source document (`ingestion.figures`), linked onto their nearest chunk
+    by `figure_key`."""
+
+    async def replace_for_document(self, document_id: str, figures: Sequence[Figure]) -> None: ...
+
+    async def get_by_key(self, object_key: str) -> Figure | None: ...
 
 
-class EscalationStore(Protocol):
-    """Contract for the `tool_escalations` audit trail — a computational
-    question none of the domain tool domains could answer with their own
-    tools, and the stronger-model, thinking-mode answer generated instead.
-    See `storages.postgres.models.ToolEscalation` for field meanings. Pure
-    record-keeping: reuse of a semantically similar prior answer is a
-    separate concern, handled by `EmbeddingCacheStore`/`SemanticCacheEntry`
-    (linked only loosely via `source_ref`, never through this Protocol).
-    `list_pending`/`mark_promoted`/`delete` back the maintenance CLI
-    (`tools.escalation.admin`, `just list-escalations` /
-    `promote-escalation` / `delete-escalation`); `list_all`/`get`/`update`
-    back the `/admin` review UI (`api.admin`)."""
+class IngestionJobStore(Protocol):
+    """Contract for `ingestion_jobs` — one row per (re)ingestion run,
+    written before parse/chunk/embed work starts so a durable "running"
+    state survives a mid-run crash (`ingestion.jobs`)."""
 
-    async def save(
-        self,
-        *,
-        tool_domain: str,
-        question: str,
-        model_chain: list[str],
-        thinking_budget_tokens: int,
-        reply_schema: str,
-        reply_payload: dict[str, Any],
-        thread_id: str | None,
-        user_id: int | None,
-        request_id: str | None,
-    ) -> ToolEscalation: ...
+    async def create(self, job: IngestionJob) -> IngestionJob: ...
 
-    async def list_pending(
-        self, *, tool_domain: str | None = None, limit: int = DEFAULT_PENDING_ESCALATION_LIMIT
-    ) -> list[ToolEscalation]: ...
+    async def finish(
+        self, job_id: str, *, state: str, error: str | None = None
+    ) -> IngestionJob | None: ...
 
-    async def list_all(
-        self,
-        *,
-        status: EscalationStatus | None = None,
-        source: str | None = None,
-        tool_domain: str | None = None,
-        limit: int,
-        offset: int,
-    ) -> tuple[Sequence[ToolEscalation], bool, int]: ...
-
-    async def get(self, escalation_id: str) -> ToolEscalation | None: ...
-
-    async def update(
-        self,
-        escalation_id: str,
-        *,
-        name: str | None = None,
-        status: EscalationStatus | None = None,
-    ) -> ToolEscalation | None: ...
-
-    async def mark_promoted(self, escalation_id: str) -> ToolEscalation | None: ...
-
-    async def delete(self, escalation_id: str) -> bool: ...
+    async def get(self, job_id: str) -> IngestionJob | None: ...
 
 
 class SessionStore(Protocol):
@@ -789,8 +726,7 @@ class EvalCatalogStore(Protocol):
     """Contract for the DB catalog synced from source (`just sync-evals`):
     upsert a suite plus its cases by `content_hash` (diff + write, no
     embedding — eval cases aren't embedded), and read the catalog for the
-    dashboard. Same incremental-sync shape as `ToolCatalogStore` /
-    `FewShotExampleStore`, minus the vector column."""
+    dashboard. Same incremental-sync shape as `ToolCatalogStore`, minus the vector column."""
 
     async def upsert_suite(self, suite: EvalSuite, cases: Sequence[EvalCaseRow]) -> None: ...
 

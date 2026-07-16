@@ -10,10 +10,10 @@ from evals.dataset_io import DatasetFormat, DatasetParseError, export_dataset, p
 def _case(**overrides) -> EvalCase:
     defaults = dict(
         id="case-1",
-        task="hint",
-        question="What is 2 + 2?",
-        expected_answer="4",
-        criteria=["answer_not_in_hints"],
+        task="chat",
+        question="What does our refund policy say?",
+        expected_answer="30 days",
+        criteria=["answer_correct"],
     )
     defaults.update(overrides)
     return EvalCase.model_validate(defaults)
@@ -21,7 +21,7 @@ def _case(**overrides) -> EvalCase:
 
 @pytest.mark.parametrize("fmt", [DatasetFormat.YAML, DatasetFormat.JSON, DatasetFormat.CSV])
 def test_round_trip_preserves_core_fields(fmt):
-    cases = [_case(), _case(id="case-2", task="solution", criteria=["final_answer_correct"])]
+    cases = [_case(), _case(id="case-2", criteria=["cites_source"])]
     content = export_dataset(cases, fmt)
     parsed = parse_dataset(content, fmt)
     assert [c.id for c in parsed] == ["case-1", "case-2"]
@@ -32,18 +32,12 @@ def test_round_trip_preserves_core_fields(fmt):
 @pytest.mark.parametrize("fmt", [DatasetFormat.YAML, DatasetFormat.JSON, DatasetFormat.CSV])
 def test_round_trip_preserves_optional_fields(fmt):
     case = _case(
-        student_attempt="I tried 3",
-        grade="8",
-        school="middle",
-        expected_tool="add",
-        expected_tool_args={"a": 1, "b": 2},
+        expected_tool="search_documents",
+        expected_tool_args={"query": "refund policy"},
     )
     parsed = parse_dataset(export_dataset([case], fmt), fmt)[0]
-    assert parsed.student_attempt == "I tried 3"
-    assert parsed.grade == "8"
-    assert parsed.school.value == "middle"
-    assert parsed.expected_tool == "add"
-    assert parsed.expected_tool_args == {"a": 1, "b": 2}
+    assert parsed.expected_tool == "search_documents"
+    assert parsed.expected_tool_args == {"query": "refund policy"}
 
 
 def test_parse_yaml_requires_list():
@@ -52,7 +46,10 @@ def test_parse_yaml_requires_list():
 
 
 def test_parse_collects_every_invalid_row():
-    bad = "- id: case-1\n  task: hint\n  question: no criteria\n- id: case-2\n  task: hint\n  question: also no criteria\n"
+    bad = (
+        "- id: case-1\n  task: chat\n  question: no criteria\n"
+        "- id: case-2\n  task: chat\n  question: also no criteria\n"
+    )
     with pytest.raises(DatasetParseError) as exc_info:
         parse_dataset(bad.encode("utf-8"), DatasetFormat.YAML)
     assert len(exc_info.value.errors) == 2
@@ -61,22 +58,21 @@ def test_parse_collects_every_invalid_row():
 def test_parse_csv_criteria_semicolon_split():
     csv_content = (
         "id,task,question,expected_answer,criteria\n"
-        'c1,hint,"2+2?",4,answer_not_in_hints;hints_progressive\n'
+        'c1,chat,"What is our refund policy?",30 days,answer_correct;cites_source\n'
     )
     cases = parse_dataset(csv_content.encode("utf-8"), DatasetFormat.CSV)
-    assert cases[0].criteria == ["answer_not_in_hints", "hints_progressive"]
+    assert cases[0].criteria == ["answer_correct", "cites_source"]
 
 
 def test_parse_csv_empty_optional_cells_become_none():
-    csv_content = "id,task,question,expected_answer,criteria\nc1,hint,q,,answer_not_in_hints\n"
+    csv_content = "id,task,question,expected_answer,criteria\nc1,chat,q,,answer_correct\n"
     cases = parse_dataset(csv_content.encode("utf-8"), DatasetFormat.CSV)
     assert cases[0].expected_answer is None
 
 
 def test_parse_csv_bad_tool_args_json_is_a_row_error():
     csv_content = (
-        "id,task,question,criteria,expected_tool_args\n"
-        "c1,hint,q,answer_not_in_hints,{not valid json}\n"
+        "id,task,question,criteria,expected_tool_args\nc1,chat,q,answer_correct,{not valid json}\n"
     )
     with pytest.raises(DatasetParseError):
         parse_dataset(csv_content.encode("utf-8"), DatasetFormat.CSV)

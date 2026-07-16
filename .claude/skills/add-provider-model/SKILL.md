@@ -24,10 +24,10 @@ All routing is config + two enums. Never type a raw `"provider:model"` string ou
 
 ## Retune task routing (no code change — say so instead of editing)
 
-- Task strength: `TASK_WEIGHTS='{"solution": "heavy"}'`
+- Task strength: `TASK_WEIGHTS='{"chat": "heavy"}'`
 - Any chain (tier or bespoke): `MODEL_CHAINS='{"heavy": ["openai:openai/gpt-4o"]}'` (OpenAI ids are OpenRouter vendor slugs) — overriding one key replaces just that chain, the rest keep their defaults
-- Bespoke per-task chain: `TASK_MODEL_CHAINS='{"hint": ["ollama:qwen3:4b"]}'`
-- Escalation threshold: `WEIGHT_ESCALATION_TOKEN_THRESHOLD=1000`
+- Bespoke per-task chain: `TASK_MODEL_CHAINS='{"chat": ["ollama:qwen3:4b"]}'`
+- Weight escalation threshold: `WEIGHT_ESCALATION_TOKEN_THRESHOLD=1000`
 
 ## Tests
 

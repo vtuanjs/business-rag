@@ -9,18 +9,60 @@ from contextlib import asynccontextmanager
 import opentelemetry.trace as otel_trace_api
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import tool as lc_tool
 from opentelemetry.util._once import Once
 
-from agents.context import TutorContext
-from agents.flows.tutor_flow import TutorFlow
-from agents.state import RoutingCommand, TutorState
+from agents.context import RagContext
+from agents.flows.rag_flow import RagFlow
+from agents.state import RagState
 from evals.runner import EvalCase, run_golden_set
-from modules.hint import HintOutput
-from task_type import TaskType
 from observability import otel
 from storages.postgres.models import SpanKind, TraceSession, TraceSessionKind
 from storages.postgres.store import PostgresSessionStore, PostgresTraceStore
-from tests.test_tool_loop import ScriptedGateway, tool_call_message
+from tools import TOOL_REGISTRY
+
+
+@lc_tool("query_business_data")
+async def _fake_query_business_data(view_name: str, filters: dict | None = None) -> str:
+    """Test double for query_business_data — no real DB access."""
+    return f"42 rows for {view_name}"
+
+
+def tool_call_message(name="query_business_data", args=None, call_id="call_1"):
+    return AIMessage(
+        content="",
+        tool_calls=[{"name": name, "args": args or {"view_name": "orders"}, "id": call_id}],
+    )
+
+
+class _StreamChunk:
+    def __init__(self, text=None, tool_calls=None):
+        self.text = text
+        self.tool_calls = tool_calls
+
+
+class ScriptedGateway:
+    """Returns scripted replies in order; records each call's kwargs."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    async def chat(self, messages, **kwargs):
+        self.calls.append({"messages": list(messages), **kwargs})
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    async def stream(self, messages, **kwargs):
+        self.calls.append({"messages": list(messages), **kwargs})
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        if reply.content:
+            yield _StreamChunk(text=reply.content)
+        yield _StreamChunk(tool_calls=getattr(reply, "tool_calls", None) or [])
 
 
 async def _drain_background_writes(before: set):
@@ -327,18 +369,23 @@ class TestToolRoutingSpanMetadata:
     ):
         from modules.router import RouterOutput
         from tools.router import ToolRouter
-        from tests.test_tool_router import ScriptedGateway, _stub_layers
+        from tests.test_tool_router import ScriptedGateway as RouterScriptedGateway
+        from tests.test_tool_router import _stub_layers
 
         monkeypatch.setenv(otel._ENV_FLAG, "1")
         otel.configure(trace_store_factory=sqlite_trace_store_factory)
         _stub_layers(
-            monkeypatch, domain_candidates=["math", "physics"], tool_names=["is_prime", "calculate"]
+            monkeypatch,
+            domain_candidates=["business_data"],
+            tool_names=["query_business_data"],
         )
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id="math", confidence=0.9)])
+        gw = RouterScriptedGateway(
+            [RouterOutput(reasoning="r", domain_id="business_data", confidence=0.9)]
+        )
 
         @otel.observe(name="tool_routing_test")
         async def run():
-            return await ToolRouter(gateway=gw).select_tools(query="is 7 prime?")
+            return await ToolRouter(gateway=gw).select_tools(query="how many orders?")
 
         token = otel.set_current_session(session_row.id)
         before = asyncio.all_tasks()
@@ -358,7 +405,7 @@ class TestToolRoutingSpanMetadata:
         # wrapper span this test builds around the call.
         span = next(s for s in spans if s.name == "select_tools")
         assert span.kind == SpanKind.ROUTING
-        assert span.attributes["metadata.router_domain_id"] == "math"
+        assert span.attributes["metadata.router_domain_id"] == "business_data"
         assert span.attributes["metadata.router_confidence"] == "0.9"
 
         # Layer 1a's own span (`_retrieve_domain_candidates` carries its own
@@ -367,22 +414,22 @@ class TestToolRoutingSpanMetadata:
         # where the lookup actually happened.
         domain_span = next(s for s in spans if s.name == "tool_domain_retrieval")
         assert domain_span.kind == SpanKind.AI_TOOL_DOMAIN_EXEMPLARS
-        assert domain_span.attributes["metadata.domain_candidates"] == "['math', 'physics']"
+        assert domain_span.attributes["metadata.domain_candidates"] == "['business_data']"
 
         # Layer 2 (`_retrieve`) now carries its own
         # `@observe(kind=SpanKind.AI_TOOL_EXEMPLARS)` span too.
         tool_span = next(s for s in spans if s.name == "tool_exemplar_retrieval")
         assert tool_span.kind == SpanKind.AI_TOOL_EXEMPLARS
-        assert tool_span.attributes["metadata.tool_candidates"] == "['is_prime', 'calculate']"
+        assert tool_span.attributes["metadata.tool_candidates"] == "['query_business_data']"
 
 
 class TestSessionAssembly:
-    """P4.4: a live flow run (through `open_session`, exactly as
+    """A live flow run (through `open_session`, exactly as
     `api.service.invoke_graph`/`stream_chat_events` use it) produces
     one `trace_sessions` row with child spans and scores — the end-to-end
     path `observe()`/`score_current_trace` were built for."""
 
-    async def test_hint_flow_run_produces_one_session_with_spans_and_scores(
+    async def test_chat_flow_run_produces_one_session_with_spans_and_scores(
         self, monkeypatch, file_trace_store_factory, file_session_store_factory
     ):
         monkeypatch.setenv(otel._ENV_FLAG, "1")
@@ -391,17 +438,15 @@ class TestSessionAssembly:
             session_store_factory=file_session_store_factory,
         )
 
-        gateway = ScriptedGateway(
-            [AIMessage(content="no tool needed"), HintOutput(hints=["a real hint"])]
-        )
-        state = TutorState(routing_command=RoutingCommand.HINT, question="2+2")
-        flow = TutorFlow(state, TutorContext(), gateway=gateway)
+        gateway = ScriptedGateway([AIMessage(content="Refunds are allowed within 30 days.")])
+        state = RagState(messages=[HumanMessage(content="What is our refund policy?")])
+        flow = RagFlow(state, RagContext(), gateway=gateway)
 
         before = asyncio.all_tasks()
-        async with otel.open_session(TraceSessionKind.HINT) as session_id:
+        async with otel.open_session(TraceSessionKind.CHAT) as session_id:
             assert session_id is not None
-            result = await flow.generate_hints()
-        assert result.hints == ["a real hint"]
+            result = await flow.chat_reply()
+        assert result[-1].content == "Refunds are allowed within 30 days."
         await _drain_background_writes(before)
 
         async with file_trace_store_factory() as store:
@@ -411,16 +456,16 @@ class TestSessionAssembly:
             session = await store.get(session_id)
 
         assert session is not None
-        assert session.kind == TraceSessionKind.HINT
+        assert session.kind == TraceSessionKind.CHAT
         assert session.ended_at is not None
-        assert any("generate_hints" in s.name for s in spans)
+        assert any("chat_reply" in s.name for s in spans)
         assert any(sc.name == "prompt_version" for sc in scores)
 
     async def test_chat_tool_call_span_stamps_tool_name_and_io(
         self, monkeypatch, file_trace_store_factory, file_session_store_factory
     ):
         """A tool-call span must be renamed off the generic `@observe`
-        default to identify which tool actually ran (`TutorFlow.
+        default to identify which tool actually ran (`RagFlow.
         _execute_tool`), with the raw args/result attached as input/output —
         the trace-waterfall gap `admin` sessions previously had no visibility
         into (a span literally named "tool_call" with no attributes)."""
@@ -429,14 +474,12 @@ class TestSessionAssembly:
             trace_store_factory=file_trace_store_factory,
             session_store_factory=file_session_store_factory,
         )
+        monkeypatch.setitem(TOOL_REGISTRY, "query_business_data", _fake_query_business_data)
 
-        gateway = ScriptedGateway([tool_call_message(), AIMessage(content="The answer is 20.")])
-        state = TutorState(
-            routing_command=RoutingCommand.CHAT,
-            messages=[HumanMessage(content="What is sqrt(144) + 8?")],
-        )
-        context = TutorContext(chat_tool_names=["calculate", "solve_equation"])
-        flow = TutorFlow(state, context, gateway=gateway)
+        gateway = ScriptedGateway([tool_call_message(), AIMessage(content="There were 42 orders.")])
+        state = RagState(messages=[HumanMessage(content="How many orders were placed?")])
+        context = RagContext(chat_tool_names=["query_business_data"])
+        flow = RagFlow(state, context, gateway=gateway)
 
         before = asyncio.all_tasks()
         async with otel.open_session(TraceSessionKind.CHAT) as session_id:
@@ -447,10 +490,10 @@ class TestSessionAssembly:
             spans = await store.spans_for_session(session_id)
 
         tool_span = next(s for s in spans if s.kind == SpanKind.TOOL)
-        assert tool_span.name == "tool_call:calculate"
-        assert tool_span.attributes["metadata.tool_name"] == "calculate"
-        assert "sqrt(144)" in tool_span.attributes["input"]
-        assert tool_span.attributes["output"] == "20"
+        assert tool_span.name == "tool_call:query_business_data"
+        assert tool_span.attributes["metadata.tool_name"] == "query_business_data"
+        assert "orders" in tool_span.attributes["input"]
+        assert tool_span.attributes["output"] == "42 rows for orders"
 
 
 class TestEvalCaseSessions:
@@ -467,20 +510,17 @@ class TestEvalCaseSessions:
             session_store_factory=file_session_store_factory,
         )
 
-        gateway = ScriptedGateway(
-            [AIMessage(content="no tool needed"), HintOutput(hints=["a hint"])]
-        )
+        gateway = ScriptedGateway([AIMessage(content="Refunds are allowed within 30 days.")])
         case = EvalCase(
-            id="hint-case",
-            task=TaskType.HINT,
-            question="Solve x^2 - 5x + 6 = 0",
-            expected_answer="x = 2",
-            criteria=["answer_not_in_hints"],
+            id="chat-case",
+            question="What is our refund policy?",
+            expected_answer="30 days",
+            criteria=["answer_correct"],
         )
 
         before = asyncio.all_tasks()
         results = await run_golden_set(
-            [case], gateway=gateway, context=TutorContext(), eval_run_id="run-123"
+            [case], gateway=gateway, context=RagContext(), eval_run_id="run-123"
         )
         await _drain_background_writes(before)
 
@@ -497,19 +537,18 @@ class TestEvalCaseSessions:
 
         async with file_trace_store_factory() as store:
             spans = await store.spans_for_session(session_id)
-        assert any(s.name == "eval:hint-case" for s in spans)
+        assert any(s.name == "eval:chat-case" for s in spans)
 
     async def test_disabled_tracing_leaves_session_id_none(self, monkeypatch):
         monkeypatch.delenv(otel._ENV_FLAG, raising=False)
-        gateway = ScriptedGateway([AIMessage(content="no tool needed"), HintOutput(hints=["h"])])
+        gateway = ScriptedGateway([AIMessage(content="Refunds are allowed within 30 days.")])
         case = EvalCase(
-            id="hint-case",
-            task=TaskType.HINT,
-            question="Solve x^2 - 5x + 6 = 0",
-            expected_answer="x = 2",
-            criteria=["answer_not_in_hints"],
+            id="chat-case",
+            question="What is our refund policy?",
+            expected_answer="30 days",
+            criteria=["answer_correct"],
         )
-        results = await run_golden_set([case], gateway=gateway, context=TutorContext())
+        results = await run_golden_set([case], gateway=gateway, context=RagContext())
         assert results[0].session_id is None
 
 

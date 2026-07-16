@@ -7,21 +7,12 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
 
-from pgvector.sqlalchemy import Vector
+from pgvector.sqlalchemy import HALFVEC, Vector
 from sqlalchemy import JSON, Column, Index, String, UniqueConstraint
 from sqlalchemy.dialects import postgresql
 from sqlmodel import Field, SQLModel
 
 from pkg.utils import naive_utcnow, uuid7
-
-# The escalation audit trail's default `source` — the product/app that
-# raised the escalation. A plain string (not an enum) since new sources are
-# expected as the platform grows; only the current default is named here.
-DEFAULT_ESCALATION_SOURCE = "ai_tutor"
-
-# Default page size for the escalation-backlog CLI (`just list-escalations`);
-# the `/admin` API has its own separate default (`admin.DEFAULT_ESCALATION_LIST_LIMIT`).
-DEFAULT_PENDING_ESCALATION_LIMIT = 50
 
 
 class UserType(StrEnum):
@@ -34,28 +25,11 @@ class UserType(StrEnum):
     ADMIN = "ADMIN"
 
 
-class EscalationStatus(StrEnum):
-    """Review lifecycle of a `ToolEscalation` row, moved forward by an admin
-    in `/admin` as a developer builds the real tool that would cover the
-    escalated question: newly recorded → being worked on → in QA → shipped
-    (`DONE`), or triaged as not worth a tool (`SKIPPED`). Both terminal
-    states (`DONE`/`SKIPPED`) also retire the row's cached answer: a semantic
-    cache entry linked to a `DONE`/`SKIPPED` escalation is no longer served
-    (`PostgresSemanticCacheStore.find_similar`), so the stale
-    fallback-reasoning answer stops being reused the moment it's resolved —
-    `DONE` because a real tool now covers it, `SKIPPED` because an admin has
-    judged the cached answer not trustworthy enough to keep serving."""
-
-    NEW = "NEW"
-    IN_PROGRESS = "IN_PROGRESS"
-    QA = "QA"
-    DONE = "DONE"
-    SKIPPED = "SKIPPED"
-
-
 # all-MiniLM-L6-v2's output dimension (ai_gateway.embeddings' default
 # embedding model) — pgvector's `vector` column type is fixed-dimension, so
 # this must match whatever model Settings.embedding_model_chain resolves to.
+# Used by the tool/criteria catalogs (AiTool*/SemanticCacheEntry), NOT by
+# RAG document/figure chunks — see RAG_EMBEDDING_DIM below for those.
 EMBEDDING_DIM = 384
 
 # `SemanticCacheEntry.embedding`'s column type: a pgvector `vector(EMBEDDING_DIM)`
@@ -71,6 +45,22 @@ EMBEDDING_DIM = 384
 # project's testing rule) has no pgvector extension, so tests exercise the
 # JSON fallback path instead.
 EmbeddingType = Vector(EMBEDDING_DIM).with_variant(JSON(), "sqlite")
+
+# BAAI/bge-m3's output dimension (RagSettings.rag_embedding_model_chain,
+# ai_gateway.embeddings) — the RAG document/figure chunk embedding model,
+# deliberately a separate dimension/column type from EMBEDDING_DIM above
+# (the tool/criteria catalogs' 384-dim all-MiniLM-L6-v2 embeddings): a larger
+# multilingual model suits long-form document retrieval better, and the two
+# embedding spaces are never compared against each other.
+RAG_EMBEDDING_DIM = 1024
+
+# `Chunk.embedding`/`Figure.embedding`'s column type: `halfvec` (half-
+# precision) rather than `vector` — roughly half the storage of `Vector` for
+# a negligible recall cost at this dimension, worthwhile given the volume of
+# chunks a real document corpus produces. Same `with_variant`-not-
+# `TypeDecorator` requirement as `EmbeddingType` above (preserves pgvector's
+# comparator for `.cosine_distance()`).
+RagEmbeddingType = HALFVEC(RAG_EMBEDDING_DIM).with_variant(JSON(), "sqlite")
 
 # `AiTool.tool_metadata`'s column type: JSONB on Postgres (so a GIN index can
 # accelerate the tenant/grade/role `WHERE` filters the 2-layer tool router
@@ -150,83 +140,14 @@ class UploadedFile(SQLModel, table=True):
     created_at: datetime = Field(default_factory=naive_utcnow)
 
 
-class ToolEscalation(SQLModel, table=True):
-    """Audit trail of escalation-tool-domain invocations — a computational
-    question none of the domain tool domains could answer with their own
-    tools, and the stronger-model, thinking-mode answer generated instead
-    (`tools.escalation`). Pure record-keeping, no similarity search
-    of its own: reuse of a semantically similar prior answer is a separate
-    concern, handled by `SemanticCacheEntry`/`PostgresSemanticCacheStore`
-    below (a row here and a row there both stem from the same escalation
-    call, linked only loosely via `SemanticCacheEntry.source_ref` — see that
-    model's docstring for why they aren't the same table). `reply_schema`/
-    `reply_payload` store the generated reply generically (the output
-    model's class name + its `model_dump(mode="json")`) so this table
-    doesn't need to import the tutor-domain packages' types. `tool_domain` scopes
-    listing (today always `"escalation"`, but any caller-chosen namespace
-    works). Reviewed later to decide whether a recurring gap deserves a real
-    tool — `promoted_at` marks that decision, so `WHERE promoted_at IS NULL`
-    finds the backlog. `reply_payload`/`model_chain` are plain `JSON`
-    columns (not Postgres `ARRAY`/native JSONB quirks) so this table also
-    works against the in-memory SQLite engine `tests/conftest.py` uses for
-    every other Postgres-backed test.
-
-    Admin-review fields (managed from `/admin`, `api.admin`):
-    `source` is the product/app that raised the escalation (default
-    `ai_tutor`); `name` is a human label an admin gives a triaged row
-    (unique, nullable until set); `status` is the review lifecycle
-    (`EscalationStatus`). All three are plain string columns for the same
-    SQLite-friendliness reason as `User.type`."""
-
-    __tablename__ = "tool_escalations"
-
-    id: str = Field(default_factory=uuid7, primary_key=True)
-    tool_domain: str = Field(index=True)
-    source: str = Field(
-        default=DEFAULT_ESCALATION_SOURCE,
-        sa_column=Column(
-            String, nullable=False, index=True, server_default=DEFAULT_ESCALATION_SOURCE
-        ),
-    )
-    name: str | None = Field(default=None, sa_column=Column(String, nullable=True, unique=True))
-    status: EscalationStatus = Field(
-        default=EscalationStatus.NEW,
-        sa_column=Column(
-            String, nullable=False, index=True, server_default=EscalationStatus.NEW.value
-        ),
-    )
-    question: str
-    model_chain: list[str] = Field(sa_column=Column(JSON, nullable=False))
-    thinking_budget_tokens: int
-    reply_schema: str
-    reply_payload: dict = Field(sa_column=Column(JSON, nullable=False))
-    thread_id: str | None = Field(default=None)
-    user_id: int | None = Field(default=None)
-    request_id: str | None = Field(default=None)
-    created_at: datetime = Field(default_factory=naive_utcnow, index=True)
-    promoted_at: datetime | None = Field(default=None)
-
-
 class SemanticCacheEntry(SQLModel, table=True):
     """Backend row for `ai_gateway.cache.SemanticCache` — a generic
-    embedding-similarity reply cache, deliberately its own table rather than
-    reusing `ToolEscalation`. The two look similar (both pair an embedding
-    with a cached reply) but serve different lifecycles: `ToolEscalation` is
-    an audit trail meant to record *every* escalation invocation for later
-    review, while this table is a pure cost-saving cache that a hit reads
-    from without generating a new audit event. Sharing one table conflated
-    them — a repeat question became a cache hit and silently stopped
-    appearing in the audit trail at all, undercounting exactly the
-    "recurring gap" signal `promoted_at`'s review workflow depends on.
-    `namespace` is the output schema's class name (mirrors `ToolEscalation.
-    reply_schema`), scoping lookups so different structured-output types
-    sharing this table never collide. `source_ref` is an opaque, optional
-    caller-supplied id (e.g. a `ToolEscalation.id`) with no meaning to this
-    table itself — `PostgresSemanticCacheStore.delete_by_ref` lets a caller
-    invalidate every cache row tied to that ref, which is how promoting an
-    escalation (`ToolEscalation.promoted_at`) stops a stale cached answer
-    from being served: `tools.escalation.admin`'s promote command
-    invalidates by the escalation's own id."""
+    embedding-similarity reply cache. `namespace` is the output schema's
+    class name, scoping lookups so different structured-output types sharing
+    this table never collide. `source_ref` is an opaque, optional
+    caller-supplied id with no meaning to this table itself —
+    `PostgresSemanticCacheStore.delete_by_ref` lets a caller invalidate
+    every cache row tied to that ref."""
 
     __tablename__ = "semantic_cache_entries"
 
@@ -337,7 +258,7 @@ class AiToolDomain(SQLModel, table=True):
     # Admin-owned kill-switch (`PATCH /admin/tool-domains/{domain_id}`), same
     # shape as `AiTool.enabled` — disabling a domain removes it from Layer 1a
     # candidates entirely, so every query in that domain falls through to
-    # escalation_tools_agent. Never written by `sync_tool_catalog`.
+    # search_documents. Never written by `sync_tool_catalog`.
     enabled: bool = Field(default=True, index=True)
     created_at: datetime = Field(default_factory=naive_utcnow)
     updated_at: datetime = Field(default_factory=naive_utcnow)
@@ -417,100 +338,178 @@ class AiToolExemplar(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=naive_utcnow)
 
 
-class ExampleOutputField(StrEnum):
-    """Which output column of `FewShotExample` a caller wants to retrieve
-    against — a question row may have either, both, or (in a future Chat
-    caller) neither yet. A fixed vocabulary referenced by both
-    `storages.interface.FewShotExampleStore` and
-    `examples.retriever.ExampleRetriever`, so it's an enum rather
-    than a raw `"hint_output"`/`"solution_output"` string repeated at both
-    call sites."""
+class DocumentStatus(StrEnum):
+    """Ingestion lifecycle of a `Document` row (`ingestion.sync`)."""
 
-    HINT = "hint_output"
-    SOLUTION = "solution_output"
+    PENDING = "PENDING"
+    PROCESSING = "PROCESSING"
+    READY = "READY"
+    FAILED = "FAILED"
 
 
-class FewShotExample(SQLModel, table=True):
-    """Curated worked example for dynamic few-shot prompt injection: one row
-    per question, embedded on `question` — same embed-authored-content-then-
-    retrieve pattern as the 2-layer tool router's catalogs (`AiTool`/
-    `AiToolExemplar`), applied to few-shot examples instead of tool
-    selection. `DEFAULT_HINT_PROMPT`/`DEFAULT_SOLUTION_PROMPT` carry no
-    examples of their own — this table is the sole source, so keeping it
-    synced (`just sync-examples`) and covering every domain matters more
-    than it would if this were merely supplementary.
+class Document(SQLModel, table=True):
+    """One ingested source (a PDF, report, policy, ...). `source_uri` is the
+    `/files/<key>` upload path (never raw bytes — ADR 0005's pattern
+    extended to documents), unique so re-ingesting the same upload updates
+    this row rather than duplicating it. `content_hash` (sha256 over the
+    parsed markdown, not raw bytes) is what `ingestion.sync` compares to
+    skip re-embedding an unchanged document. `collection_id` is a free-form
+    caller-chosen grouping (e.g. a department/workspace), optionally scoping
+    retrieval; `meta` is a free-form JSON bag for source-specific detail."""
 
-    One row per question, not per task: `hint_output`/`solution_output` are
-    independent nullable JSON payloads (`HintOutput`/`SolutionOutput.
-    model_dump()`) — a question may have either or both, so a caller
-    retrieves whichever column it needs (`examples.retriever`
-    filters to rows where that column is non-null) rather than the table
-    having a `task` discriminator and one row per task duplicating the same
-    question. This also means a future caller (e.g. Chat, once its own
-    reply is structured) can retrieve from this same table and ground on
-    `solution_output` with no schema change here.
-
-    `key` is the in-code identifier from `examples.bank`, unique
-    table-wide, so a sync can upsert/prune by identity rather than by
-    content. Kept in sync by `examples.catalog.sync_examples`
-    (`just sync-examples`), the same ops-step shape as `just sync-tools`.
-    `embedding` nullable and skipped-if-null on retrieve, same best-effort
-    rule as `PostgresSemanticCacheStore`/`AiToolExemplar`."""
-
-    __tablename__ = "few_shot_examples"
-    __table_args__ = (
-        Index(
-            "ix_few_shot_examples_embedding",
-            "embedding",
-            postgresql_using="hnsw",
-            postgresql_ops={"embedding": "vector_cosine_ops"},
-        ),
-    )
+    __tablename__ = "documents"
 
     id: str = Field(default_factory=uuid7, primary_key=True)
-    key: str = Field(unique=True, index=True)
-    question: str
-    # Denormalized from `ExampleSpec.domain`/`.grade`/`.school` so `retrieve`
-    # can filter before ranking instead of scanning the whole bank. Plain
-    # string columns, same as `AiTool.domain_id` — the tutor-domain
-    # `ToolDomain` enum and `examples.grades.GRADES` chain both live above
-    # this layer, never imported here. `grade`'s ordering (an example
-    # authored for a lower grade is usable for a higher-grade student,
-    # never the reverse) is resolved by the caller (`ExampleRetriever`)
-    # into an explicit `grade_in` list before it reaches `retrieve` — this
-    # column has no ordering of its own.
-    domain_id: str | None = Field(default=None, index=True)
-    grade: str | None = Field(default=None, index=True)
-    school: str | None = Field(default=None, index=True)
-    # `none_as_null=True`: SQLAlchemy's JSON type otherwise persists a Python
-    # `None` as the JSON literal `null` (a non-NULL value at the SQL level),
-    # not SQL `NULL` — which would make `retrieve`'s `column.is_not(None)`
-    # filter a no-op and leak a question with no hint example into HINT
-    # retrieval (and vice versa for SOLUTION).
-    hint_output: dict | None = Field(
-        default=None, sa_column=Column(JSON(none_as_null=True), nullable=True)
+    collection_id: str | None = Field(default=None, index=True)
+    source_uri: str = Field(unique=True, index=True)
+    title: str | None = Field(default=None)
+    mime: str | None = Field(default=None)
+    content_hash: str = Field(default="", index=True)
+    status: DocumentStatus = Field(
+        default=DocumentStatus.PENDING,
+        sa_column=Column(
+            String, nullable=False, index=True, server_default=DocumentStatus.PENDING.value
+        ),
     )
-    solution_output: dict | None = Field(
-        default=None, sa_column=Column(JSON(none_as_null=True), nullable=True)
-    )
-    embedding: list[float] | None = Field(
-        default=None, sa_column=Column(EmbeddingType, nullable=True)
-    )
-    content_hash: str = Field(default="")
+    page_count: int | None = Field(default=None)
+    meta: dict = Field(default_factory=dict, sa_column=Column("meta", MetadataType, nullable=False))
     created_at: datetime = Field(default_factory=naive_utcnow)
     updated_at: datetime = Field(default_factory=naive_utcnow)
 
 
+class Chunk(SQLModel, table=True):
+    """One retrieval unit within a `Document` (`ingestion.chunk`). `text` is
+    the clean chunk text shown to the user/judge; `context_header` (from
+    `ingestion.enrich`'s contextual-retrieval pass) is prepended only to the
+    *embedded* text, kept in its own column so the UI can show clean text.
+    `tsv` is a Postgres generated `tsvector` column (declared via
+    `sa.Computed(...)` in the Alembic migration, not here — SQLModel has no
+    portable way to express a generated column, so this field is
+    `server_default`d instead of written by the ORM) backing full-text
+    search (`retrieval.sparse`); `embedding` backs dense search
+    (`retrieval.dense`). `figure_key` links to the nearest `Figure` by page
+    proximity, when one exists on the same page."""
+
+    __tablename__ = "chunks"
+    __table_args__ = (
+        Index(
+            "ix_chunks_embedding",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "halfvec_cosine_ops"},
+        ),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    document_id: str = Field(foreign_key="documents.id", index=True)
+    ordinal: int
+    text: str
+    context_header: str | None = Field(default=None)
+    embedding: list[float] | None = Field(
+        default=None, sa_column=Column(RagEmbeddingType, nullable=True)
+    )
+    page_no: int | None = Field(default=None)
+    section_path: str | None = Field(default=None)
+    figure_key: str | None = Field(default=None)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class Figure(SQLModel, table=True):
+    """A cropped+captioned image extracted from a source document
+    (`ingestion.figures`). `object_key` is the `ObjectStore` key the cropped
+    PNG was uploaded under (same key scheme as `uploaded_files`); `caption`
+    is the vision-model-generated description, also embedded so a figure can
+    be retrieved by its own relevance alongside text chunks. `bbox` is the
+    page-relative crop rectangle, kept for provenance/debugging."""
+
+    __tablename__ = "figures"
+    __table_args__ = (
+        Index(
+            "ix_figures_embedding",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "halfvec_cosine_ops"},
+        ),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    document_id: str = Field(foreign_key="documents.id", index=True)
+    page_no: int | None = Field(default=None)
+    object_key: str = Field(unique=True, index=True)
+    caption: str | None = Field(default=None)
+    embedding: list[float] | None = Field(
+        default=None, sa_column=Column(RagEmbeddingType, nullable=True)
+    )
+    bbox: dict | None = Field(default=None, sa_column=Column("bbox", MetadataType, nullable=True))
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class IngestionJobState(StrEnum):
+    RUNNING = "RUNNING"
+    DONE = "DONE"
+    FAILED = "FAILED"
+
+
+class IngestionJob(SQLModel, table=True):
+    """One row per (re)ingestion run, written before parse/chunk/embed work
+    starts (`ingestion.jobs`) so a durable "running" state survives a
+    mid-run crash — `GET /ingestion-jobs/{id}` polls this."""
+
+    __tablename__ = "ingestion_jobs"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    document_id: str = Field(foreign_key="documents.id", index=True)
+    state: IngestionJobState = Field(
+        default=IngestionJobState.RUNNING,
+        sa_column=Column(
+            String, nullable=False, index=True, server_default=IngestionJobState.RUNNING.value
+        ),
+    )
+    error: str | None = Field(default=None)
+    started_at: datetime = Field(default_factory=naive_utcnow, index=True)
+    finished_at: datetime | None = Field(default=None)
+
+
+class DocumentAclPrincipalType(StrEnum):
+    USER = "user"
+    ROLE = "role"
+
+
+class DocumentAcl(SQLModel, table=True):
+    """Grants one principal (a user or a role) access to a `Document`. A
+    document with zero rows here is only reachable by callers that pass
+    `principal_ids=None` to `ChunkStore.dense_search`/`sparse_search`
+    (internal/unscoped callers) — any caller that passes a `principal_ids`
+    list, even `[]`, fails closed against a document with no matching row.
+    Indexed both directions: `(principal_type, principal_id, document_id)`
+    for "what can this principal see", `document_id` alone for "who can see
+    this document" (e.g. when revoking)."""
+
+    __tablename__ = "document_acl"
+    __table_args__ = (
+        Index(
+            "ix_document_acl_principal",
+            "principal_type",
+            "principal_id",
+            "document_id",
+        ),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    document_id: str = Field(foreign_key="documents.id", index=True)
+    principal_type: DocumentAclPrincipalType = Field(sa_column=Column(String, nullable=False))
+    principal_id: str
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
 class TraceSessionKind(StrEnum):
-    """What produced a trace session — a live tutor request (one per graph
-    invocation: chat/hint/solution) or an admin-triggered eval run. Grouping
-    every span/score under a session is what lets `/admin` show one logical
-    interaction instead of a flat stream of gateway calls (see
+    """What produced a trace session — a live chat request (one per graph
+    invocation) or an admin-triggered eval run. Grouping every span/score
+    under a session is what lets `/admin` show one logical interaction
+    instead of a flat stream of gateway calls (see
     `docs/tracing-in-admin.md` / ADR 0008)."""
 
     CHAT = "CHAT"
-    HINT = "HINT"
-    SOLUTION = "SOLUTION"
     EVAL = "EVAL"
 
 
@@ -518,32 +517,28 @@ class SpanKind(StrEnum):
     """The layer a `TraceSpan` was emitted from. `MODEL_ATTEMPT` carries the
     `ai_gateway.tracing.CallEvent` fields (one provider attempt);
     `GATEWAY_CALL` is the enclosing `AIGateway.chat`/`stream` orchestration;
-    `FLOW_METHOD` a `TutorFlow`/orchestration step with no more specific kind
+    `FLOW_METHOD` a `RagFlow`/orchestration step with no more specific kind
     below (e.g. `evals.runner`'s whole-case span); `TOOL` a bounded tool-loop
     execution;
     `KV_CACHE_HIT` a reply served from `AIGateway.chat`'s exact-match Redis
     cache (`ai_gateway.cache.KVCache`) without a model attempt;
-    `SEMANTIC_CACHE_HIT` a reply served from the escalation embedding-
-    similarity cache (`ai_gateway.cache.SemanticCache`) instead of a fresh
-    `EscalationModule` call; `AI_TOOL_DOMAIN_EXEMPLARS` the tool router's
-    Layer 1a embedding-ranked vector lookup over `AiToolDomainExemplar`
+    `SEMANTIC_CACHE_HIT` a reply served from an embedding-similarity cache
+    (`ai_gateway.cache.SemanticCache`) instead of a fresh model call;
+    `AI_TOOL_DOMAIN_EXEMPLARS` the tool router's Layer 1a embedding-ranked
+    vector lookup over `AiToolDomainExemplar`
     (`ToolRouter._retrieve_domain_candidates`) that narrows the query to
     candidate `ToolDomain`s; `AI_TOOL_EXEMPLARS` the router's Layer 2
     embedding-ranked vector lookup over `AiToolExemplar`
     (`ToolRouter._retrieve`) that ranks tools within the confirmed domain;
-    `FEW_SHOT_EXEMPLARS` the few-shot example bank's embedding-ranked vector
-    lookup over `FewShotExample` (`ExampleRetriever.retrieve`).
+    `RETRIEVAL` the `search_documents` tool's dense+sparse+RRF+rerank
+    pipeline (`tools.documents.search`); `INGESTION` one document's
+    parse/chunk/enrich/embed pipeline (`ingestion.sync.sync_document`).
 
-    The remaining members replace the old catch-all `FLOW_METHOD` with one
-    kind per `TutorFlow`/orchestration step, so the `/admin` waterfall reads
-    as "what kind of work" instead of every step showing the same generic
-    label: `CHAT`/`HINT`/`SOLUTION` are `TutorFlow.chat_reply`/
-    `.generate_hints`/`.generate_solution`; `ROUTING` is
-    `ToolRouter.select_tools` (both routing layers, bounding the
+    `CHAT` is `RagFlow.chat_reply`; `ROUTING` is `ToolRouter.select_tools`
+    (both routing layers, bounding the
     `AI_TOOL_DOMAIN_EXEMPLARS`/`AI_TOOL_EXEMPLARS` spans nested under it);
-    `SUMMARY` is `agents.memory.condense_history`; `ESCALATION` is
-    `EscalationAgent.run` (bounding a `SEMANTIC_CACHE_HIT` span on a cache
-    hit); `JUDGE` is one `JudgeModule` scoring call in `evals.runner`."""
+    `SUMMARY` is `agents.memory.condense_history`; `JUDGE` is one
+    `JudgeModule` scoring call in `evals.runner`."""
 
     GATEWAY_CALL = "GATEWAY_CALL"
     MODEL_ATTEMPT = "MODEL_ATTEMPT"
@@ -553,13 +548,11 @@ class SpanKind(StrEnum):
     SEMANTIC_CACHE_HIT = "SEMANTIC_CACHE_HIT"
     AI_TOOL_DOMAIN_EXEMPLARS = "AI_TOOL_DOMAIN_EXEMPLARS"
     AI_TOOL_EXEMPLARS = "AI_TOOL_EXEMPLARS"
-    FEW_SHOT_EXEMPLARS = "FEW_SHOT_EXEMPLARS"
+    RETRIEVAL = "RETRIEVAL"
+    INGESTION = "INGESTION"
     CHAT = "CHAT"
-    HINT = "HINT"
-    SOLUTION = "SOLUTION"
     ROUTING = "ROUTING"
     SUMMARY = "SUMMARY"
-    ESCALATION = "ESCALATION"
     JUDGE = "JUDGE"
 
 

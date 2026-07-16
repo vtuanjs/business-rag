@@ -17,7 +17,7 @@ from pkg.utils import redact_pii
 
 class GuardrailName(StrEnum):
     """The `GUARDRAIL_REGISTRY` name each `Guardrail` is keyed under — also
-    retyped in `TutorSettings.task_guardrails`'s default, so it's `StrEnum`
+    retyped in `RagSettings.task_guardrails`'s default, so it's `StrEnum`
     (that field stays `list[str]`-typed, since env-configured guardrail
     lists are plain JSON strings) rather than a bare string constant."""
 

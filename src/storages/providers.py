@@ -15,15 +15,17 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from storages.interface import (
     ChatCacheStore,
     ChatThreadStore,
+    ChunkStore,
     DailyStatStore,
+    DocumentStore,
+    FigureStore,
+    IngestionJobStore,
     JobCheckpointStore,
     CircuitBreakerStore,
     CriteriaCatalogStore,
     EmbeddingCacheStore,
-    EscalationStore,
     EvalCatalogStore,
     EvalRunStore,
-    FewShotExampleStore,
     ObjectStore,
     PromptCatalogStore,
     RefreshTokenStore,
@@ -36,14 +38,16 @@ from storages.interface import (
 )
 from storages.postgres import (
     PostgresChatThreadStore,
+    PostgresChunkStore,
     PostgresDailyStatStore,
+    PostgresDocumentStore,
+    PostgresFigureStore,
+    PostgresIngestionJobStore,
     PostgresJobCheckpointStore,
     PostgresCriteriaCatalogStore,
     PostgresEmbeddingCacheStore,
-    PostgresEscalationStore,
     PostgresEvalCatalogStore,
     PostgresEvalRunStore,
-    PostgresFewShotExampleStore,
     PostgresPromptCatalogStore,
     PostgresRefreshTokenStore,
     PostgresSemanticCacheStore,
@@ -86,14 +90,26 @@ async def get_uploaded_file_store(
     return PostgresUploadedFileStore(session)
 
 
-async def get_escalation_store_dep(
+async def get_document_store_dep(session: AsyncSession = Depends(get_session)) -> DocumentStore:
+    """Request-scoped `DocumentStore` for `POST /documents`/`/ingestion-jobs`."""
+    return PostgresDocumentStore(session)
+
+
+async def get_chunk_store_dep(session: AsyncSession = Depends(get_session)) -> ChunkStore:
+    """Request-scoped `ChunkStore` — kept for symmetry with the other
+    catalogs' `_dep` variant; retrieval itself opens its own session via
+    `get_chunk_store` below, called deep in a tool-execution path."""
+    return PostgresChunkStore(session)
+
+
+async def get_figure_store_dep(session: AsyncSession = Depends(get_session)) -> FigureStore:
+    return PostgresFigureStore(session)
+
+
+async def get_ingestion_job_store_dep(
     session: AsyncSession = Depends(get_session),
-) -> EscalationStore:
-    """Request-scoped `EscalationStore` for the `/admin` API
-    (`api.admin`) — the ordinary `Depends(get_session)` shape, unlike
-    the `get_escalation_store` async context manager below, which exists for
-    the CLI where there's no ambient request session to inject."""
-    return PostgresEscalationStore(session)
+) -> IngestionJobStore:
+    return PostgresIngestionJobStore(session)
 
 
 async def get_embedding_cache_store_dep(
@@ -102,16 +118,14 @@ async def get_embedding_cache_store_dep(
     """Request-scoped `EmbeddingCacheStore` for the `/admin` AI Gateway
     Semantic Cache panel — builds `PostgresSemanticCacheStore` directly
     (not the self-session-opening `PostgresEmbeddingCacheStore` wrapper
-    `get_embedding_cache_store` below returns), same ordinary
-    `Depends(get_session)` shape as `get_escalation_store_dep`."""
+    `get_embedding_cache_store` below returns)."""
     return PostgresSemanticCacheStore(session)
 
 
 async def get_session_store_dep(
     session: AsyncSession = Depends(get_session),
 ) -> SessionStore:
-    """Request-scoped `SessionStore` for the `/admin` sessions view — ordinary
-    `Depends(get_session)` shape, like `get_escalation_store_dep`. The trace
+    """Request-scoped `SessionStore` for the `/admin` sessions view. The trace
     *write* path (the OTel Postgres exporter) uses the `get_session_store`
     context manager below instead, having no ambient request session."""
     return PostgresSessionStore(session)
@@ -187,14 +201,6 @@ async def get_tool_domain_catalog_store_dep(
     return PostgresToolDomainCatalogStore(session)
 
 
-async def get_few_shot_example_store_dep(
-    session: AsyncSession = Depends(get_session),
-) -> FewShotExampleStore:
-    """Request-scoped `FewShotExampleStore` for the `/admin` Few-shot
-    examples list/detail — same shape as `get_tool_catalog_store_dep`."""
-    return PostgresFewShotExampleStore(session)
-
-
 async def get_object_store() -> ObjectStore:
     return RustfsObjectStore(get_boto_session())
 
@@ -230,23 +236,20 @@ def get_circuit_breaker_store() -> CircuitBreakerStore | None:
 
 
 @asynccontextmanager
-async def get_escalation_store() -> AsyncIterator[EscalationStore]:
-    """A second, structurally different exception to the `Depends`-only
-    pattern above (after `get_chat_cache_store`): called from
-    `tools.escalation.admin`, the maintenance CLI — deep inside a
-    script with no ambient request-scoped session, unlike every other store
-    here, there's no FastAPI request to hang a `Depends(get_session)` off
-    of. An async context manager (rather than a bare callable) so the
-    session it opens stays alive for the caller's `async with` block:
-    `async with get_escalation_store() as store: await store.save(...)`."""
+async def get_chunk_store() -> AsyncIterator[ChunkStore]:
+    """`ChunkStore` for the `search_documents` tool — an async context
+    manager (rather than a bare callable) so the session it opens stays
+    alive for the caller's `async with` block: called deep in a
+    tool-execution path with no ambient request-scoped session, unlike every
+    `_dep` provider above."""
     async with new_session_factory()() as session:
-        yield PostgresEscalationStore(session)
+        yield PostgresChunkStore(session)
 
 
 @asynccontextmanager
 async def get_session_store() -> AsyncIterator[SessionStore]:
     """`SessionStore` for the OTel Postgres exporter — same own-session
-    reasoning as `get_escalation_store`: the exporter writes spans from a
+    reasoning as `get_chunk_store`: the exporter writes spans from a
     background span-processor callback, not a FastAPI request, so there's no
     ambient `Depends(get_session)` to hang off of."""
     async with new_session_factory()() as session:
@@ -331,7 +334,7 @@ async def get_eval_run_store() -> AsyncIterator[EvalRunStore]:
 async def get_tool_catalog_store() -> AsyncIterator[ToolCatalogStore]:
     """`ToolCatalogStore` for the 2-layer tool router and the `just
     sync-tools` catalog sync — an async context manager, same shape and
-    reasoning as `get_escalation_store`: both callers (a tool-selection path
+    reasoning as `get_chunk_store`: both callers (a tool-selection path
     deep in a flow, and a CLI sync job) run with no ambient request-scoped
     session to hang a `Depends(get_session)` off of, so this opens its own
     session for the caller's `async with` block. Callers treat a failure
@@ -350,37 +353,21 @@ async def get_tool_domain_catalog_store() -> AsyncIterator[ToolDomainCatalogStor
         yield PostgresToolDomainCatalogStore(session)
 
 
-@asynccontextmanager
-async def get_few_shot_example_store() -> AsyncIterator[FewShotExampleStore]:
-    """`FewShotExampleStore` for `examples.retriever.ExampleRetriever`
-    and the `just sync-examples` bank sync — same shape and reasoning as
-    `get_tool_catalog_store`: both callers (a hint/solution flow call, and a
-    CLI sync job) run with no ambient request-scoped session to hang a
-    `Depends(get_session)` off of. Callers treat a failure (DB unconfigured/
-    unreachable) as "no examples available" and fall back, same best-effort
-    spirit as the embedding cache."""
-    async with new_session_factory()() as session:
-        yield PostgresFewShotExampleStore(session)
-
-
 def get_embedding_cache_store() -> EmbeddingCacheStore:
-    """Builds an `EmbeddingCacheStore` for `ai_gateway.cache.SemanticCache` —
-    called from `tools.escalation.agent`. A plain callable, not a
-    FastAPI `Depends` provider or an async context manager like
-    `get_escalation_store` above — `PostgresEmbeddingCacheStore` opens its
-    own short-lived session per `find_similar`/`save`/`delete_by_ref` call
-    rather than holding one open across them (there's often a slow model
-    call in between the lookup and the save), so there's no session for
-    this factory to manage on the caller's behalf. Backed by its own
-    `semantic_cache_entries` table, not `tool_escalations` — see
+    """Builds an `EmbeddingCacheStore` for `ai_gateway.cache.SemanticCache`.
+    A plain callable, not a FastAPI `Depends` provider or an async context
+    manager like `get_chunk_store` above — `PostgresEmbeddingCacheStore`
+    opens its own short-lived session per `find_similar`/`save`/
+    `delete_by_ref` call rather than holding one open across them (there's
+    often a slow model call in between the lookup and the save), so there's
+    no session for this factory to manage on the caller's behalf. Backed by
+    its own `semantic_cache_entries` table — see
     `storages.postgres.models.SemanticCacheEntry`."""
     return PostgresEmbeddingCacheStore()
 
 
 async def invalidate_embedding_cache(source_ref: str) -> None:
-    """Deletes every semantic-cache entry tagged with `source_ref` — how
-    promoting an escalation (`tools.escalation.admin`'s promote
-    command) stops a stale cached answer from being served immediately,
-    even before a real tool exists to replace it. Best-effort, same as
-    every other `PostgresEmbeddingCacheStore` operation."""
+    """Deletes every semantic-cache entry tagged with `source_ref`.
+    Best-effort, same as every other `PostgresEmbeddingCacheStore`
+    operation."""
     await PostgresEmbeddingCacheStore().delete_by_ref(source_ref)

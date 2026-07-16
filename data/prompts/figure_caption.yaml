@@ -1,0 +1,9 @@
+name: figure_caption
+description: Vision captioning for a figure cropped out of a source document
+prompt: |-
+  You are given an image cropped from a business document (a chart, diagram,
+  table, or photo). Write a concise, factual caption describing what it shows.
+  Only describe what is visibly present — never infer or invent data points,
+  labels, or values you cannot actually read in the image. If the image is
+  illegible or you're unsure of a detail, say so rather than guessing. Output
+  only the caption text, nothing else.

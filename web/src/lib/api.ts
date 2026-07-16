@@ -1,4 +1,5 @@
-// Authenticated client for /tutor/* and /files/* (and /health, which ignores the header).
+// Authenticated client for /chat/*, /documents, /ingestion-jobs/*, and
+// /files/* (and /health, which ignores the header).
 // Every call attaches the current access token; a 401 triggers exactly one
 // refresh-and-retry via lib/auth.ts before giving up and forcing a re-login.
 import { apiUrl } from "./config";
@@ -166,19 +167,17 @@ export interface ChatStreamBody {
   message: string;
   thread_id: string | null;
   image_path: string | null;
-  grade?: string | null;
-  school?: string | null;
 }
 
 export type ChatStreamEventHandler = (event: string, data: string) => void;
 
-// Consumes an SSE response from /tutor/chat/stream, invoking `onEvent(event,
+// Consumes an SSE response from /chat/stream, invoking `onEvent(event,
 // data)` per frame. sse-starlette emits CRLF frame separators.
 export async function streamChat(
   body: ChatStreamBody,
   onEvent: ChatStreamEventHandler
 ): Promise<void> {
-  const res = await authedFetch("/tutor/chat/stream", {
+  const res = await authedFetch("/chat/stream", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

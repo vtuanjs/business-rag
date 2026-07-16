@@ -26,14 +26,15 @@ never nothing, never a broad rebind of every domain's tools:
     catalog, embedding/DB error, or genuinely nothing close — or Layer 1b
     rejects every candidate: null id, hallucinated id, confidence below
     `router_confidence_threshold`, or a gateway error) — bind only
-    `escalation_tools_agent`, with `CATEGORY_NOT_SUPPORTED_NOTICE` injected
+    `search_documents`, with `CATEGORY_NOT_SUPPORTED_NOTICE` injected
     into the model's context so it knows why no domain tool is available.
   - Domain found but Layer 2 finds nothing (empty/unsynced tool catalog,
-    embedding/DB error) — bind only `escalation_tools_agent`, no notice
-    needed (its presence is the signal: use it if exact computation is
-    still required, otherwise answer directly).
+    embedding/DB error) — bind only `search_documents`, no notice needed
+    (its presence is the signal: search the knowledge base if the domain
+    tool isn't applicable, otherwise answer directly).
 
-`escalation_tools_agent` is bound on *every* call, unconditionally.
+`search_documents` is bound on *every* call, unconditionally — it is the
+core RAG capability, not something routing should gate.
 
 Only the *infrastructure* half of those degraded outcomes (embedding/DB error,
 or Layer 1b's model chain exhausted) emits the `router_degraded` Langfuse score
@@ -43,9 +44,9 @@ router working as intended. See that constant for why the canary exists.
 
 `select_tools`'s `raw_tool_names` is a narrow escape hatch, not an ACL: pass
 explicit raw tool names to bypass routing entirely and bind exactly those
-(plus escalation) — used by the offline test suite and any caller that
+(plus search_documents) — used by the offline test suite and any caller that
 wants to pin specific tools without paying for a routing round-trip. Leave
-it empty (the default for every task's `TutorSettings.task_tools` entry) to
+it empty (the default for every task's `RagSettings.task_tools` entry) to
 always get full-catalog routing.
 """
 
@@ -64,7 +65,7 @@ from modules.router import (
     default_router_config,
 )
 from observability.otel import observe, score_current_trace, update_current_span
-from settings import get_settings as get_tutor_settings
+from settings import get_settings as get_rag_settings
 from status import StatusStage, emit_status
 from task_type import TaskType
 from tool_names import DomainToolName, ToolDomain
@@ -76,15 +77,15 @@ logger = logging.getLogger(__name__)
 
 CATEGORY_NOT_SUPPORTED_NOTICE = (
     "Domain/category not supported for this request — no specialized tool "
-    "domain matches it. If exact computation is still needed, use "
-    "escalation_tools_agent; otherwise answer directly."
+    "domain matches it. Use search_documents to check the knowledge base; "
+    "otherwise answer directly."
 )
 
 _ALL_DOMAIN_IDS = [g.value for g in ToolDomain]
 
 # Deterministic canary for *silent* routing degradation. The router degrades to
-# escalation-only for two very different reasons: a correct verdict (a
-# conceptual message, or a hard problem it deliberately hands to escalation —
+# search_documents-only for two very different reasons: a correct verdict (a
+# conceptual message, or a hard problem it deliberately hands to search_documents —
 # null/low-confidence/hallucinated domain id, or no vector candidates) versus an
 # infrastructure failure (embedding/DB error, or the Layer-1b confirmation model
 # being unavailable / returning unparseable structured output through the whole
@@ -125,13 +126,13 @@ class ToolSelection:
     `domain_matched` is True only when Layers 1+2 positively resolved a
     specific compute domain *and* bound its raw tools — i.e. the router is
     confident this query needs computation. It stays False for both degraded
-    paths (escalation-only) and for the `raw_tool_names` bypass. A caller can
+    paths (search_documents-only) and for the `raw_tool_names` bypass. A caller can
     use it to force a tool call (`tool_choice="required"`) when a weak model
     would otherwise ignore the mandatory-tool instruction and answer from its
     own (unreliable) arithmetic.
 
     `domain` is the matched `ToolDomain` when `domain_matched` is True, else
-    `None` — threaded down into each tool-call span (`TutorFlow._execute_tool`)
+    `None` — threaded down into each tool-call span (`RagFlow._execute_tool`)
     so a trace shows which domain Layer 1+2 resolved to, not just that some
     domain matched."""
 
@@ -153,12 +154,12 @@ class ToolRouter:
     async def select_tools(
         self, *, query: str, raw_tool_names: list[str] | None = None
     ) -> ToolSelection:
-        escalation = TOOL_REGISTRY[DomainToolName.ESCALATION]
+        search_documents = TOOL_REGISTRY[DomainToolName.SEARCH_DOCUMENTS]
 
         if raw_tool_names:
             # Explicit override — bypass routing entirely and bind exactly
-            # these, plus escalation. No routing work, so no status.
-            return ToolSelection(tools=[*resolve_tools(raw_tool_names), escalation])
+            # these, plus search_documents. No routing work, so no status.
+            return ToolSelection(tools=[*resolve_tools(raw_tool_names), search_documents])
 
         # Real routing work follows (embedding lookups + a RouterModule call),
         # so surface it as its own step rather than hiding under the caller's
@@ -166,23 +167,23 @@ class ToolRouter:
         emit_status(StatusStage.SELECTING_TOOLS)
         domain = await self._classify(query)
         if domain is None:
-            return ToolSelection(tools=[escalation], notice=CATEGORY_NOT_SUPPORTED_NOTICE)
+            return ToolSelection(tools=[search_documents], notice=CATEGORY_NOT_SUPPORTED_NOTICE)
 
         names = await self._retrieve(query, domain)
         tools = resolve_tools(names)
         if not tools:
             # Layer 2 couldn't narrow within the matched domain — rely on
-            # escalation rather than binding the whole domain unfiltered.
-            return ToolSelection(tools=[escalation])
+            # search_documents rather than binding the whole domain unfiltered.
+            return ToolSelection(tools=[search_documents])
 
-        return ToolSelection(tools=[*tools, escalation], domain_matched=True, domain=domain)
+        return ToolSelection(tools=[*tools, search_documents], domain_matched=True, domain=domain)
 
     async def _classify(self, query: str) -> ToolDomain | None:
         candidates = await self._retrieve_domain_candidates(query)
         if not candidates:
             return None
 
-        settings = get_tutor_settings()
+        settings = get_rag_settings()
         model_chain = settings.model_chain_for(TaskType.ROUTER, input_chars=len(query))
         module = RouterModule(default_router_config(model_chain), gateway=self.gateway)
         try:
@@ -218,7 +219,7 @@ class ToolRouter:
 
     @observe(name="tool_domain_retrieval", kind=SpanKind.AI_TOOL_DOMAIN_EXEMPLARS)
     async def _retrieve_domain_candidates(self, query: str) -> list[ToolDomain]:
-        settings = get_tutor_settings()
+        settings = get_rag_settings()
         try:
             embedding = await embed_text(query)
             async with get_tool_domain_catalog_store() as store:
@@ -242,7 +243,7 @@ class ToolRouter:
 
     @observe(name="tool_exemplar_retrieval", kind=SpanKind.AI_TOOL_EXEMPLARS)
     async def _retrieve(self, query: str, domain: ToolDomain) -> list[str]:
-        settings = get_tutor_settings()
+        settings = get_rag_settings()
         try:
             embedding = await embed_text(query)
             async with get_tool_catalog_store() as store:

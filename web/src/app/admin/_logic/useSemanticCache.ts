@@ -9,8 +9,8 @@ import type {
 const PAGE_SIZE = 20;
 
 // Loads a page of semantic (embedding-similarity) cache entries for the AI
-// Gateway tab's Semantic Cache panel. Mirrors useEscalations.ts's
-// limit/offset + has_more shape (ai_tutor.api.admin.list_semantic_cache_entries).
+// Gateway tab's Semantic Cache panel. Mirrors useTools.ts's
+// limit/offset + has_more shape (api.admin.list_semantic_cache_entries).
 // No namespace filter: namespace is an internal per-query cache-shard key
 // (near-unique per question), not an admin-meaningful category.
 export function useSemanticCache() {

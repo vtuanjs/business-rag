@@ -42,7 +42,7 @@ async def _seed_suite(session_factory, *, name="golden-set", case_ids=("case-1",
             EvalCaseRow(
                 suite_id="",
                 case_id=case_id,
-                task="hint",
+                task="chat",
                 question=f"question for {case_id}",
                 expected_answer="42",
                 criteria=["answer_not_in_hints"],

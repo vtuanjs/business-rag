@@ -1,37 +1,34 @@
 ---
 name: add-capability
-description: Scaffold a new tutor capability end-to-end (module → flow → graph node → API → settings → tests). Use when asked to add a new feature/capability/command to the tutor, e.g. "add a quiz generator" or "add concept explanations".
+description: Scaffold a new LLM-backed capability end-to-end (module → task type → settings → call site → tests). Use when asked to add a new feature/task to the RAG backend, e.g. "add a document summarizer" or "add a query-rewriting step".
 ---
 
-# Add a tutor capability
+# Add a capability
 
-Work through the layers bottom-up. Use `hint` as the reference implementation at every step (`src/modules/hint.py`, then follow its call path upward).
+Work through the layers bottom-up. Use `modules/summary.py` as the reference implementation for a single typed LLM call, or `agents/flows/rag_flow.py`'s `chat_reply` for a multi-step orchestration.
 
 ## Steps
 
-1. **Task identity** — add a member to `TaskType` (`src/task_type.py`) and to `RoutingCommand` (`src/agents/state.py`). Same string value for both.
+1. **Task identity** — add a member to `TaskType` (`src/task_type.py`).
 
-2. **Module** (`src/modules/<name>.py`) — copy the `hint.py` shape:
-   - `DEFAULT_<NAME>_PROMPT` constant (the system prompt, written as a contract: role, hard rules, output expectations)
+2. **Module** (`src/modules/<name>.py`) — copy `modules/summary.py`'s shape:
+   - `DEFAULT_<NAME>_PROMPT = load_prompt("<name>").prompt`, backed by a new `data/prompts/<name>.yaml` (prompts are config — never a Python string literal)
    - `<Name>Input` / `<Name>Output` Pydantic models (constrain outputs: `min_length`, enums, etc.)
    - `<Name>Module(BaseModule[Input, Output])` with `output_schema` and `render_input`
    - `default_<name>_config() -> ModuleConfig`
 
-3. **Flow** — add a `generate_<name>` method to `TutorFlow` (or a new flow class if it's multi-step), building the module from `TutorContext` fields.
+3. **Call site** — decide whether this is:
+   - part of the existing chat turn (call the module from `RagFlow.chat_reply`, e.g. how `condense_history` calls `SummaryModule`), or
+   - a new standalone flow + endpoint (add a flow class under `agents/flows/`, a route in `api/app.py`, following the `/chat/stream` pattern for request shape/error mapping — `AllProvidersFailedError`/`GatewayError` → 503), or
+   - an ingestion-time step (follow `ingestion/enrich.py`'s shape — a module called once per chunk/document from `ingestion/sync.py`).
 
-4. **Context** (`agents/context.py`) — add `<name>_model_chain`, `<name>_temperature`, and `<name>_system_prompt` (use `_prompt_field` so it's editable in LangGraph Studio). Optional per-task knobs follow the same pattern: `<name>_max_tokens`, and `<name>_thinking`/`<name>_thinking_budget_tokens` if the task benefits from extended reasoning (see `solution_*` — a safe no-op on models without a thinking mode).
+4. **Context/config** — if it's a chat-turn addition, thread its model chain/temperature/prompt through `agents/context.py::RagContext` (use `_prompt_field` so it's editable in LangGraph Studio). If it's ingestion-time, it just needs a `TaskType` weight — no context field.
 
-5. **State** (`state.py`) — add the output field; extend `validate_command_requirements` if the command has required inputs.
+5. **Settings** (`src/settings.py`) — give the task a weight in `task_weights` (light = cheap/simple, standard = default, heavy = needs the strongest models). If the capability takes free-form user input, consider granting input guardrails via `task_guardrails` (registry: `ai_gateway/guardrails/__init__.py`).
 
-6. **Graph** (`graph.py`) — add the node (3 lines: flow, call, state delta), register it in `add_conditional_edges` and `add_edge(..., END)`, and extend `default_context(state)` with `settings.model_chain_for(TaskType.<NAME>, input_chars=...)`.
+6. **Tests** — module tests with a stubbed gateway (`ScriptedGateway`-style, see `tests/test_tool_router.py`/`tests/test_evals.py`) if there's logic beyond a single call. Consider adding an `EvalCase` (`data/evals/<id>.yaml`) for the new capability — `just eval`/CI gates on `CRITERION_THRESHOLDS`.
 
-7. **Settings** (`src/settings.py`) — give the task a weight in `task_weights` (light = cheap/simple, standard = default, heavy = needs the strongest models). Grant tools in `task_tools` only if the capability should call them. If the capability takes free-form user input, consider granting input guardrails in `task_guardrails` (registry: `ai_gateway/guardrails/__init__.py`).
-
-8. **API** (`src/api/app.py`) — request model + endpoint following `POST /tutor/hints`; map `AllProvidersFailedError` → 503 via `_invoke`. If the capability should accept an uploaded image, follow the hints/solution pattern: optional `image_path` on the request, hydrated via `_hydrate_image_url` into a `data:` URI state field, with the module's `render_input` returning a multimodal content list.
-
-9. **Tests** — extend `tests/test_graph.py` (routing + validation, stub the flow) and add module/flow tests with `ScriptedGateway` if there's logic beyond a single call. Consider adding an `EvalCase` for the new capability in `evals/__main__.py` — CI's eval job gates on `CRITERION_THRESHOLDS`.
-
-10. **Docs** — update the Endpoints section in `CLAUDE.md` and `README.md`.
+7. **Docs** — update the Endpoints section in `CLAUDE.md` and `README.md` if a new route was added.
 
 ## Gate
 

@@ -17,7 +17,7 @@ class StorageSettings(BaseSettings):
     # Postgres DSN (async driver). Defaults to the docker-compose Postgres
     # started by `just up`. Configurable via env:
     # DATABASE_URL=postgresql+asyncpg://user:pass@host:port/db
-    database_url: str = "postgresql+asyncpg://ai_tutor:ai_tutor@localhost:5433/ai_tutor"
+    database_url: str = "postgresql+asyncpg://rag:rag@localhost:5433/rag"
 
 
 @lru_cache

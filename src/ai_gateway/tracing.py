@@ -13,7 +13,7 @@ between the two.
 `LoggingTracer` is the first real backend: one JSON line per lifecycle event
 on a dedicated `ai_gateway.tracing` logger, so `get_gateway()` events are
 queryable in `logs/app.log` today (see api.app's handler setup) with
-no import back into the tutor-domain packages — the logger just inherits whatever
+no import back into the business-domain packages — the logger just inherits whatever
 handlers/formatters/context filters (request/thread/user id) the host app
 already attached to the root logger. `event.error` is redacted with
 `pkg.utils.redact_pii` (the same pattern set `ai_gateway.guardrails.PIIRedactor`
@@ -146,7 +146,7 @@ class LoggingTracer:
     """Structured-log exporter: one JSON line per lifecycle event, logged
     through the standard `logging` module so it picks up whatever handlers
     the host app configured (console/file, request-id filter, level) without
-    `ai_gateway` depending on the tutor-domain packages' app wiring at all."""
+    `ai_gateway` depending on the business-domain packages' app wiring at all."""
 
     def on_call_start(
         self,
@@ -248,7 +248,7 @@ class OtelTracer:
     `opentelemetry.trace.get_tracer(...)`, which returns a proxy that
     forwards to whatever `TracerProvider` is registered globally
     (`observability.otel.configure()` sets it at startup). Either way this
-    class needs no reference to `observability` (or the tutor-domain packages) at all, and
+    class needs no reference to `observability` (or the business-domain packages) at all, and
     is a safe no-op when tracing isn't configured — the ambient default
     tracer drops every span. A span carries `cost_usd` as a plain attribute
     rather than emitting a score directly (`ai_gateway` cannot call

@@ -1,13 +1,9 @@
 """API tests for the `/admin` tool-catalog surfaces (`api.admin`): read-only
-browsers over the 2-layer tool router's catalogs (`just sync-tools`) and the
-few-shot example bank (`just sync-examples`) — no live model calls, no real
-Postgres, same rule the rest of the suite follows."""
+browsers over the 2-layer tool router's catalogs (`just sync-tools`) — no
+live model calls, no real Postgres, same rule the rest of the suite
+follows."""
 
-from storages.postgres.store import (
-    PostgresFewShotExampleStore,
-    PostgresToolCatalogStore,
-    PostgresToolDomainCatalogStore,
-)
+from storages.postgres.store import PostgresToolCatalogStore, PostgresToolDomainCatalogStore
 
 
 async def _seed_tool(session_factory, *, name="add", domain_id="math", description=None):
@@ -29,18 +25,6 @@ async def _seed_domain(session_factory, *, domain_id="math"):
         store = PostgresToolDomainCatalogStore(session)
         await store.upsert(domain_id=domain_id, description="arithmetic and algebra")
         await store.replace_exemplars(domain_id=domain_id, exemplars=[("solve for x", None)])
-
-
-async def _seed_example(session_factory, *, key="add_example"):
-    async with session_factory() as session:
-        store = PostgresFewShotExampleStore(session)
-        await store.upsert(
-            key=key,
-            question="What is 2 + 2?",
-            hint_output={"hints": ["think about addition"]},
-            solution_output=None,
-            embedding=None,
-        )
 
 
 class TestTools:
@@ -168,64 +152,3 @@ class TestToolDomains:
             "/admin/tool-domains/does-not-exist", json={"enabled": False}, headers=admin_headers
         )
         assert response.status_code == 404
-
-
-class TestFewShotExamples:
-    async def test_list_examples_requires_admin(self, client, auth_headers):
-        response = await client.get("/admin/examples", headers=auth_headers)
-        assert response.status_code == 403
-
-    async def test_list_examples_returns_rows(self, client, admin_headers, db_session_factory):
-        await _seed_example(db_session_factory)
-        response = await client.get("/admin/examples", headers=admin_headers)
-        assert response.status_code == 200
-        body = response.json()
-        assert len(body["items"]) == 1
-        assert body["items"][0]["key"] == "add_example"
-        assert body["items"][0]["has_hint"] is True
-        assert body["items"][0]["has_solution"] is False
-        assert "hint_output" not in body["items"][0]
-
-    async def test_get_example_returns_output(self, client, admin_headers, db_session_factory):
-        await _seed_example(db_session_factory)
-        response = await client.get("/admin/examples/add_example", headers=admin_headers)
-        assert response.status_code == 200
-        body = response.json()
-        assert body["hint_output"] == {"hints": ["think about addition"]}
-        assert body["solution_output"] is None
-
-    async def test_get_missing_example_404s(self, client, admin_headers):
-        response = await client.get("/admin/examples/does-not-exist", headers=admin_headers)
-        assert response.status_code == 404
-
-    async def test_list_examples_filters_by_has_solution(
-        self, client, admin_headers, db_session_factory
-    ):
-        await _seed_example(db_session_factory, key="hint_only")
-        async with db_session_factory() as session:
-            await PostgresFewShotExampleStore(session).upsert(
-                key="solution_only",
-                question="What is 3 + 3?",
-                hint_output=None,
-                solution_output={"overview": "o", "steps": ["s"], "final_answer": "6"},
-                embedding=None,
-            )
-        response = await client.get("/admin/examples?has_solution=true", headers=admin_headers)
-        assert response.status_code == 200
-        keys = [item["key"] for item in response.json()["items"]]
-        assert keys == ["solution_only"]
-
-    async def test_list_examples_filters_by_search(self, client, admin_headers, db_session_factory):
-        await _seed_example(db_session_factory, key="add_example")
-        async with db_session_factory() as session:
-            await PostgresFewShotExampleStore(session).upsert(
-                key="other_example",
-                question="What is the capital of France?",
-                hint_output={"hints": ["think geography"]},
-                solution_output=None,
-                embedding=None,
-            )
-        response = await client.get("/admin/examples?search=capital", headers=admin_headers)
-        assert response.status_code == 200
-        keys = [item["key"] for item in response.json()["items"]]
-        assert keys == ["other_example"]

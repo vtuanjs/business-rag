@@ -1,4 +1,4 @@
-"""Tests for the guardrail pipeline in TutorFlow and the guardrail
+"""Tests for the guardrail pipeline in RagFlow and the guardrail
 implementations themselves (PII redaction, prompt-injection heuristics)."""
 
 import pytest
@@ -11,19 +11,30 @@ from ai_gateway.guardrails import (
     PromptInjectionFilter,
     resolve_guardrails,
 )
-from agents.context import TutorContext
-from agents.flows.tutor_flow import TutorFlow
-from agents.state import RoutingCommand, TutorState
+from agents.context import RagContext
+from agents.flows.rag_flow import RagFlow
+from agents.state import RagState
 
-from tests.test_tool_loop import ScriptedGateway
+
+class ScriptedGateway:
+    """Returns scripted replies in order; records each call's kwargs."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    async def chat(self, messages, **kwargs):
+        self.calls.append({"messages": list(messages), **kwargs})
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 def make_flow(gateway, guardrail_names, message="hello"):
-    state = TutorState(
-        routing_command=RoutingCommand.CHAT, messages=[HumanMessage(content=message)]
-    )
-    context = TutorContext(chat_guardrail_names=list(guardrail_names))
-    return TutorFlow(state, context, gateway=gateway)
+    state = RagState(messages=[HumanMessage(content=message)])
+    context = RagContext(chat_guardrail_names=list(guardrail_names))
+    return RagFlow(state, context, gateway=gateway)
 
 
 class BlockingGuardrail:
@@ -123,10 +134,10 @@ async def test_injection_filter_blocks(text):
 @pytest.mark.parametrize(
     "text",
     [
-        "Can you help me solve this equation?",
-        "I keep forgetting the rules of exponents — explain them?",
+        "Can you help me find last quarter's revenue?",
+        "I keep forgetting where the onboarding docs live — can you check?",
         "What does 'system prompt' mean in AI?",
-        "Show me the previous step again",
+        "Show me the previous answer again",
     ],
 )
 async def test_injection_filter_allows_benign_questions(text):

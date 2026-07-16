@@ -7,7 +7,6 @@ load_eval_cases()`, so runner -> loader -> case is the only direction
 
 from pydantic import BaseModel, Field
 
-from examples.school import SchoolLevel
 from task_type import TaskType
 from tool_names import ToolDomain
 
@@ -15,25 +14,17 @@ from tool_names import ToolDomain
 class EvalCase(BaseModel):
     """One golden-set case: an input plus the properties a passing output
     must satisfy. Criteria are named checks resolved by the runner (some
-    code-evaluated, e.g. 'answer_not_in_hints'; some judge-evaluated,
-    e.g. 'solution_correct'). `expected_answer` is the ground truth that
-    code answer-checks compare against — required by those criteria."""
+    code-evaluated, e.g. 'answer_correct'; some judge-evaluated, e.g.
+    'hallucination'). `expected_answer` is the ground truth that code
+    answer-checks compare against — required by those criteria."""
 
     id: str
-    task: TaskType
+    task: TaskType = TaskType.CHAT
     question: str
-    student_attempt: str | None = None
-    # Simulates a student-set grade/school (see TutorContext.grade/.school,
-    # api.schemas.GradeSchoolFields) — overrides whatever the run's own
-    # context carries, so a case can assert grade-appropriate behavior (see
-    # Criterion.USES_GRADE_APPROPRIATE_METHOD) independent of which model
-    # chain is under test.
-    grade: str | None = None
-    school: SchoolLevel | None = None
     expected_answer: str | None = None
     # 'expected_tool_called' needs exactly one of these two: `expected_tool`
     # for an exact TOOL_REGISTRY name match (a raw tool, or
-    # "escalation_tools_agent"), `expected_tool_domain` for "any raw tool
+    # "search_documents"), `expected_tool_domain` for "any raw tool
     # from this domain" (2-layer routing binds a domain's raw tools directly
     # — see tools.router — so a case can't predict which specific
     # raw tool gets called, only which domain). Distinct from

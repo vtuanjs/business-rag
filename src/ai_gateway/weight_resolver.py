@@ -1,6 +1,6 @@
 """Dynamic task-weight resolution.
 
-A task's static weight (e.g. settings.TutorSettings.task_weights) is
+A task's static weight (e.g. settings.RagSettings.task_weights) is
 a floor, not a ceiling —
 a large enough input escalates it one tier so it lands on a stronger model,
 even though the task is normally light.

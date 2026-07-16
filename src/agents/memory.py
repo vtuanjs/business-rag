@@ -1,22 +1,19 @@
-"""Conversation memory management (ai.md §6: short-term vs long-term memory,
-summarization).
+"""Conversation memory management: short-term (verbatim recent turns) vs.
+long-term (rolling summary).
 
 Rolling summary: once a chat thread's unfolded tail exceeds
 `recent_history_token_budget` estimated tokens (the primary, content-driven
 trigger — not a fixed turn count) or, as a fallback, `keep_recent_turns`
 messages, everything except the newest message is folded into a running
 summary via a single `SummaryModule` call (LIGHT-tier, see `TaskType.MEMORY`),
-so long tutoring threads stop growing the prompt linearly. Folding this way —
-in one batch down to the newest message, not by shrinking just enough to
+so long chat threads stop growing the prompt linearly. Folding this way — in
+one batch down to the newest message, not by shrinking just enough to
 squeeze under the cap — is what keeps cadence batchy (roughly every N tokens
 of new content, not every single turn past the threshold): the unfolded tail
 resets to size 1 after a fold and has to regrow past the threshold before the
-next one fires. See `condense_history`. `TutorFlow.chat_reply` calls this
+next one fires. See `condense_history`. `RagFlow.chat_reply` calls this
 before building the prompt and persists the returned summary on
-`TutorState.chat_summary` via the checkpointer.
-
-Long-term memory (a per-student profile stored outside the thread) is a
-separate, later concern — not implemented here.
+`RagState.chat_summary` via the checkpointer.
 """
 
 from typing import Any
@@ -28,7 +25,7 @@ from ai_gateway.models import estimate_tokens
 from modules.base import ModuleConfig
 from modules.summary import DEFAULT_SUMMARY_PROMPT, SummaryInput, SummaryModule
 from observability.otel import observe, update_current_span
-from settings import get_settings as get_tutor_settings
+from settings import get_settings
 from status import StatusStage, emit_status
 from storages.postgres.models import SpanKind
 
@@ -64,7 +61,7 @@ async def condense_history(
     `recent_history_token_budget` (estimated tokens) is the primary, dynamic
     trigger: whenever `messages`' estimated size exceeds it, a fold happens.
     This is what makes fold cadence content-driven instead of a fixed turn
-    count — a handful of long pasted problems folds in 2 turns, a run of
+    count — a handful of long pasted passages folds in 2 turns, a run of
     short chat lines can stay verbatim for many more.
 
     `keep_recent_turns` is a secondary, fallback trigger on message *count* —
@@ -80,12 +77,12 @@ async def condense_history(
     back under the cap. That's what keeps this batchy rather than refolding
     on every turn past the threshold: the unfolded tail resets to size 1 and
     has to regrow past the threshold before the next fold fires. `None` (the
-    default for both caps) resolves to the matching `TutorSettings` field.
+    default for both caps) resolves to the matching `RagSettings` field.
     """
     if keep_recent_turns is None:
-        keep_recent_turns = get_tutor_settings().keep_recent_turns
+        keep_recent_turns = get_settings().keep_recent_turns
     if recent_history_token_budget is None:
-        recent_history_token_budget = get_tutor_settings().recent_history_token_budget
+        recent_history_token_budget = get_settings().recent_history_token_budget
 
     over_turn_ceiling = keep_recent_turns > 0 and len(messages) > keep_recent_turns
     over_token_budget = _estimate_message_tokens(messages) > recent_history_token_budget

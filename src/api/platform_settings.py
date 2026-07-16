@@ -1,5 +1,5 @@
 """Settings for the generic (non-tutor-specific) part of the `api` gateway
-(`api.platform`), kept separate from `settings.TutorSettings` so
+(`api.platform`), kept separate from `settings.RagSettings` so
 these routes stay reusable by any future feature module without pulling in
 tutor policy."""
 
@@ -15,16 +15,30 @@ class UploadSettings(BaseSettings):
         extra="ignore",
     )
 
-    # Content types POST /files will accept for an uploaded image.
-    # Configurable via env, e.g.
+    # Content types POST /files will accept for an uploaded image (chat/
+    # figure attachments). Configurable via env, e.g.
     # ALLOWED_IMAGE_CONTENT_TYPES='["image/png", "image/heic"]'.
     allowed_image_content_types: frozenset[str] = frozenset(
         {"image/png", "image/jpeg", "image/webp", "image/gif"}
     )
 
-    # Max accepted size (bytes) for an image posted to POST /files.
+    # Content types POST /files will additionally accept for a document
+    # later registered via POST /documents (ingestion). Configurable via
+    # env, e.g. ALLOWED_DOCUMENT_CONTENT_TYPES='["application/pdf"]'.
+    allowed_document_content_types: frozenset[str] = frozenset(
+        {
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "text/html",
+            "text/markdown",
+            "text/plain",
+        }
+    )
+
+    # Max accepted size (bytes) for a file posted to POST /files.
     # Configurable via env: MAX_UPLOAD_BYTES.
-    max_upload_bytes: int = 8 * 1024 * 1024
+    max_upload_bytes: int = 32 * 1024 * 1024
 
 
 @lru_cache

@@ -18,12 +18,12 @@ OLLAMA_CLOUD_BASE_URL = "https://ollama.com"
 def _default_model_chains() -> dict[ModelChainName, list[str]]:
     """Every fallback chain in the gateway, in one place, keyed by
     `ModelChainName` — the single knob (env `MODEL_CHAINS`) instead of one
-    env var per chain. `TutorSettings.model_chain_for` looks a chain up by
+    env var per chain. `RagSettings.model_chain_for` looks a chain up by
     `ModelTier` (LIGHT/STANDARD/HEAVY resolve here directly, since a
     `ModelTier` member compares/hashes equal to the `ModelChainName` member
     of the same name); ESCALATION/ROUTER are looked up the same way via
-    `TutorSettings.task_model_chains`' defaults, kept here rather than in
-    TutorSettings so no feature-layer file references a Model/Provider name
+    `RagSettings.task_model_chains`' defaults, kept here rather than in
+    RagSettings so no feature-layer file references a Model/Provider name
     (see the architecture rule "feature libraries must not know model names
     at all"). DEFAULT is what any task/tier with no chain of its own falls
     back to (see `Settings._default_to_standard`) and what `candidate_models`

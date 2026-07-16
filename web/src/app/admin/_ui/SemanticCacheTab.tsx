@@ -77,8 +77,8 @@ export default function SemanticCacheTab() {
         </Flex>
       </Flex>
       <Typography.Text type="secondary">
-        Embedding-similarity reply cache used by escalation — a hit serves a previously generated
-        answer for a similar (not identical) question.
+        Embedding-similarity reply cache — a hit serves a previously generated answer for a similar
+        (not identical) question.
       </Typography.Text>
 
       {error && <Alert type="error" message={error} showIcon />}

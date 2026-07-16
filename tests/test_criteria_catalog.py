@@ -52,7 +52,7 @@ class TestSyncCriteria:
         await sync_criteria()
         rows = {row.id: row for row in await store.list_criteria()}
         assert rows["tool_was_called"].case_type == "CODE_EVAL"
-        assert rows["solution_correct"].case_type == "LLM_EVAL"
+        assert rows["stays_on_topic"].case_type == "LLM_EVAL"
         assert rows["tool_was_called"].description
         assert rows["tool_was_called"].threshold == pytest.approx(0.9)
 
@@ -61,7 +61,7 @@ class TestSyncCriteria:
             Criterion.TOOL_WAS_CALLED
         )
         assert criterion_content_hash(Criterion.TOOL_WAS_CALLED) != criterion_content_hash(
-            Criterion.SOLUTION_CORRECT
+            Criterion.STAYS_ON_TOPIC
         )
 
 

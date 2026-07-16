@@ -49,7 +49,7 @@ async function loadCurrentUser() {
 }
 
 // Exchanges the refresh-token cookie for a fresh access token. Coalesces
-// concurrent callers (e.g. several /tutor/* calls 401ing at once) into a
+// concurrent callers (e.g. several /chat/* calls 401ing at once) into a
 // single network request instead of racing separate refreshes.
 let refreshPromise: Promise<string> | null = null;
 export function refreshAccessToken(): Promise<string> {
@@ -95,7 +95,7 @@ export async function logout() {
   setState({ status: "unauthenticated", user: null });
 }
 
-// Called by lib/api.ts when a /tutor/* call still 401s after a refresh
+// Called by lib/api.ts when a /chat/* call still 401s after a refresh
 // attempt — the refresh token itself is gone/expired, so drop back to
 // logged-out state and let the route guard redirect to /login.
 export function handleSessionExpired() {

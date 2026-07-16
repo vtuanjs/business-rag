@@ -12,9 +12,9 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from ai_gateway import GatewayError
-from agents.context import TutorContext
-from agents.flows.tutor_flow import TutorFlow
-from agents.state import RoutingCommand, TutorState
+from agents.context import RagContext
+from agents.flows.rag_flow import RagFlow
+from agents.state import RagState
 from modules.router import (
     RouterInput,
     RouterModule,
@@ -22,14 +22,16 @@ from modules.router import (
     ToolDomainChoice,
     default_router_config,
 )
-from settings import TutorSettings
-from tool_names import DomainToolName
+from settings import RagSettings
+from tool_names import DomainToolName, ToolDomain
 from tools.router import (
     _ROUTER_DEGRADED_SCORE,
     CATEGORY_NOT_SUPPORTED_NOTICE,
     RouterDegradedCause,
     ToolRouter,
 )
+
+_BUSINESS_DATA = ToolDomain.BUSINESS_DATA.value
 
 
 class ScriptedGateway:
@@ -103,8 +105,8 @@ def _boom_tool_catalog_provider():
 def known_settings(monkeypatch):
     """Force known settings so a developer's .env can't change thresholds
     under the tests."""
-    settings = TutorSettings(_env_file=None)
-    monkeypatch.setattr("tools.router.get_tutor_settings", lambda: settings)
+    settings = RagSettings(_env_file=None)
+    monkeypatch.setattr("tools.router.get_rag_settings", lambda: settings)
     return settings
 
 
@@ -121,12 +123,11 @@ class TestSelectTools:
     async def test_raw_tool_names_override_bypasses_routing(self, known_settings):
         gw = ScriptedGateway([])
         selection = await ToolRouter(gateway=gw).select_tools(
-            query="q", raw_tool_names=["calculate", "solve_equation"]
+            query="q", raw_tool_names=["query_business_data"]
         )
         assert [t.name for t in selection.tools] == [
-            "calculate",
-            "solve_equation",
-            DomainToolName.ESCALATION.value,
+            "query_business_data",
+            DomainToolName.SEARCH_DOCUMENTS.value,
         ]
         assert selection.notice is None
         assert gw.calls == []  # short-circuits before any router call
@@ -141,23 +142,30 @@ class TestSelectTools:
 
         # Raw-name bypass does no routing work: no SELECTING_TOOLS status.
         await ToolRouter(gateway=ScriptedGateway([])).select_tools(
-            query="q", raw_tool_names=["calculate"]
+            query="q", raw_tool_names=["query_business_data"]
         )
         assert emitted == []
 
         # Real routing (even when it degrades) emits SELECTING_TOOLS before Layer 1.
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id="math")])
-        await ToolRouter(gateway=gw).select_tools(query="is 7 prime?")
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
+        await ToolRouter(gateway=gw).select_tools(query="how many orders were placed?")
         assert emitted == [router_module.StatusStage.SELECTING_TOOLS]
 
-    async def test_happy_path_narrows_and_always_appends_escalation(
+    async def test_happy_path_narrows_and_always_appends_search_documents(
         self, known_settings, monkeypatch
     ):
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id="math")])
-        selection = await ToolRouter(gateway=gw).select_tools(query="is 7 prime?")
-        assert [t.name for t in selection.tools] == ["is_prime", DomainToolName.ESCALATION.value]
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
+        selection = await ToolRouter(gateway=gw).select_tools(query="how many orders?")
+        assert [t.name for t in selection.tools] == [
+            "query_business_data",
+            DomainToolName.SEARCH_DOCUMENTS.value,
+        ]
         assert selection.notice is None
 
     async def test_no_domain_candidates_returns_not_supported_notice(
@@ -165,10 +173,10 @@ class TestSelectTools:
     ):
         # Layer 1a finds nothing (empty/unsynced domain catalog) — Layer 1b
         # (RouterModule) is never even called.
-        _stub_layers(monkeypatch, domain_candidates=[], tool_names=["is_prime"])
+        _stub_layers(monkeypatch, domain_candidates=[], tool_names=["query_business_data"])
         gw = ScriptedGateway([])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
-        assert [t.name for t in selection.tools] == [DomainToolName.ESCALATION.value]
+        assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert selection.notice == CATEGORY_NOT_SUPPORTED_NOTICE
         assert gw.calls == []
 
@@ -181,74 +189,91 @@ class TestSelectTools:
         )
         gw = ScriptedGateway([])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
-        assert [t.name for t in selection.tools] == [DomainToolName.ESCALATION.value]
+        assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert selection.notice == CATEGORY_NOT_SUPPORTED_NOTICE
 
     async def test_low_confidence_confirmation_returns_not_supported_notice(
         self, known_settings, monkeypatch
     ):
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
-        gw = ScriptedGateway([RouterOutput(reasoning="hard", domain_id="math", confidence=0.2)])
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
+        gw = ScriptedGateway(
+            [RouterOutput(reasoning="hard", domain_id=_BUSINESS_DATA, confidence=0.2)]
+        )
         selection = await ToolRouter(gateway=gw).select_tools(
             query="derive a closed form for a 3xn domino tiling"
         )
-        assert [t.name for t in selection.tools] == [DomainToolName.ESCALATION.value]
+        assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert selection.notice == CATEGORY_NOT_SUPPORTED_NOTICE
 
     async def test_high_confidence_routes(self, known_settings, monkeypatch):
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
-        gw = ScriptedGateway([RouterOutput(reasoning="clear", domain_id="math", confidence=0.95)])
-        selection = await ToolRouter(gateway=gw).select_tools(query="is 7 prime?")
-        assert [t.name for t in selection.tools] == ["is_prime", DomainToolName.ESCALATION.value]
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
+        gw = ScriptedGateway(
+            [RouterOutput(reasoning="clear", domain_id=_BUSINESS_DATA, confidence=0.95)]
+        )
+        selection = await ToolRouter(gateway=gw).select_tools(query="how many orders?")
+        assert [t.name for t in selection.tools] == [
+            "query_business_data",
+            DomainToolName.SEARCH_DOCUMENTS.value,
+        ]
 
     async def test_null_domain_returns_not_supported_notice(self, known_settings, monkeypatch):
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
         gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=None)])
-        selection = await ToolRouter(gateway=gw).select_tools(query="what is a prime?")
-        assert [t.name for t in selection.tools] == [DomainToolName.ESCALATION.value]
+        selection = await ToolRouter(gateway=gw).select_tools(query="what can you do?")
+        assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert selection.notice == CATEGORY_NOT_SUPPORTED_NOTICE
 
     async def test_hallucinated_domain_id_returns_not_supported_notice(
         self, known_settings, monkeypatch
     ):
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
         gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id="astrology")])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
-        assert [t.name for t in selection.tools] == [DomainToolName.ESCALATION.value]
+        assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert selection.notice == CATEGORY_NOT_SUPPORTED_NOTICE
 
-    async def test_empty_layer2_retrieval_falls_back_to_escalation_only(
+    async def test_empty_layer2_retrieval_falls_back_to_search_documents_only(
         self, known_settings, monkeypatch
     ):
         # Layer 1 confirms a domain, Layer 2 finds nothing within it — bind
-        # only escalation, no notice (its presence is the signal).
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=[])
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id="math")])
+        # only search_documents, no notice (its presence is the signal).
+        _stub_layers(monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=[])
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
-        assert [t.name for t in selection.tools] == [DomainToolName.ESCALATION.value]
+        assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert selection.notice is None
 
-    async def test_layer2_catalog_error_falls_back_to_escalation_only(
+    async def test_layer2_catalog_error_falls_back_to_search_documents_only(
         self, known_settings, monkeypatch
     ):
         monkeypatch.setattr("tools.router.embed_text", _embed)
         monkeypatch.setattr(
             "tools.router.get_tool_domain_catalog_store",
-            _domain_catalog_provider(["math"]),
+            _domain_catalog_provider([_BUSINESS_DATA]),
         )
         monkeypatch.setattr("tools.router.get_tool_catalog_store", _boom_tool_catalog_provider())
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id="math")])
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
-        assert [t.name for t in selection.tools] == [DomainToolName.ESCALATION.value]
+        assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert selection.notice is None
 
     async def test_router_gateway_error_returns_not_supported_notice(
         self, known_settings, monkeypatch
     ):
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
         gw = ScriptedGateway([GatewayError("no tool-capable model")])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
-        assert [t.name for t in selection.tools] == [DomainToolName.ESCALATION.value]
+        assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert selection.notice == CATEGORY_NOT_SUPPORTED_NOTICE
 
 
@@ -282,7 +307,9 @@ class TestRouterDegradedSignal:
 
     async def test_confirmation_gateway_error_chirps(self, known_settings, monkeypatch):
         scores = _capture_router_scores(monkeypatch)
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
         gw = ScriptedGateway([GatewayError("no tool-capable model")])
         await ToolRouter(gateway=gw).select_tools(query="q")
         degraded = self._degraded(scores)
@@ -294,10 +321,10 @@ class TestRouterDegradedSignal:
         monkeypatch.setattr("tools.router.embed_text", _embed)
         monkeypatch.setattr(
             "tools.router.get_tool_domain_catalog_store",
-            _domain_catalog_provider(["math"]),
+            _domain_catalog_provider([_BUSINESS_DATA]),
         )
         monkeypatch.setattr("tools.router.get_tool_catalog_store", _boom_tool_catalog_provider())
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id="math")])
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
         await ToolRouter(gateway=gw).select_tools(query="q")
         degraded = self._degraded(scores)
         assert len(degraded) == 1
@@ -305,15 +332,21 @@ class TestRouterDegradedSignal:
 
     async def test_correct_null_verdict_does_not_chirp(self, known_settings, monkeypatch):
         scores = _capture_router_scores(monkeypatch)
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
         gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=None)])
-        await ToolRouter(gateway=gw).select_tools(query="what is a prime?")
+        await ToolRouter(gateway=gw).select_tools(query="what can you do?")
         assert self._degraded(scores) == []
 
     async def test_low_confidence_verdict_does_not_chirp(self, known_settings, monkeypatch):
         scores = _capture_router_scores(monkeypatch)
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
-        gw = ScriptedGateway([RouterOutput(reasoning="hard", domain_id="math", confidence=0.2)])
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
+        gw = ScriptedGateway(
+            [RouterOutput(reasoning="hard", domain_id=_BUSINESS_DATA, confidence=0.2)]
+        )
         await ToolRouter(gateway=gw).select_tools(query="derive a closed form")
         assert self._degraded(scores) == []
 
@@ -321,15 +354,19 @@ class TestRouterDegradedSignal:
         # Embedding worked, no domain scored — indistinguishable from a genuinely
         # off-topic query, so it's a correct verdict, not an infra failure.
         scores = _capture_router_scores(monkeypatch)
-        _stub_layers(monkeypatch, domain_candidates=[], tool_names=["is_prime"])
+        _stub_layers(monkeypatch, domain_candidates=[], tool_names=["query_business_data"])
         await ToolRouter(gateway=ScriptedGateway([])).select_tools(query="q")
         assert self._degraded(scores) == []
 
     async def test_happy_path_does_not_chirp(self, known_settings, monkeypatch):
         scores = _capture_router_scores(monkeypatch)
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
-        gw = ScriptedGateway([RouterOutput(reasoning="clear", domain_id="math", confidence=0.95)])
-        await ToolRouter(gateway=gw).select_tools(query="is 7 prime?")
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
+        gw = ScriptedGateway(
+            [RouterOutput(reasoning="clear", domain_id=_BUSINESS_DATA, confidence=0.95)]
+        )
+        await ToolRouter(gateway=gw).select_tools(query="how many orders?")
         assert self._degraded(scores) == []
 
 
@@ -338,44 +375,50 @@ class TestRouterModule:
         module = RouterModule(default_router_config(None), gateway=ScriptedGateway([]))
         text = module.render_input(
             RouterInput(
-                query="is 7 prime?",
-                domains=[ToolDomainChoice(domain_id="math", description="numbers and equations")],
+                query="how many orders?",
+                domains=[
+                    ToolDomainChoice(
+                        domain_id=_BUSINESS_DATA, description="curated business data views"
+                    )
+                ],
             )
         )
-        assert "- math: numbers and equations" in text
-        assert "is 7 prime?" in text
+        assert f"- {_BUSINESS_DATA}: curated business data views" in text
+        assert "how many orders?" in text
 
     async def test_run_returns_chosen_domain(self):
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id="math")])
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
         module = RouterModule(default_router_config(None), gateway=gw)
         out = await module.run(
-            RouterInput(query="q", domains=[ToolDomainChoice(domain_id="math", description="d")])
+            RouterInput(
+                query="q", domains=[ToolDomainChoice(domain_id=_BUSINESS_DATA, description="d")]
+            )
         )
-        assert out.domain_id == "math"
+        assert out.domain_id == _BUSINESS_DATA
 
 
 class TestFlowIntegration:
     async def test_chat_binds_only_the_routed_raw_tools(self, known_settings, monkeypatch):
-        # Router picks math, catalog returns is_prime → the tool-loop call must
-        # bind [is_prime, escalation] directly, never a domain tool name.
-        _stub_layers(monkeypatch, domain_candidates=["math"], tool_names=["is_prime"])
+        # Router picks business_data, catalog returns query_business_data →
+        # the tool-loop call must bind [query_business_data, search_documents]
+        # directly, never a domain tool name.
+        _stub_layers(
+            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
+        )
         gw = ScriptedGateway(
             [
-                RouterOutput(reasoning="r", domain_id="math"),
+                RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA),
                 AIMessage(content="done"),
             ]
         )
-        state = TutorState(
-            routing_command=RoutingCommand.CHAT,
-            messages=[HumanMessage(content="is 7 prime?")],
-        )
+        state = RagState(messages=[HumanMessage(content="how many orders were placed?")])
         # No raw_tool_names override — always full-catalog routing.
-        await TutorFlow(state, TutorContext(), gateway=gw).chat_reply()
+        await RagFlow(state, RagContext(), gateway=gw).chat_reply()
 
         # calls[0] = router confirmation (no tools bound); calls[1] = tool-loop round 0.
         assert "tools" not in gw.calls[0]
         bound = [t.name for t in gw.calls[1]["tools"]]
-        assert bound == ["is_prime", DomainToolName.ESCALATION.value]
+        assert bound == ["query_business_data", DomainToolName.SEARCH_DOCUMENTS.value]
         # No "not supported" notice injected on the happy path.
         assert not any(
             isinstance(m, SystemMessage) and m.content == CATEGORY_NOT_SUPPORTED_NOTICE
@@ -384,18 +427,15 @@ class TestFlowIntegration:
 
     async def test_chat_injects_notice_when_no_domain_found(self, known_settings, monkeypatch):
         _stub_layers(monkeypatch, domain_candidates=[], tool_names=[])
-        gw = ScriptedGateway([AIMessage(content="I can't compute that specifically, but...")])
-        state = TutorState(
-            routing_command=RoutingCommand.CHAT,
-            messages=[HumanMessage(content="write me a poem about integrals")],
-        )
-        await TutorFlow(state, TutorContext(), gateway=gw).chat_reply()
+        gw = ScriptedGateway([AIMessage(content="I can't help with that specifically, but...")])
+        state = RagState(messages=[HumanMessage(content="write me a poem about spreadsheets")])
+        await RagFlow(state, RagContext(), gateway=gw).chat_reply()
 
         # Only one real call (no router call — Layer 1a found no candidates)
-        # and it must carry the notice plus escalation-only tools.
+        # and it must carry the notice plus search_documents-only tools.
         assert len(gw.calls) == 1
         bound = [t.name for t in gw.calls[0]["tools"]]
-        assert bound == [DomainToolName.ESCALATION.value]
+        assert bound == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert any(
             isinstance(m, SystemMessage) and m.content == CATEGORY_NOT_SUPPORTED_NOTICE
             for m in gw.calls[0]["messages"]

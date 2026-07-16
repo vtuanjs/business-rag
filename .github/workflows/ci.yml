@@ -112,7 +112,7 @@ jobs:
         with:
           context: local/postgres
           load: true
-          tags: ai-tutor-postgres:latest
+          tags: business-rag-postgres:latest
           cache-from: type=gha,scope=postgres
           cache-to: type=gha,mode=max,scope=postgres
       # Postgres for the tool catalog (ai_tools) + escalation/semantic-cache

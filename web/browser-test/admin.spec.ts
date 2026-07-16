@@ -1,11 +1,10 @@
 import { test, expect } from "@playwright/test";
 import {
   installApiMocks,
-  installAdminMocks,
+  installDocumentMocks,
   installEvalMocks,
   installSessionMocks,
   installSpanMocks,
-  mockEscalation,
   mockEvalCaseStatus,
   mockSession,
 } from "./fixtures/mocks";
@@ -17,45 +16,38 @@ const ADMIN_USER = {
   created_at: "2026-01-01T00:00:00Z",
 };
 
-test("admin sees the Admin nav, lists escalations, and edits one", async ({ page }) => {
+test("admin sees the Admin nav and uploads a document", async ({ page }) => {
   await installApiMocks(page, { user: ADMIN_USER });
   await installSpanMocks(page);
-  await installAdminMocks(page, [
-    mockEscalation({ id: "esc-1", question: "integrate x^2 * sin(x) dx", status: "NEW" }),
-  ]);
+  await installDocumentMocks(page, { title: "Employee handbook", status: "PENDING" });
   await page.goto("/");
 
   await page.getByRole("button", { name: "Admin" }).click();
-  // AdminLayout's index route redirects to Tracing (the default tab).
-  await expect(page).toHaveURL(/\/admin\/tracing$/);
+  // AdminLayout's index route redirects to Dashboard (the default tab).
+  await expect(page).toHaveURL(/\/admin\/dashboard$/);
 
-  await page.getByRole("menuitem", { name: "Escalations" }).click();
-  await expect(page).toHaveURL(/\/admin\/escalations$/);
-  await expect(page.getByText("integrate x^2 * sin(x) dx")).toBeVisible();
+  // "Documents" lives inside the collapsible "Knowledge base" SubMenu —
+  // open it before the child item is clickable.
+  await page.getByText("Knowledge base").click();
+  await page.getByRole("menuitem", { name: "Documents" }).click();
+  await expect(page).toHaveURL(/\/admin\/documents$/);
 
-  await page.getByText("integrate x^2 * sin(x) dx").click();
-  await expect(page).toHaveURL(/\/admin\/escalations\/esc-1$/);
-  await expect(page.getByText("integrate by parts")).toBeVisible();
+  await page.getByPlaceholder("Title (optional)").fill("Employee handbook");
+  await page.setInputFiles('input[type="file"]', {
+    name: "handbook.pdf",
+    mimeType: "application/pdf",
+    buffer: Buffer.from("mock pdf bytes"),
+  });
+  await page.getByRole("button", { name: "Upload & ingest" }).click();
 
-  await page.getByLabel("Name (unique label)").fill("integration-by-parts");
-  // AntD Select's clickable area is the selector container, not its 0-size
-  // search input; the detail form has exactly one Select.
-  await page.locator(".ant-select-selector").click();
-  await page.getByTitle("In progress").click();
-  await page.getByRole("button", { name: "Save" }).click();
-
-  // The mock persists the PATCH; go back to the list and confirm the new status.
-  await page.getByRole("button", { name: "Back to list" }).click();
-  await expect(page.getByText("IN_PROGRESS")).toBeVisible();
+  await expect(page.getByRole("cell", { name: "Employee handbook" })).toBeVisible();
+  await expect(page.getByText("PENDING")).toBeVisible();
 });
 
-test("admin browses sessions and triggers an eval run", async ({ page }) => {
+test("admin browses threads and triggers an eval run", async ({ page }) => {
   await installApiMocks(page, { user: ADMIN_USER });
   await installSpanMocks(page);
-  await installAdminMocks(page, []);
-  await installSessionMocks(page, [
-    mockSession({ id: "sess-1", kind: "CHAT", thread_id: "thread-1" }),
-  ]);
+  await installSessionMocks(page, [mockSession({ id: "sess-1", kind: "CHAT", thread_id: "thread-1" })]);
   await installEvalMocks(page, {
     suites: [
       {
@@ -71,18 +63,21 @@ test("admin browses sessions and triggers an eval run", async ({ page }) => {
   });
   await page.goto("/admin");
 
-  await page.getByRole("menuitem", { name: "Sessions" }).click();
-  await expect(page).toHaveURL(/\/admin\/sessions$/);
+  // "Thread" lives inside the collapsible "Observability" SubMenu, and
+  // "Evaluations" inside "Evaluation" — open each before its child item is
+  // clickable.
+  await page.getByText("Observability").click();
+  await page.getByRole("menuitem", { name: "Thread" }).click();
+  await expect(page).toHaveURL(/\/admin\/thread$/);
   await expect(page.getByText("thread-1")).toBeVisible();
   await page.getByText("thread-1").click();
-  // Sessions are grouped by thread (a TraceSession is one turn, not a whole
-  // conversation) — the detail route is keyed on thread id, not session id.
-  await expect(page).toHaveURL(/\/admin\/sessions\/thread-1$/);
-  await expect(page.getByRole("heading", { name: "Session" })).toBeVisible();
+  await expect(page).toHaveURL(/\/admin\/thread\/thread-1$/);
+  await expect(page.getByRole("heading", { name: "Thread" })).toBeVisible();
   await page.getByRole("button", { name: "Back to list" }).click();
 
+  await page.getByText("Evaluation", { exact: true }).click();
   await page.getByRole("menuitem", { name: "Evaluations" }).click();
-  await expect(page).toHaveURL(/\/admin\/evaluate$/);
+  await expect(page).toHaveURL(/\/admin\/evaluate/);
   // The one synced suite auto-selects once loaded, so the case list and
   // "Run all" button are ready without picking anything from a dropdown.
   await expect(page.getByText("What is 2 + 2?")).toBeVisible();
@@ -97,7 +92,7 @@ test("a non-admin user cannot reach /admin", async ({ page }) => {
   await installApiMocks(page); // default user.type === "USER"
   await page.goto("/admin");
 
-  // RequireAdmin redirects back to the tutor; the Admin nav is never rendered.
-  await expect(page.getByRole("menuitem", { name: "Chat" })).toBeVisible();
+  // RequireAdmin redirects back to the chat page; the Admin nav is never rendered.
+  await expect(page.getByRole("button", { name: "New chat" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Admin" })).toHaveCount(0);
 });

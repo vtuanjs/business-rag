@@ -9,12 +9,12 @@ from pydantic import ValidationError
 from ai_gateway.model_tier import ModelChainName, ModelTier
 from ai_gateway.settings import Settings
 from ai_gateway.settings import get_settings as get_gateway_settings
-from settings import TutorSettings
+from settings import RagSettings
 from task_type import TaskType
 
 
 def test_model_chain_name_and_model_tier_of_the_same_name_look_up_the_same_entry():
-    # TutorSettings.model_chain_for relies on this: a ModelTier can index
+    # RagSettings.model_chain_for relies on this: a ModelTier can index
     # straight into a dict keyed by ModelChainName, no conversion needed.
     d = {ModelChainName.LIGHT: ["x"]}
     assert d.get(ModelTier.LIGHT) == ["x"]
@@ -74,19 +74,15 @@ def test_every_chain_name_has_a_non_empty_default_chain():
         assert settings.model_chains.get(name), f"{name} has no default chain"
 
 
-def test_task_model_chains_pulls_escalation_and_router_from_model_chains():
-    # TutorSettings.task_model_chains' default_factory reads the process-wide
+def test_task_model_chains_pulls_router_from_model_chains():
+    # RagSettings.task_model_chains' default_factory reads the process-wide
     # cached gateway Settings singleton (get_gateway_settings()), not a fresh
     # instance — compare against that same singleton rather than a
     # differently-constructed Settings(_env_file=None), which could
     # legitimately diverge under a real .env.
-    tutor_settings = TutorSettings(_env_file=None)
+    rag_settings = RagSettings(_env_file=None)
     gateway_settings = get_gateway_settings()
     assert (
-        tutor_settings.task_model_chains[TaskType.ESCALATION]
-        == gateway_settings.model_chains[ModelChainName.ESCALATION]
-    )
-    assert (
-        tutor_settings.task_model_chains[TaskType.ROUTER]
+        rag_settings.task_model_chains[TaskType.ROUTER]
         == gateway_settings.model_chains[ModelChainName.ROUTER]
     )

@@ -5,49 +5,16 @@ split out so route signatures and the service-layer logic that fills them in
 from datetime import datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-
-from examples.grades import GRADES
-from examples.school import SchoolLevel
-from storages import EscalationStatus
+from pydantic import BaseModel, ConfigDict, Field
 
 # Server-side backstop on free-text request bodies — the web UI enforces the
 # same limits client-side, but that's only a UX nicety; these are what
 # actually prevent an oversized/abusive payload from reaching a model call.
-MAX_QUESTION_LENGTH = 8000
-MAX_STUDENT_ATTEMPT_LENGTH = 8000
 MAX_CHAT_MESSAGE_LENGTH = 8000
 MAX_THREAD_TITLE_LENGTH = 200
 
 
-class GradeSchoolFields(BaseModel):
-    """Shared by every request that can carry a student's grade/school —
-    `QuestionRequest` (hints/solution) and `ChatRequest`. `None` (the
-    default for both) leaves few-shot retrieval unscoped, same as before
-    this existed. `grade` is validated against `examples.grades.GRADES`,
-    the single source of truth for valid labels/ordering; `school` is a
-    plain enum since it carries no ordering of its own."""
-
-    grade: str | None = None
-    school: SchoolLevel | None = None
-
-    @field_validator("grade")
-    @classmethod
-    def _grade_must_be_known(cls, value: str | None) -> str | None:
-        if value is not None and value not in GRADES:
-            raise ValueError(f"grade must be one of {GRADES}")
-        return value
-
-
-class QuestionRequest(GradeSchoolFields):
-    question: str = Field(min_length=1, max_length=MAX_QUESTION_LENGTH)
-    student_attempt: str | None = Field(default=None, max_length=MAX_STUDENT_ATTEMPT_LENGTH)
-    # Path returned by POST /files, e.g. "/files/<key>" — a photo of the
-    # question, not of the student's attempt.
-    image_path: str | None = None
-
-
-class ChatRequest(GradeSchoolFields):
+class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=MAX_CHAT_MESSAGE_LENGTH)
     thread_id: str | None = None
     # Path returned by POST /files, e.g. "/files/<key>".
@@ -61,11 +28,6 @@ class RenameThreadRequest(BaseModel):
 class ChatMessage(BaseModel):
     role: str
     content: str
-    # True when an assistant reply came (in full or in part) from
-    # `escalation_tools_agent` — a fallback reasoning model, not a verified
-    # calculator tool (see `tutor_flow.NEED_VERIFIED_KEY`). Always False for
-    # user messages.
-    need_verified: bool = False
 
 
 class ChatThreadSummary(BaseModel):
@@ -89,49 +51,48 @@ class ChatThreadDetail(BaseModel):
     next_before: int | None = None
 
 
-class EscalationSummary(BaseModel):
-    """Row shape for the `/admin` escalation list — enough to triage without
-    the full reply payload (`model_dump`ed from `storages.ToolEscalation`)."""
+class DocumentRequest(BaseModel):
+    """`POST /documents` body — registers an already-uploaded `/files/<key>`
+    for ingestion. `source_uri` is the `/files/<key>` path returned by
+    `POST /files`, never raw bytes (mirrors the existing upload-then-reference
+    convention, ADR 0005)."""
 
+    source_uri: str = Field(min_length=1)
+    title: str | None = None
+    collection_id: str | None = None
+
+
+class DocumentResponse(BaseModel):
     id: str
-    tool_domain: str
-    source: str
-    name: str | None
-    status: EscalationStatus
-    question: str
+    collection_id: str | None
+    source_uri: str
+    title: str | None
+    mime: str | None
+    status: str
+    page_count: int | None
     created_at: datetime
-    promoted_at: datetime | None
+    updated_at: datetime
+    # Set only by `POST /documents` — the id of the `IngestionJob` row
+    # created synchronously in that same request, so the client can start
+    # polling `GET /ingestion-jobs/{id}` immediately without a second
+    # lookup. `None` on `GET /documents` (a document can have had several
+    # jobs across re-ingests; that list isn't surfaced here).
+    latest_job_id: str | None = None
 
 
-class EscalationDetail(EscalationSummary):
-    """Full escalation for the detail page — adds the generated reply and the
-    tracing/provenance fields the summary omits."""
-
-    # `model_chain` collides with pydantic v2's protected `model_` namespace;
-    # this row mirrors the DB column name rather than renaming the wire field.
-    model_config = ConfigDict(protected_namespaces=())
-
-    model_chain: list[str]
-    thinking_budget_tokens: int
-    reply_schema: str
-    reply_payload: dict
-    thread_id: str | None
-    user_id: int | None
-    request_id: str | None
-
-
-class EscalationPage(BaseModel):
-    items: list[EscalationSummary]
+class DocumentPage(BaseModel):
+    items: list[DocumentResponse]
     has_more: bool
     total: int
 
 
-class UpdateEscalationRequest(BaseModel):
-    """Admin edit of a triaged escalation — both fields optional so the client
-    can PATCH just the name or just the status."""
-
-    name: str | None = None
-    status: EscalationStatus | None = None
+class IngestionJobResponse(BaseModel):
+    id: str
+    document_id: str
+    state: str
+    error: str | None
+    started_at: datetime
+    finished_at: datetime | None
 
 
 class CircuitBreakerSummary(BaseModel):
@@ -343,39 +304,10 @@ class ToolDomainDetail(ToolDomainSummary):
     exemplars: list[ToolExemplarSummary]
 
 
-class FewShotExampleSummary(BaseModel):
-    """A banked few-shot example (`just sync-examples`) — the `/admin`
-    Few-shot examples list row. `has_hint`/`has_solution` flag which output
-    columns are populated without shipping the (possibly large) payloads."""
-
-    id: str
-    key: str
-    question: str
-    has_hint: bool
-    has_solution: bool
-    content_hash: str
-    created_at: datetime
-    updated_at: datetime
-
-
-class FewShotExampleDetail(FewShotExampleSummary):
-    """Full example for the detail drawer — the hint/solution output
-    payloads the summary omits."""
-
-    hint_output: dict | None
-    solution_output: dict | None
-
-
-class FewShotExamplePage(BaseModel):
-    items: list[FewShotExampleSummary]
-    has_more: bool
-    total: int
-
-
 class EvalModelsResponse(BaseModel):
     """Selectable `"provider:model"` ids for the eval model-under-test
     dropdown — sourced from `ai_gateway` (`ai_gateway.settings.known_model_ids`),
-    never a hardcoded model name in a tutor-domain package (`.claude/rules/architecture.md`)."""
+    never a hardcoded model name in a business-domain package (`.claude/rules/architecture.md`)."""
 
     models: list[str]
 

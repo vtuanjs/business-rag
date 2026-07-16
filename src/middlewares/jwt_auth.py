@@ -18,10 +18,11 @@ from auth.security import decode_access_token
 # `/auth/login` (bearer token doesn't exist yet) and `/health` (polled by the
 # health badge) stay public; everything else this app serves (static web UI)
 # is untouched since it never matches these prefixes. `/files` covers the
-# generic uploaded-file endpoints (`api.platform`); `/admin`
-# the escalation-review API (`api.admin`, further gated to ADMINs by
-# `auth.get_current_admin`).
-_PROTECTED_PREFIXES = ("/tutor", "/files", "/auth/me", "/admin")
+# generic uploaded-file endpoints (`api.platform`); `/chat` the RAG chat
+# endpoints (`api.app`); `/documents`/`/ingestion-jobs` the document
+# ingestion endpoints (`api.documents`); `/admin` the admin API
+# (`api.admin`, further gated to ADMINs by `auth.get_current_admin`).
+_PROTECTED_PREFIXES = ("/chat", "/documents", "/ingestion-jobs", "/files", "/auth/me", "/admin")
 
 _UNAUTHORIZED_BODY = {"detail": "Not authenticated"}
 _UNAUTHORIZED_HEADERS = {"WWW-Authenticate": "Bearer"}

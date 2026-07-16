@@ -1,0 +1,6 @@
+id: chat-searches-knowledge-base
+question: What does our refund policy say about late cancellations?
+criteria:
+  - tool_was_called
+  - expected_tool_called
+expected_tool: search_documents

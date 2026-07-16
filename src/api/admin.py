@@ -1,5 +1,4 @@
-"""Admin-only REST surface for reviewing the `tool_escalations` audit trail
-(`tools.escalation`), running golden-set evals (`evals`),
+"""Admin-only REST surface for running golden-set evals (`evals`),
 browsing OTel sessions/traces (`observability.otel`, ADR 0008),
 browsing the synced prompt catalog (`prompts.catalog`, ADR 0009 — read-only,
 `data/prompts/*.yaml` stays the runtime source of truth), and inspecting/
@@ -20,7 +19,6 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
-from sqlalchemy.exc import IntegrityError
 
 from ai_gateway.gateway import get_gateway
 from ai_gateway.settings import known_model_ids
@@ -32,9 +30,6 @@ from api.schemas import (
     DashboardModelStat,
     DashboardStatsResponse,
     DatasetImportResponse,
-    EscalationDetail,
-    EscalationPage,
-    EscalationSummary,
     EvalCaseHistoryEntry,
     EvalCaseHistoryResponse,
     EvalCaseResultSummary,
@@ -47,9 +42,6 @@ from api.schemas import (
     EvalRunPage,
     EvalRunSummary,
     EvalSuiteSummary,
-    FewShotExampleDetail,
-    FewShotExamplePage,
-    FewShotExampleSummary,
     KVCacheEntrySummary,
     KVCachePage,
     PromptDetail,
@@ -71,7 +63,6 @@ from api.schemas import (
     ToolPage,
     ToolSummary,
     TriggerEvalRunRequest,
-    UpdateEscalationRequest,
     UpdateToolDomainRequest,
     UpdateToolRequest,
 )
@@ -87,13 +78,10 @@ from storages import (
     CriteriaCatalogStore,
     DailyStatStore,
     EmbeddingCacheStore,
-    EscalationStatus,
-    EscalationStore,
     EvalCatalogStore,
     EvalRun,
     EvalRunStore,
     EvalSuite,
-    FewShotExampleStore,
     ObjectStore,
     PromptCatalogStore,
     SemanticCacheEntry,
@@ -101,7 +89,6 @@ from storages import (
     SpanKind,
     ToolCatalogStore,
     ToolDomainCatalogStore,
-    ToolEscalation,
     TraceSessionKind,
     TraceStore,
     User,
@@ -110,10 +97,8 @@ from storages import (
     get_criteria_catalog_store_dep,
     get_daily_stat_store_dep,
     get_embedding_cache_store_dep,
-    get_escalation_store_dep,
     get_eval_catalog_store_dep,
     get_eval_run_store_dep,
-    get_few_shot_example_store_dep,
     get_object_store,
     get_prompt_catalog_store_dep,
     get_session_store_dep,
@@ -128,7 +113,6 @@ router = APIRouter(
     dependencies=[Depends(get_current_admin)],
 )
 
-_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Escalation not found")
 _SUITE_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Eval suite not found")
 _GOLDEN_SET_PROTECTED = HTTPException(
     status.HTTP_400_BAD_REQUEST, detail=f"{GOLDEN_SET_SUITE_NAME!r} is code-sourced and read-only"
@@ -138,7 +122,6 @@ _RUN_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Eval run not f
 _SESSION_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Session not found")
 _TOOL_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Tool not found")
 _TOOL_DOMAIN_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Tool domain not found")
-_EXAMPLE_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Few-shot example not found")
 _BREAKER_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Circuit breaker not found")
 _KV_CACHE_UNAVAILABLE = HTTPException(
     status.HTTP_503_SERVICE_UNAVAILABLE, detail="KV cache is not configured (REDIS_URL unset)"
@@ -148,15 +131,11 @@ _SEMANTIC_ENTRY_NOT_FOUND = HTTPException(
     status.HTTP_404_NOT_FOUND, detail="Semantic cache entry not found"
 )
 
-# Default page size for the admin escalation list, mirroring
-# `service.DEFAULT_THREAD_LIST_LIMIT`'s role for the chat sidebar.
-DEFAULT_ESCALATION_LIST_LIMIT = 20
 DEFAULT_EVAL_RUN_LIST_LIMIT = 20
 DEFAULT_EVAL_CASE_LIST_LIMIT = 20
 DEFAULT_SESSION_LIST_LIMIT = 20
 DEFAULT_SPAN_LIST_LIMIT = 50
 DEFAULT_TOOL_LIST_LIMIT = 50
-DEFAULT_EXAMPLE_LIST_LIMIT = 20
 DEFAULT_KV_CACHE_SCAN_COUNT = 20
 DEFAULT_SEMANTIC_CACHE_LIST_LIMIT = 20
 
@@ -165,55 +144,6 @@ DASHBOARD_RANGE_DAYS: dict[str, int] = {"1d": 1, "7d": 7, "30d": 30}
 # `SemanticCacheEntrySummary.payload_preview` truncation — admin browsing
 # only, never round-tripped back into a cache read.
 SEMANTIC_CACHE_PAYLOAD_PREVIEW_MAX_CHARS = 300
-
-
-def _to_detail(row: ToolEscalation) -> EscalationDetail:
-    return EscalationDetail.model_validate(row, from_attributes=True)
-
-
-@router.get("/escalations", response_model=EscalationPage)
-async def list_escalations(
-    status_filter: EscalationStatus | None = Query(None, alias="status"),
-    source: str | None = Query(None),
-    tool_domain: str | None = Query(None),
-    limit: int = Query(DEFAULT_ESCALATION_LIST_LIMIT, ge=1, le=100),
-    offset: int = Query(0, ge=0),
-    store: EscalationStore = Depends(get_escalation_store_dep),
-) -> EscalationPage:
-    rows, has_more, total = await store.list_all(
-        status=status_filter, source=source, tool_domain=tool_domain, limit=limit, offset=offset
-    )
-    items = [EscalationSummary.model_validate(row, from_attributes=True) for row in rows]
-    return EscalationPage(items=items, has_more=has_more, total=total)
-
-
-@router.get("/escalations/{escalation_id}", response_model=EscalationDetail)
-async def get_escalation(
-    escalation_id: str,
-    store: EscalationStore = Depends(get_escalation_store_dep),
-) -> EscalationDetail:
-    row = await store.get(escalation_id)
-    if row is None:
-        raise _NOT_FOUND
-    return _to_detail(row)
-
-
-@router.patch("/escalations/{escalation_id}", response_model=EscalationDetail)
-async def update_escalation(
-    escalation_id: str,
-    body: UpdateEscalationRequest,
-    store: EscalationStore = Depends(get_escalation_store_dep),
-) -> EscalationDetail:
-    try:
-        row = await store.update(escalation_id, name=body.name, status=body.status)
-    except IntegrityError as exc:
-        # `name` is unique — a clash is a client error, not a 500.
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, detail="An escalation with that name already exists"
-        ) from exc
-    if row is None:
-        raise _NOT_FOUND
-    return _to_detail(row)
 
 
 @router.get("/evals/suites", response_model=list[EvalSuiteSummary])
@@ -465,51 +395,6 @@ async def update_tool_domain(
     return ToolDomainDetail(
         **ToolDomainSummary.model_validate(row, from_attributes=True).model_dump(),
         exemplars=[ToolExemplarSummary.model_validate(e, from_attributes=True) for e in exemplars],
-    )
-
-
-def _to_example_summary(row) -> FewShotExampleSummary:
-    return FewShotExampleSummary(
-        id=row.id,
-        key=row.key,
-        question=row.question,
-        has_hint=row.hint_output is not None,
-        has_solution=row.solution_output is not None,
-        content_hash=row.content_hash,
-        created_at=row.created_at,
-        updated_at=row.updated_at,
-    )
-
-
-@router.get("/examples", response_model=FewShotExamplePage)
-async def list_examples(
-    has_hint: bool | None = Query(None),
-    has_solution: bool | None = Query(None),
-    search: str | None = Query(None),
-    limit: int = Query(DEFAULT_EXAMPLE_LIST_LIMIT, ge=1, le=200),
-    offset: int = Query(0, ge=0),
-    store: FewShotExampleStore = Depends(get_few_shot_example_store_dep),
-) -> FewShotExamplePage:
-    rows, has_more, total = await store.list_examples(
-        has_hint=has_hint, has_solution=has_solution, search=search, limit=limit, offset=offset
-    )
-    return FewShotExamplePage(
-        items=[_to_example_summary(row) for row in rows], has_more=has_more, total=total
-    )
-
-
-@router.get("/examples/{key}", response_model=FewShotExampleDetail)
-async def get_example(
-    key: str,
-    store: FewShotExampleStore = Depends(get_few_shot_example_store_dep),
-) -> FewShotExampleDetail:
-    row = await store.get_example(key)
-    if row is None:
-        raise _EXAMPLE_NOT_FOUND
-    return FewShotExampleDetail(
-        **_to_example_summary(row).model_dump(),
-        hint_output=row.hint_output,
-        solution_output=row.solution_output,
     )
 
 

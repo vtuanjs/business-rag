@@ -1,13 +1,22 @@
 [project]
-name = "ai-tutor"
+name = "business-rag"
 version = "0.1.0"
-description = "Multi-agent AI tutor backend built on LangGraph with a multi-provider AI gateway"
+description = "Business-knowledge RAG chatbot backend built on LangGraph with a multi-provider AI gateway"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "langgraph>=0.4",
     "langchain>=0.3",
     "langchain-openai>=0.3",
     "langchain-ollama>=0.3",
+    # In-process embeddings + reranking (ai_gateway.embeddings/reranking) —
+    # a core dependency here (unlike the tutor project this was cloned
+    # from): RAG retrieval fundamentally requires them, not an optional
+    # feature that degrades gracefully without.
+    "langchain-huggingface>=0.1",
+    "sentence-transformers>=3",
+    # Document parsing/chunking/OCR for ingestion (src/ingestion/).
+    "docling>=2.0",
+    "rapidocr-onnxruntime>=1.3",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.34",
     "pydantic>=2.10",
@@ -29,6 +38,10 @@ dependencies = [
     "aioboto3>=13.0",
     "python-multipart>=0.0.20",
     "redis>=5.0",
+    # >=0.3 for the pgvector-python HALFVEC type (used by RAG document/figure
+    # chunk embeddings — see storages.postgres.models.RagEmbeddingType); the
+    # Postgres pgvector *extension* itself needs to be >=0.7.0 for real
+    # halfvec support (a fresh `just up` local Postgres image already is).
     "pgvector>=0.3",
     "httpx>=0.27",
     "celery[redis]>=5.4",
@@ -40,10 +53,6 @@ dependencies = [
 anthropic = ["langchain-anthropic>=0.3"]
 google = ["langchain-google-genai>=2.1"]
 mistral = ["langchain-mistralai>=0.2"]
-# In-process embeddings (ai_gateway.embeddings) — pulls in torch, so it's an
-# opt-in extra rather than a core dep; without it, embed_text degrades to
-# "no embedding available" (the escalation dedup cache just always escalates).
-huggingface = ["langchain-huggingface>=0.1", "sentence-transformers>=3"]
 
 [dependency-groups]
 dev = [

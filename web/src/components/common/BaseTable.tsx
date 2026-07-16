@@ -181,7 +181,7 @@ function ResizableTitle({
 }
 
 // Cursor pagination for endpoints that only return `{items, has_more}` with
-// no total count (most admin list endpoints in ai_tutor.api.admin). AntD's
+// no total count (most admin list endpoints in api.admin). AntD's
 // <Pagination> needs *some* total to render page numbers, so we feed it a
 // lower-bound estimate that's always consistent with `hasMore`: exactly
 // `offset + items.length` on the last page, or one page further than the
@@ -218,7 +218,7 @@ interface BaseTableProps<T extends object> extends Omit<TableProps<T>, "paginati
 // Shared AntD Table wrapper for admin list views. Default (neither prop
 // passed) renders a plain, unpaginated table. New list views should default
 // to `paging` if the backend endpoint is offset/limit + has_more (mirror the
-// _logic/use*.ts hooks already doing this — useEscalations/useSpans),
+// _logic/use*.ts hooks already doing this — useTools/useSpans),
 // or `pageSize` if the view fetches/derives its full dataset
 // client-side (mirror useThreadSessions).
 export default function BaseTable<T extends object>({

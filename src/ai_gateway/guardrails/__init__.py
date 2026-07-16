@@ -16,7 +16,7 @@ the model.
 Integration point: `TutorFlow.chat_reply` (`agents`) runs the configured
 guardrails on the latest user message before calling the gateway; a blocked
 verdict returns a refusal without spending tokens. Which guardrails each
-task gets is config (`TutorSettings.task_guardrails`), mirroring
+task gets is config (`RagSettings.task_guardrails`), mirroring
 `task_tools` — the registry below is the whitelist.
 """
 

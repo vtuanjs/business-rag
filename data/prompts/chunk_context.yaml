@@ -1,0 +1,8 @@
+name: chunk_context
+description: Contextual retrieval — situates one chunk within its document
+prompt: |-
+  You are given a document's title/section context and one chunk of text from
+  it. Write a 1-2 sentence situating header (the document title, the section,
+  and the general subject) that helps a search system understand what this
+  chunk is about in context. Do not summarize the chunk's content itself —
+  only situate it. Output only the header text, nothing else.

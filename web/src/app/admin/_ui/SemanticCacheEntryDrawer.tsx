@@ -1,5 +1,4 @@
 import { Alert, Descriptions, Drawer, Flex, Spin, Typography } from "antd";
-import { useNavigate } from "react-router-dom";
 import { useSemanticCacheEntryDetail } from "../_logic/useSemanticCache";
 
 // Read-only detail view for one semantic-cache entry — opened from a row
@@ -13,7 +12,6 @@ export default function SemanticCacheEntryDrawer({
   onClose: () => void;
 }) {
   const { detail, loading, error } = useSemanticCacheEntryDetail(entryId);
-  const navigate = useNavigate();
 
   return (
     <Drawer
@@ -36,18 +34,7 @@ export default function SemanticCacheEntryDrawer({
               {detail.question || <Typography.Text type="secondary">—</Typography.Text>}
             </Descriptions.Item>
             <Descriptions.Item label="Source ref">
-              {detail.source_ref ? (
-                <Typography.Link
-                  onClick={() => {
-                    onClose();
-                    navigate(`/admin/escalations/${detail.source_ref}`);
-                  }}
-                >
-                  {detail.source_ref}
-                </Typography.Link>
-              ) : (
-                <Typography.Text type="secondary">—</Typography.Text>
-              )}
+              {detail.source_ref || <Typography.Text type="secondary">—</Typography.Text>}
             </Descriptions.Item>
             <Descriptions.Item label="Created">
               {new Date(detail.created_at).toLocaleString()}

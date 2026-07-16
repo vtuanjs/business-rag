@@ -15,10 +15,9 @@ from fastapi import HTTPException
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.graph.state import CompiledStateGraph
 
-from agents.context import TutorContext
-from agents.flows.tutor_flow import NEED_VERIFIED_KEY
+from agents.context import RagContext
 from agents.graph import default_context
-from agents.state import RoutingCommand, TutorState
+from agents.state import RagState
 from ai_gateway import GatewayError, image_content_block
 from api.schemas import (
     ChatMessage,
@@ -26,11 +25,8 @@ from api.schemas import (
     ChatThreadDetail,
     ChatThreadPage,
     ChatThreadSummary,
-    QuestionRequest,
 )
 from observability.otel import open_session, trace_callbacks
-from modules.hint import HintOutput
-from modules.solution import SolutionOutput
 from middlewares import request_id_var, thread_id_var, user_id_var
 from pkg.utils import uuid7
 from api.platform import FILES_PATH_PREFIX
@@ -74,16 +70,6 @@ def object_key_from_path(path: str) -> str:
     return path.removeprefix(FILES_PATH_PREFIX)
 
 
-async def hydrate_image_url(image_path: str | None, object_store: ObjectStore) -> str | None:
-    """Fetch an uploaded image and return it as a `data:` URI, for the
-    checkpointer-free hint/solution flows only — safe to hydrate eagerly
-    since that state is never persisted (unlike chat, see stream_chat_events)."""
-    if not image_path:
-        return None
-    data, content_type = await object_store.get(object_key_from_path(image_path))
-    return image_content_block(data, content_type)["image_url"]["url"]
-
-
 def message_text(message: BaseMessage) -> str:
     content = message.content
     return content if isinstance(content, str) else str(content)
@@ -99,58 +85,6 @@ async def require_owned_thread(
     if owner is None or owner.user_id != current_user.id:
         raise HTTPException(status_code=404, detail=f"Thread {thread_id!r} not found")
     return owner
-
-
-async def invoke_graph(
-    graph: CompiledStateGraph,
-    state: TutorState,
-    *,
-    user_id: int,
-    context: TutorContext | None = None,
-) -> dict:
-    session_kind = TraceSessionKind[state.routing_command.name]
-    try:
-        async with open_session(session_kind, user_id=user_id, request_id=request_id_var.get()):
-            return await graph.ainvoke(
-                state, context=context, config={"callbacks": trace_callbacks()}
-            )
-    except GatewayError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-
-async def get_hints(
-    body: QuestionRequest,
-    graph: CompiledStateGraph,
-    current_user: User,
-    object_store: ObjectStore,
-) -> HintOutput:
-    user_id_var.set(str(current_user.id))
-    state = TutorState(
-        routing_command=RoutingCommand.HINT,
-        question=body.question,
-        student_attempt=body.student_attempt,
-        question_image_url=await hydrate_image_url(body.image_path, object_store),
-    )
-    context = default_context(state).model_copy(update={"grade": body.grade, "school": body.school})
-    result = await invoke_graph(graph, state, user_id=current_user.id, context=context)
-    return result["hints"]
-
-
-async def get_solution(
-    body: QuestionRequest,
-    graph: CompiledStateGraph,
-    current_user: User,
-    object_store: ObjectStore,
-) -> SolutionOutput:
-    user_id_var.set(str(current_user.id))
-    state = TutorState(
-        routing_command=RoutingCommand.SOLUTION,
-        question=body.question,
-        question_image_url=await hydrate_image_url(body.image_path, object_store),
-    )
-    context = default_context(state).model_copy(update={"grade": body.grade, "school": body.school})
-    result = await invoke_graph(graph, state, user_id=current_user.id, context=context)
-    return result["solution"]
 
 
 async def resolve_chat_thread_id(
@@ -200,19 +134,17 @@ async def delete_chat_thread(
 
 async def build_chat_state_and_context(
     body: ChatRequest, object_store: ObjectStore
-) -> tuple[TutorState, TutorContext]:
+) -> tuple[RagState, RagContext]:
     message_content = body.message
     if body.image_path:
         # Persisted history only ever gets the path (a few dozen bytes) —
         # never the base64 bytes, which would bloat the checkpointer table
         # linearly with every image ever sent in this thread. The actual
         # image is hydrated below and passed via `context` (never
-        # checkpointed) so TutorFlow can attach it for this call only.
+        # checkpointed) so RagFlow can attach it for this call only.
         message_content = f"{body.message}\n\n![attached image]({body.image_path})"
-    state = TutorState(
-        routing_command=RoutingCommand.CHAT, messages=[HumanMessage(content=message_content)]
-    )
-    context = default_context(state).model_copy(update={"grade": body.grade, "school": body.school})
+    state = RagState(messages=[HumanMessage(content=message_content)])
+    context = default_context(state)
     if body.image_path:
         data, content_type = await object_store.get(object_key_from_path(body.image_path))
         context = context.model_copy(
@@ -224,8 +156,8 @@ async def build_chat_state_and_context(
 async def stream_chat_events(
     chat_graph: CompiledStateGraph,
     thread_id: str,
-    state: TutorState,
-    context: TutorContext,
+    state: RagState,
+    context: RagContext,
     current_user: User,
 ):
     """Stream a chat reply over SSE.
@@ -236,12 +168,12 @@ async def stream_chat_events(
     graph's checkpointer. When the turn needs a tool, the reply is generated
     in one call then chunked for the client rather than streamed
     token-by-token, since the tool loop needs a complete response to decide
-    whether to call a tool; when it doesn't, `TutorFlow.chat_reply` streams
-    the model's real tokens via `emit_token`, relayed here directly. Either
-    way, progress through the call (routing, delegating to a
-    sub-agent, calling a tool, answering) is streamed live as "status"
-    events via the flow's `emit_status` (`status`) — both ride the
-    same LangGraph custom stream channel, distinguished by payload shape.
+    whether to call a tool; when it doesn't, `RagFlow.chat_reply` streams the
+    model's real tokens via `emit_token`, relayed here directly. Either way,
+    progress through the call (routing, calling a tool, answering) is
+    streamed live as "status" events via the flow's `emit_status` — both
+    ride the same LangGraph custom stream channel, distinguished by payload
+    shape.
     """
     thread_id_var.set(thread_id)
     config = {"configurable": {"thread_id": thread_id}, "callbacks": trace_callbacks()}
@@ -251,11 +183,9 @@ async def stream_chat_events(
     final_messages: list[BaseMessage] | None = None
     streamed_tokens = False
     try:
-        # One trace_sessions row per turn (not per thread — unlike Langfuse's
-        # propagate_attributes(session_id=...), a session here is "one graph
-        # invocation," matching invoke_graph's hint/solution sessions; the
-        # thread_id column is what still groups every turn's session under
-        # one conversation for the /admin sessions view).
+        # One trace_sessions row per turn (not per thread) — the thread_id
+        # column is what still groups every turn's session under one
+        # conversation for the /admin sessions view.
         async with open_session(
             TraceSessionKind.CHAT,
             user_id=current_user.id,
@@ -288,9 +218,8 @@ async def stream_chat_events(
         content = message_text(reply)
         for chunk in _CHUNK_RE.findall(content):
             yield {"event": SSEEventType.TOKEN, "data": chunk}
-    need_verified = bool(reply.additional_kwargs.get(NEED_VERIFIED_KEY))
-    logger.debug("stream_chat_events: emitting done event need_verified=%s", need_verified)
-    yield {"event": SSEEventType.DONE, "data": json.dumps({"need_verified": need_verified})}
+    logger.debug("stream_chat_events: emitting done event")
+    yield {"event": SSEEventType.DONE, "data": json.dumps({})}
 
 
 async def list_chat_threads(
@@ -359,11 +288,7 @@ async def get_chat_thread(
     thread_id_var.set(thread_id)
     snapshot = await chat_graph.aget_state({"configurable": {"thread_id": thread_id}})
     messages = [
-        ChatMessage(
-            role="user" if isinstance(m, HumanMessage) else "assistant",
-            content=text,
-            need_verified=bool(m.additional_kwargs.get(NEED_VERIFIED_KEY)),
-        )
+        ChatMessage(role="user" if isinstance(m, HumanMessage) else "assistant", content=text)
         for m in snapshot.values.get("messages", [])
         if isinstance(m, (HumanMessage, AIMessage)) and (text := message_text(m))
     ]

@@ -1,11 +1,10 @@
 import {
-  AlertOutlined,
   ApartmentOutlined,
   ApiOutlined,
-  BulbOutlined,
   CheckSquareOutlined,
   ClockCircleOutlined,
   ClusterOutlined,
+  CloudUploadOutlined,
   DashboardOutlined,
   DatabaseOutlined,
   ExperimentOutlined,
@@ -40,12 +39,14 @@ const NAV_ITEMS: MenuProps["items"] = [
     ],
   },
   {
+    key: "knowledge-base",
+    label: "Knowledge base",
+    children: [{ key: "/admin/documents", icon: <CloudUploadOutlined />, label: "Documents" }],
+  },
+  {
     key: "prompt-management",
     label: "Prompt management",
-    children: [
-      { key: "/admin/prompts", icon: <FileTextOutlined />, label: "Prompts" },
-      { key: "/admin/few-shot-examples", icon: <BulbOutlined />, label: "Few-shot examples" },
-    ],
+    children: [{ key: "/admin/prompts", icon: <FileTextOutlined />, label: "Prompts" }],
   },
   {
     key: "tools",
@@ -53,7 +54,6 @@ const NAV_ITEMS: MenuProps["items"] = [
     children: [
       { key: "/admin/tool-domains", icon: <ApartmentOutlined />, label: "Tool domains" },
       { key: "/admin/tools", icon: <ToolOutlined />, label: "Tools" },
-      { key: "/admin/escalations", icon: <AlertOutlined />, label: "Escalations" },
     ],
   },
   {

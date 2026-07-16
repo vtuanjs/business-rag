@@ -117,7 +117,6 @@ dev:
     just seed
     just sync-extra
     just sync-tools
-    just sync-examples
     just sync-criteria
     just sync-evals
     just sync-prompts
@@ -185,7 +184,7 @@ check-tool-domain domain question expect="" tries="5":
         {{ if expect != "" { "--expect=" + expect } else { "" } }} --tries "{{tries}}"
 
 sync-extra:
-    uv sync --extra huggingface --extra anthropic --extra google --extra mistral
+    uv sync --extra anthropic --extra google --extra mistral
 
 # Rebuild both routing catalogs from the in-code registry/taxonomy: the
 # Rebuild the tool-router catalogs + their exemplar retrieval indexes
@@ -203,24 +202,22 @@ sync-tools force="false":
         uv run python -m tools.catalog \
         {{ if force =~ "true" { "--force" } else { "" } }}
 
-# Rebuild the few-shot example bank (few_shot_examples) from the in-code
-# curated examples (examples.bank.EXAMPLES) — embeds each example's
-# question and upserts, pruning removed examples. Skips re-embedding any
-# example whose content hash (question + hint/solution output) is unchanged
-# since the last sync; force="true" rebuilds all. Needs Postgres
-# (just up + db-migrate) + embeddings, same offline-model rationale as
-# sync-tools.
-sync-examples force="false":
+# Ingest one local document (PDF, DOCX, ...) into the knowledge base: parse
+# (Docling) -> chunk -> contextualize -> embed -> upsert (ingestion.sync).
+# Needs Postgres (just up + db-migrate) + embeddings, same offline-model
+# rationale as sync-tools.
+ingest path title="" collection="":
     HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
-        uv run python -m examples.catalog \
-        {{ if force =~ "true" { "--force" } else { "" } }}
+        uv run python -m ingestion.cli "{{ path }}" \
+        {{ if title != "" { "--title " + title } else { "" } }} \
+        {{ if collection != "" { "--collection " + collection } else { "" } }}
 
 # Rebuild the DB eval catalog (eval_suites/eval_cases) from the in-code golden
 # set (evals.runner.GOLDEN_SET) — lets an admin see/run it from
 # /admin without importing Python. No embedding step (eval cases aren't
-# retrieved by similarity), so unlike sync-tools/sync-examples this only
-# needs Postgres, not the embedding model. Skip is whole-suite (content hash
-# of the full set); force="true" always rewrites.
+# retrieved by similarity), so unlike sync-tools this only needs Postgres,
+# not the embedding model. Skip is whole-suite (content hash of the full
+# set); force="true" always rewrites.
 sync-evals force="false":
     uv run python -m evals.catalog \
         {{ if force =~ "true" { "--force" } else { "" } }}

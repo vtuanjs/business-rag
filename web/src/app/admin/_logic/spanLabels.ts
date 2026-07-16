@@ -10,29 +10,23 @@ export const SPAN_KIND_COLORS: Record<string, string> = {
   MODEL_ATTEMPT: "blue",
   FLOW_METHOD: "purple",
   TOOL: "gold",
-  TOOL_DOMAIN: "orange",
   KV_CACHE_HIT: "green",
   SEMANTIC_CACHE_HIT: "cyan",
   AI_TOOL_DOMAIN_EXEMPLARS: "magenta",
   AI_TOOL_EXEMPLARS: "volcano",
-  FEW_SHOT_EXEMPLARS: "lime",
+  RETRIEVAL: "lime",
+  INGESTION: "cyan",
   CHAT: "purple",
-  HINT: "purple",
-  SOLUTION: "purple",
   ROUTING: "orange",
   SUMMARY: "geekblue",
-  ESCALATION: "red",
   JUDGE: "gold",
 };
 
-// Session `kind` (`TraceSessionKind`) — CHAT/HINT/SOLUTION/EVAL — reuses the
-// same `admin.spanKind.*` label keys and its own color set (session tags
-// read at a coarser grain than span kinds, so kept separate from
-// `SPAN_KIND_COLORS`).
+// Session `kind` (`TraceSessionKind`) — CHAT/EVAL — reuses the same
+// `admin.spanKind.*` label keys and its own color set (session tags read at
+// a coarser grain than span kinds, so kept separate from `SPAN_KIND_COLORS`).
 export const SESSION_KIND_COLORS: Record<string, string> = {
   CHAT: "blue",
-  HINT: "gold",
-  SOLUTION: "purple",
   EVAL: "green",
 };
 

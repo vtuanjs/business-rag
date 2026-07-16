@@ -13,3 +13,4 @@ test-results/
 secrets/**
 !secrets/.gitkeep
 samples/
+.temp/

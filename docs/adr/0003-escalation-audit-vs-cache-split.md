@@ -1,5 +1,12 @@
 # 0003 — Escalation: audit trail vs. semantic cache split
 
+> **Superseded**: the escalation tool domain (`tools.escalation`, `ToolEscalation`) was removed
+> when this project converted from an AI tutor to a business-RAG backend — there is no
+> "fallback stronger-model" tool anymore (a query with no relevant document match just gets an
+> honest "I don't know"). The generic `semantic_cache_entries` table/`SemanticCache` mechanism
+> this ADR describes survives as reusable infra; only the escalation-specific coupling described
+> below is gone. Kept for historical context.
+
 ## Context
 
 Escalation is the catch-all for computational questions no domain tool covers. Each answer is worth (a) reusing if the question recurs, and (b) recording so a recurring gap can be promoted into a real tool. These were briefly served by **one** table (`ToolEscalation` doubling as the semantic-cache backend).

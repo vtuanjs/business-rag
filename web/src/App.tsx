@@ -4,7 +4,7 @@ import RequireAuth from "./components/common/RequireAuth";
 import RequireAdmin from "./components/common/RequireAdmin";
 import RedirectIfAuthed from "./components/common/RedirectIfAuthed";
 import LoginPage from "./app/login/page";
-import TutorPage from "./app/tutor/page";
+import ChatPage from "./app/chat/page";
 import AdminLayout from "./app/admin/_ui/AdminLayout";
 import DashboardTab from "./app/admin/_ui/DashboardTab";
 import SpansTab from "./app/admin/_ui/SpansTab";
@@ -13,15 +13,13 @@ import EvaluateTab from "./app/admin/_ui/EvaluateTab";
 import EvalRunsTab from "./app/admin/_ui/EvalRunsTab";
 import DatasetsTab from "./app/admin/_ui/DatasetsTab";
 import CriteriaTab from "./app/admin/_ui/CriteriaTab";
-import EscalationsTab from "./app/admin/_ui/EscalationsTab";
 import PromptsTab from "./app/admin/_ui/PromptsTab";
-import FewShotExamplesTab from "./app/admin/_ui/FewShotExamplesTab";
 import ToolsTab from "./app/admin/_ui/ToolsTab";
 import ToolDomainsTab from "./app/admin/_ui/ToolDomainsTab";
 import CircuitBreakersTab from "./app/admin/_ui/CircuitBreakersTab";
 import KvCacheTab from "./app/admin/_ui/KvCacheTab";
 import SemanticCacheTab from "./app/admin/_ui/SemanticCacheTab";
-import EscalationDetailPage from "./app/admin/escalations/detail/page";
+import DocumentsTab from "./app/admin/_ui/DocumentsTab";
 import ThreadDetailPage from "./app/admin/sessions/thread/page";
 import DatasetDetailPage from "./app/admin/datasets/detail/page";
 import { initAuth } from "./lib/auth";
@@ -62,10 +60,8 @@ export default function App() {
           <Route path="datasets" element={<DatasetsTab />} />
           <Route path="datasets/:suiteId" element={<DatasetDetailPage />} />
           <Route path="criteria" element={<CriteriaTab />} />
-          <Route path="escalations" element={<EscalationsTab />} />
-          <Route path="escalations/:id" element={<EscalationDetailPage />} />
+          <Route path="documents" element={<DocumentsTab />} />
           <Route path="prompts" element={<PromptsTab />} />
-          <Route path="few-shot-examples" element={<FewShotExamplesTab />} />
           <Route path="tools" element={<ToolsTab />} />
           <Route path="tool-domains" element={<ToolDomainsTab />} />
           <Route path="ai-gateway/circuit-breakers" element={<CircuitBreakersTab />} />
@@ -76,7 +72,7 @@ export default function App() {
           path="/*"
           element={
             <RequireAuth>
-              <TutorPage />
+              <ChatPage />
             </RequireAuth>
           }
         />

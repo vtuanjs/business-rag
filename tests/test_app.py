@@ -20,8 +20,8 @@ async def _stream_chat_body(client, auth_headers, monkeypatch, fake_astream) -> 
     monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
     async with client.stream(
         "POST",
-        "/tutor/chat/stream",
-        json={"message": "solve 2x^2 - 5x + 3 = 0"},
+        "/chat/stream",
+        json={"message": "what does our refund policy say?"},
         headers=auth_headers,
     ) as response:
         body = b""
@@ -49,30 +49,9 @@ async def test_chat_stream_emits_error_event_on_gateway_error(
 
 async def test_chat_stream_requires_authentication(client):
     async with client.stream(
-        "POST", "/tutor/chat/stream", json={"message": "solve 2x^2 - 5x + 3 = 0"}
+        "POST", "/chat/stream", json={"message": "what does our refund policy say?"}
     ) as response:
         assert response.status_code == 401
-
-
-async def test_chat_stream_passes_grade_and_school_into_context(client, auth_headers, monkeypatch):
-    captured = {}
-
-    async def fake_astream(state, config, context=None, stream_mode=None):
-        captured["context"] = context
-        yield ("updates", {"chat": {"messages": [AIMessage(content="ok")]}})
-
-    monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
-    async with client.stream(
-        "POST",
-        "/tutor/chat/stream",
-        json={"message": "hi", "grade": "10", "school": "high"},
-        headers=auth_headers,
-    ) as response:
-        async for _ in response.aiter_bytes():
-            pass
-
-    assert captured["context"].grade == "10"
-    assert captured["context"].school.value == "high"
 
 
 async def test_chat_stream_emits_status_events_from_the_flow(client, auth_headers, monkeypatch):
@@ -82,93 +61,58 @@ async def test_chat_stream_emits_status_events_from_the_flow(client, auth_header
 
     async def fake_astream(state, config, context=None, stream_mode=None):
         yield ("custom", {"status": "routing"})
-        yield ("custom", {"status": "delegating", "agent": "math_tools_agent"})
-        yield ("custom", {"status": "calling_tool", "tool": "calculate"})
+        yield ("custom", {"status": "selecting_tools"})
+        yield ("custom", {"status": "calling_tool", "tool": "search_documents"})
         yield ("custom", {"status": "answering"})
-        yield ("updates", {"chat": {"messages": [AIMessage(content="x = 1 or x = 1.5")]}})
+        yield (
+            "updates",
+            {"chat": {"messages": [AIMessage(content="Refunds within 30 days [1].")]}},
+        )
 
     text = await _stream_chat_body(client, auth_headers, monkeypatch, fake_astream)
     assert 'event: status\r\ndata: {"status": "routing"}' in text
-    assert '"status": "delegating", "agent": "math_tools_agent"' in text
-    assert '"status": "calling_tool", "tool": "calculate"' in text
+    assert '"status": "selecting_tools"' in text
+    assert '"status": "calling_tool", "tool": "search_documents"' in text
     assert '"status": "answering"' in text
     # The reply is chunked word-by-word into token events, so assert on a
     # distinctive chunk rather than the whole string.
     assert "event: token" in text
-    assert "1.5" in text
+    assert "30" in text
     assert "event: done" in text
 
 
 async def test_chat_stream_relays_real_tokens_and_skips_post_hoc_chunking(
     client, auth_headers, monkeypatch
 ):
-    """When `TutorFlow.chat_reply` streams the reply itself (via
+    """When `RagFlow.chat_reply` streams the reply itself (via
     `emit_token`), the custom-channel `token` payloads must be relayed as-is
     — the post-hoc word chunker must not also re-chunk the final message."""
 
     async def fake_astream(state, config, context=None, stream_mode=None):
         yield ("custom", {"status": "answering"})
-        yield ("custom", {"token": "x = "})
-        yield ("custom", {"token": "1 or x = 1.5"})
-        yield ("updates", {"chat": {"messages": [AIMessage(content="x = 1 or x = 1.5")]}})
+        yield ("custom", {"token": "Refunds "})
+        yield ("custom", {"token": "within 30 days."})
+        yield ("updates", {"chat": {"messages": [AIMessage(content="Refunds within 30 days.")]}})
 
     text = await _stream_chat_body(client, auth_headers, monkeypatch, fake_astream)
     assert text.count("event: token") == 2
-    assert "event: token\r\ndata: x = \r\n\r\n" in text
-    assert "event: token\r\ndata: 1 or x = 1.5" in text
+    assert "event: token\r\ndata: Refunds \r\n\r\n" in text
+    assert "event: token\r\ndata: within 30 days." in text
     assert "event: done" in text
 
 
-async def test_chat_stream_done_event_flags_need_verified_replies(
-    client, auth_headers, monkeypatch
-):
-    """A reply `TutorFlow.chat_reply` tagged `need_verified` (escalation
-    contributed) must surface that flag on the `done` event, so the client
-    can show the flag without a page reload."""
-    reply = AIMessage(content="Final answer: 42")
-    reply.additional_kwargs["need_verified"] = True
-
-    async def fake_astream(state, config, context=None, stream_mode=None):
-        yield ("updates", {"chat": {"messages": [reply]}})
-
-    text = await _stream_chat_body(client, auth_headers, monkeypatch, fake_astream)
-    assert 'event: done\r\ndata: {"need_verified": true}' in text
-
-
-async def test_chat_stream_done_event_omits_need_verified_for_ordinary_replies(
-    client, auth_headers, monkeypatch
-):
+async def test_chat_stream_done_event_has_empty_payload(client, auth_headers, monkeypatch):
     async def fake_astream(state, config, context=None, stream_mode=None):
         yield ("updates", {"chat": {"messages": [AIMessage(content="ordinary reply")]}})
 
     text = await _stream_chat_body(client, auth_headers, monkeypatch, fake_astream)
-    assert 'event: done\r\ndata: {"need_verified": false}' in text
+    assert "event: done\r\ndata: {}" in text
 
 
 def test_emit_status_is_a_no_op_outside_a_graph_run():
     # No graph run / stream writer in context — must not raise.
     emit_status("routing")
-    emit_status("calling_tool", tool="calculate")
-
-
-async def test_hints_returns_503_on_gateway_error(client, auth_headers, monkeypatch):
-    async def fake_ainvoke(state, context=None, config=None):
-        raise GatewayError("no model in chain has credentials configured")
-
-    monkeypatch.setattr(app_module.graph, "ainvoke", fake_ainvoke)
-
-    response = await client.post(
-        "/tutor/hints",
-        json={"question": "solve 2x^2 - 5x + 3 = 0"},
-        headers=auth_headers,
-    )
-
-    assert response.status_code == 503
-
-
-async def test_hints_requires_authentication(client):
-    response = await client.post("/tutor/hints", json={"question": "solve 2x^2 - 5x + 3 = 0"})
-    assert response.status_code == 401
+    emit_status("calling_tool", tool="search_documents")
 
 
 async def test_lifespan_swaps_chat_graph_to_a_postgres_checkpointer(monkeypatch):
@@ -228,10 +172,10 @@ async def test_lifespan_swaps_chat_graph_to_a_postgres_checkpointer(monkeypatch)
 
 
 async def test_lifespan_fails_fast_when_embedding_model_unavailable(monkeypatch):
-    """A `False` `prewarm_embeddings()` result (e.g. the `huggingface` extra
-    isn't installed) must abort startup rather than silently letting tool
-    routing/semantic cache degrade to "no embedding" for the process
-    lifetime — this was previously a silent failure mode."""
+    """A `False` `prewarm_embeddings()` result must abort startup rather
+    than silently letting tool routing/document search degrade to "no
+    embedding" for the process lifetime — this was previously a silent
+    failure mode."""
 
     async def fake_ensure_bucket():
         pass
@@ -270,7 +214,7 @@ async def test_a_user_cannot_read_another_users_chat_thread(client, monkeypatch)
     monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
     monkeypatch.setattr(app_module.chat_graph, "aget_state", fake_aget_state)
     async with client.stream(
-        "POST", "/tutor/chat/stream", json={"message": "hi"}, headers=owner_headers
+        "POST", "/chat/stream", json={"message": "hi"}, headers=owner_headers
     ) as response:
         body = b""
         async for chunk in response.aiter_bytes():
@@ -278,20 +222,20 @@ async def test_a_user_cannot_read_another_users_chat_thread(client, monkeypatch)
     thread_line = next(line for line in body.decode().splitlines() if line.startswith("data:"))
     thread_id = thread_line.removeprefix("data:").strip()
 
-    owner_response = await client.get(f"/tutor/chat/threads/{thread_id}", headers=owner_headers)
-    other_response = await client.get(f"/tutor/chat/threads/{thread_id}", headers=other_headers)
+    owner_response = await client.get(f"/chat/threads/{thread_id}", headers=owner_headers)
+    other_response = await client.get(f"/chat/threads/{thread_id}", headers=other_headers)
 
     assert owner_response.status_code == 200
     assert other_response.status_code == 404
 
 
-async def test_get_chat_thread_surfaces_need_verified_flag(client, auth_headers, monkeypatch):
+async def test_get_chat_thread_returns_role_and_content(client, auth_headers, monkeypatch):
     async def fake_astream(state, config, context=None, stream_mode=None):
         yield ("updates", {"chat": {"messages": [AIMessage(content="ok")]}})
 
     monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
     async with client.stream(
-        "POST", "/tutor/chat/stream", json={"message": "hi"}, headers=auth_headers
+        "POST", "/chat/stream", json={"message": "hi"}, headers=auth_headers
     ) as response:
         body = b""
         async for chunk in response.aiter_bytes():
@@ -299,24 +243,23 @@ async def test_get_chat_thread_surfaces_need_verified_flag(client, auth_headers,
     thread_line = next(line for line in body.decode().splitlines() if line.startswith("data:"))
     thread_id = thread_line.removeprefix("data:").strip()
 
-    flagged_reply = AIMessage(content="Final answer: 42")
-    flagged_reply.additional_kwargs["need_verified"] = True
-
     class FakeSnapshot:
-        values = {"messages": [HumanMessage(content="solve it"), flagged_reply]}
+        values = {
+            "messages": [HumanMessage(content="solve it"), AIMessage(content="Final answer: 42")]
+        }
 
     async def fake_aget_state(config):
         return FakeSnapshot()
 
     monkeypatch.setattr(app_module.chat_graph, "aget_state", fake_aget_state)
 
-    response = await client.get(f"/tutor/chat/threads/{thread_id}", headers=auth_headers)
+    response = await client.get(f"/chat/threads/{thread_id}", headers=auth_headers)
     messages = response.json()["messages"]
 
     assert messages[0]["role"] == "user"
-    assert messages[0]["need_verified"] is False
+    assert messages[0]["content"] == "solve it"
     assert messages[1]["role"] == "assistant"
-    assert messages[1]["need_verified"] is True
+    assert messages[1]["content"] == "Final answer: 42"
 
 
 async def test_get_chat_thread_paginates_messages_scroll_up_style(
@@ -331,7 +274,7 @@ async def test_get_chat_thread_paginates_messages_scroll_up_style(
 
     monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
     async with client.stream(
-        "POST", "/tutor/chat/stream", json={"message": "hi"}, headers=auth_headers
+        "POST", "/chat/stream", json={"message": "hi"}, headers=auth_headers
     ) as response:
         body = b""
         async for chunk in response.aiter_bytes():
@@ -352,14 +295,14 @@ async def test_get_chat_thread_paginates_messages_scroll_up_style(
 
     monkeypatch.setattr(app_module.chat_graph, "aget_state", fake_aget_state)
 
-    page1 = await client.get(f"/tutor/chat/threads/{thread_id}?limit=4", headers=auth_headers)
+    page1 = await client.get(f"/chat/threads/{thread_id}?limit=4", headers=auth_headers)
     body1 = page1.json()
     assert [m["content"] for m in body1["messages"]] == ["q3", "a3", "q4", "a4"]
     assert body1["has_more"] is True
     assert body1["next_before"] == 6
 
     page2 = await client.get(
-        f"/tutor/chat/threads/{thread_id}?limit=4&before={body1['next_before']}",
+        f"/chat/threads/{thread_id}?limit=4&before={body1['next_before']}",
         headers=auth_headers,
     )
     body2 = page2.json()
@@ -368,7 +311,7 @@ async def test_get_chat_thread_paginates_messages_scroll_up_style(
     assert body2["next_before"] == 2
 
     page3 = await client.get(
-        f"/tutor/chat/threads/{thread_id}?limit=4&before={body2['next_before']}",
+        f"/chat/threads/{thread_id}?limit=4&before={body2['next_before']}",
         headers=auth_headers,
     )
     body3 = page3.json()
@@ -400,7 +343,7 @@ async def _create_owned_thread(
     monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
     monkeypatch.setattr(app_module.chat_graph, "aget_state", fake_aget_state)
     async with client.stream(
-        "POST", "/tutor/chat/stream", json={"message": reply}, headers=headers
+        "POST", "/chat/stream", json={"message": reply}, headers=headers
     ) as response:
         body = b""
         async for chunk in response.aiter_bytes():
@@ -420,26 +363,26 @@ async def test_pin_and_unpin_chat_thread_reorders_the_sidebar(client, auth_heade
         client, auth_headers, monkeypatch, messages_by_thread, reply="newer thread"
     )
 
-    before = await client.get("/tutor/chat/threads", headers=auth_headers)
+    before = await client.get("/chat/threads", headers=auth_headers)
     assert [t["thread_id"] for t in before.json()["threads"]] == [newer, older]
 
-    pin_response = await client.post(f"/tutor/chat/threads/{older}/pin", headers=auth_headers)
+    pin_response = await client.post(f"/chat/threads/{older}/pin", headers=auth_headers)
     assert pin_response.status_code == 204
 
-    after_pin = await client.get("/tutor/chat/threads", headers=auth_headers)
+    after_pin = await client.get("/chat/threads", headers=auth_headers)
     threads = after_pin.json()["threads"]
     assert [t["thread_id"] for t in threads] == [older, newer]
     assert [t["pinned"] for t in threads] == [True, False]
 
-    unpin_response = await client.delete(f"/tutor/chat/threads/{older}/pin", headers=auth_headers)
+    unpin_response = await client.delete(f"/chat/threads/{older}/pin", headers=auth_headers)
     assert unpin_response.status_code == 204
 
-    after_unpin = await client.get("/tutor/chat/threads", headers=auth_headers)
+    after_unpin = await client.get("/chat/threads", headers=auth_headers)
     assert [t["thread_id"] for t in after_unpin.json()["threads"]] == [newer, older]
 
 
 async def test_pin_chat_thread_requires_authentication(client):
-    response = await client.post("/tutor/chat/threads/some-id/pin")
+    response = await client.post("/chat/threads/some-id/pin")
     assert response.status_code == 401
 
 
@@ -448,7 +391,7 @@ async def test_pin_chat_thread_404s_for_a_thread_the_caller_does_not_own(client,
     other_headers = await _register_and_login(client, "pin-other@example.com")
     thread_id = await _create_owned_thread(client, owner_headers, monkeypatch, {})
 
-    response = await client.post(f"/tutor/chat/threads/{thread_id}/pin", headers=other_headers)
+    response = await client.post(f"/chat/threads/{thread_id}/pin", headers=other_headers)
     assert response.status_code == 404
 
 
@@ -459,16 +402,16 @@ async def test_rename_chat_thread_overrides_the_derived_title(client, auth_heade
     )
 
     rename_response = await client.patch(
-        f"/tutor/chat/threads/{thread_id}", json={"title": "Custom title"}, headers=auth_headers
+        f"/chat/threads/{thread_id}", json={"title": "Custom title"}, headers=auth_headers
     )
     assert rename_response.status_code == 204
 
-    threads = await client.get("/tutor/chat/threads", headers=auth_headers)
+    threads = await client.get("/chat/threads", headers=auth_headers)
     assert threads.json()["threads"][0]["title"] == "Custom title"
 
 
 async def test_rename_chat_thread_requires_authentication(client):
-    response = await client.patch("/tutor/chat/threads/some-id", json={"title": "x"})
+    response = await client.patch("/chat/threads/some-id", json={"title": "x"})
     assert response.status_code == 401
 
 
@@ -478,7 +421,7 @@ async def test_rename_chat_thread_404s_for_a_thread_the_caller_does_not_own(clie
     thread_id = await _create_owned_thread(client, owner_headers, monkeypatch, {})
 
     response = await client.patch(
-        f"/tutor/chat/threads/{thread_id}", json={"title": "nope"}, headers=other_headers
+        f"/chat/threads/{thread_id}", json={"title": "nope"}, headers=other_headers
     )
     assert response.status_code == 404
 
@@ -489,18 +432,18 @@ async def test_delete_chat_thread_removes_it_and_its_history(client, auth_header
         client, auth_headers, monkeypatch, messages_by_thread, reply="throwaway thread"
     )
 
-    delete_response = await client.delete(f"/tutor/chat/threads/{thread_id}", headers=auth_headers)
+    delete_response = await client.delete(f"/chat/threads/{thread_id}", headers=auth_headers)
     assert delete_response.status_code == 204
 
-    threads = await client.get("/tutor/chat/threads", headers=auth_headers)
+    threads = await client.get("/chat/threads", headers=auth_headers)
     assert thread_id not in [t["thread_id"] for t in threads.json()["threads"]]
 
-    get_response = await client.get(f"/tutor/chat/threads/{thread_id}", headers=auth_headers)
+    get_response = await client.get(f"/chat/threads/{thread_id}", headers=auth_headers)
     assert get_response.status_code == 404
 
 
 async def test_delete_chat_thread_requires_authentication(client):
-    response = await client.delete("/tutor/chat/threads/some-id")
+    response = await client.delete("/chat/threads/some-id")
     assert response.status_code == 401
 
 
@@ -509,7 +452,7 @@ async def test_delete_chat_thread_404s_for_a_thread_the_caller_does_not_own(clie
     other_headers = await _register_and_login(client, "delete-other@example.com")
     thread_id = await _create_owned_thread(client, owner_headers, monkeypatch, {})
 
-    response = await client.delete(f"/tutor/chat/threads/{thread_id}", headers=other_headers)
+    response = await client.delete(f"/chat/threads/{thread_id}", headers=other_headers)
     assert response.status_code == 404
 
 
@@ -714,10 +657,20 @@ async def test_upload_file_round_trip(client, auth_headers):
     assert get_response.headers["content-type"] == "image/png"
 
 
+async def test_upload_file_accepts_a_document_content_type(client, auth_headers):
+    response = await client.post(
+        "/files",
+        files={"file": ("report.pdf", b"%PDF-1.4 fake", "application/pdf")},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["path"].startswith("/files/")
+
+
 async def test_upload_file_rejects_unsupported_content_type(client, auth_headers):
     response = await client.post(
         "/files",
-        files={"file": ("q.txt", b"not an image", "text/plain")},
+        files={"file": ("q.exe", b"not a supported type", "application/x-msdownload")},
         headers=auth_headers,
     )
     assert response.status_code == 415
@@ -761,7 +714,7 @@ async def test_chat_stream_persists_image_path_not_base64(client, auth_headers, 
     monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
     async with client.stream(
         "POST",
-        "/tutor/chat/stream",
+        "/chat/stream",
         json={"message": "what is this?", "image_path": path},
         headers=auth_headers,
     ) as response:
@@ -775,72 +728,3 @@ async def test_chat_stream_persists_image_path_not_base64(client, auth_headers, 
         "type": "image_url",
         "image_url": {"url": "data:image/png;base64,ZmFrZSBwbmcgYnl0ZXM="},
     }
-
-
-async def test_hints_hydrates_image_path_into_a_data_url(client, auth_headers, monkeypatch):
-    upload = await client.post(
-        "/files",
-        files={"file": ("q.png", b"fake png bytes", "image/png")},
-        headers=auth_headers,
-    )
-    path = upload.json()["path"]
-
-    captured_state = {}
-
-    async def fake_ainvoke(state, context=None, config=None):
-        captured_state["state"] = state
-        return {"hints": type("Hints", (), {"hints": ["hint 1"]})()}
-
-    monkeypatch.setattr(app_module.graph, "ainvoke", fake_ainvoke)
-    response = await client.post(
-        "/tutor/hints",
-        json={"question": "solve for x", "image_path": path},
-        headers=auth_headers,
-    )
-    assert response.status_code == 200
-    assert (
-        captured_state["state"].question_image_url == "data:image/png;base64,ZmFrZSBwbmcgYnl0ZXM="
-    )
-
-
-async def test_hints_passes_grade_and_school_into_context(client, auth_headers, monkeypatch):
-    captured = {}
-
-    async def fake_ainvoke(state, context=None, config=None):
-        captured["context"] = context
-        return {"hints": type("Hints", (), {"hints": ["hint 1"]})()}
-
-    monkeypatch.setattr(app_module.graph, "ainvoke", fake_ainvoke)
-    response = await client.post(
-        "/tutor/hints",
-        json={"question": "solve for x", "grade": "8", "school": "middle"},
-        headers=auth_headers,
-    )
-    assert response.status_code == 200
-    assert captured["context"].grade == "8"
-    assert captured["context"].school.value == "middle"
-
-
-async def test_hints_rejects_an_unknown_grade(client, auth_headers):
-    response = await client.post(
-        "/tutor/hints",
-        json={"question": "solve for x", "grade": "not-a-grade"},
-        headers=auth_headers,
-    )
-    assert response.status_code == 422
-
-
-async def test_hints_defaults_grade_and_school_to_none(client, auth_headers, monkeypatch):
-    captured = {}
-
-    async def fake_ainvoke(state, context=None, config=None):
-        captured["context"] = context
-        return {"hints": type("Hints", (), {"hints": ["hint 1"]})()}
-
-    monkeypatch.setattr(app_module.graph, "ainvoke", fake_ainvoke)
-    response = await client.post(
-        "/tutor/hints", json={"question": "solve for x"}, headers=auth_headers
-    )
-    assert response.status_code == 200
-    assert captured["context"].grade is None
-    assert captured["context"].school is None

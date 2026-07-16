@@ -10,14 +10,14 @@ test("redirects to /login when there is no session", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Study Buddy" })).toBeVisible();
 });
 
-test("signs in and lands on the tutor page", async ({ page }) => {
+test("signs in and lands on the chat page", async ({ page }) => {
   await page.route("**/auth/refresh", (route) => route.fulfill({ status: 401, json: { detail: "Missing refresh token" } }));
   await page.route("**/auth/login", (route) =>
     route.fulfill({ json: { access_token: "mock-access-token", token_type: "bearer" } })
   );
   await page.route("**/auth/me", (route) => route.fulfill({ json: USER }));
   await page.route("**/health", (route) => route.fulfill({ json: { status: "ok", circuits: {} } }));
-  await page.route("**/tutor/chat/threads*", (route) =>
+  await page.route("**/chat/threads*", (route) =>
     route.fulfill({ json: { threads: [], has_more: false } })
   );
 
@@ -52,7 +52,7 @@ test("sign out returns to the login page", async ({ page }) => {
   await page.route("**/auth/me", (route) => route.fulfill({ json: USER }));
   await page.route("**/auth/logout", (route) => route.fulfill({ status: 204, body: "" }));
   await page.route("**/health", (route) => route.fulfill({ json: { status: "ok", circuits: {} } }));
-  await page.route("**/tutor/chat/threads*", (route) =>
+  await page.route("**/chat/threads*", (route) =>
     route.fulfill({ json: { threads: [], has_more: false } })
   );
 

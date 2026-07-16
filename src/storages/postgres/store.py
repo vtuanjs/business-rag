@@ -2,8 +2,7 @@
 contracts. Depends on an injected `AsyncSession` — never constructs its own
 engine/session, so callers (and tests) control the session's lifetime and
 backend (see `storages.providers.get_user_store`, `tests/conftest.py`) —
-except `PostgresEmbeddingCacheStore` below, a deliberate exception for the
-same reason `storages.providers.get_escalation_store` already is one:
+except `PostgresEmbeddingCacheStore` below, a deliberate exception:
 called deep in a tool-execution path with no ambient request-scoped
 session to inject.
 """
@@ -19,22 +18,23 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from pkg.utils import cosine_similarity, naive_utcnow
 from storages.postgres.models import (
-    DEFAULT_PENDING_ESCALATION_LIMIT,
     AiTool,
     AiToolExemplar,
     AiToolDomain,
     AiToolDomainExemplar,
     ChatThreadOwner,
+    Chunk,
     DailyStat,
+    Document,
+    DocumentAcl,
+    Figure,
+    IngestionJob,
     JobCheckpoint,
-    EscalationStatus,
     EvalCaseResult,
     EvalCaseRow,
     EvalCaseStatus,
     EvalRun,
     EvalSuite,
-    ExampleOutputField,
-    FewShotExample,
     RefreshToken,
     SemanticCacheEntry,
     SpanKind,
@@ -42,7 +42,6 @@ from storages.postgres.models import (
     SyncedCriterion,
     SyncedPrompt,
     SyncedPromptVersion,
-    ToolEscalation,
     TraceScore,
     TraceSession,
     TraceSessionKind,
@@ -53,25 +52,6 @@ from storages.postgres.models import (
 from storages.postgres.session import new_session_factory
 
 logger = logging.getLogger(__name__)
-
-# Escalation statuses that retire a cached answer: once an admin marks the
-# escalation `DONE` (a real tool now covers it) or `SKIPPED` (the fallback
-# answer isn't trustworthy enough to keep serving), its linked
-# `SemanticCacheEntry` (`source_ref == ToolEscalation.id`) is excluded from
-# `PostgresSemanticCacheStore.find_similar`. This is the one place the
-# otherwise-generic semantic cache is coupled to `ToolEscalation`'s
-# lifecycle — the reason `source_ref` exists (see `SemanticCacheEntry`).
-_CACHE_RETIRING_STATUSES = (EscalationStatus.DONE, EscalationStatus.SKIPPED)
-
-
-def _not_retired_by_escalation() -> Any:
-    # Keep entries with no linked escalation (opaque/other `source_ref`, the
-    # outer join's NULL side) and those whose escalation isn't in a
-    # cache-retiring state; used with an OUTER JOIN onto `ToolEscalation`.
-    return sa.or_(
-        ToolEscalation.id.is_(None),
-        ToolEscalation.status.notin_(_CACHE_RETIRING_STATUSES),
-    )
 
 
 class PostgresUserStore:
@@ -222,137 +202,11 @@ class PostgresUploadedFileStore:
         return result.first()
 
 
-class PostgresEscalationStore:
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
-
-    async def save(
-        self,
-        *,
-        tool_domain: str,
-        question: str,
-        model_chain: list[str],
-        thinking_budget_tokens: int,
-        reply_schema: str,
-        reply_payload: dict,
-        thread_id: str | None,
-        user_id: int | None,
-        request_id: str | None,
-    ) -> ToolEscalation:
-        escalation = ToolEscalation(
-            tool_domain=tool_domain,
-            question=question,
-            model_chain=model_chain,
-            thinking_budget_tokens=thinking_budget_tokens,
-            reply_schema=reply_schema,
-            reply_payload=reply_payload,
-            thread_id=thread_id,
-            user_id=user_id,
-            request_id=request_id,
-        )
-        self._session.add(escalation)
-        await self._session.commit()
-        await self._session.refresh(escalation)
-        return escalation
-
-    async def list_pending(
-        self, *, tool_domain: str | None = None, limit: int = DEFAULT_PENDING_ESCALATION_LIMIT
-    ) -> list[ToolEscalation]:
-        stmt = select(ToolEscalation).where(ToolEscalation.promoted_at.is_(None))
-        if tool_domain is not None:
-            stmt = stmt.where(ToolEscalation.tool_domain == tool_domain)
-        result = await self._session.exec(
-            stmt.order_by(sa.desc(ToolEscalation.created_at)).limit(limit)
-        )
-        return list(result.all())
-
-    async def list_all(
-        self,
-        *,
-        status: EscalationStatus | None = None,
-        source: str | None = None,
-        tool_domain: str | None = None,
-        limit: int,
-        offset: int,
-    ) -> tuple[Sequence[ToolEscalation], bool, int]:
-        # Admin listing (any status), newest first. Fetches one extra row to
-        # answer `has_more` without a second COUNT(*), same pattern as
-        # `PostgresChatThreadStore.list_owners_for_user`; `total` still needs
-        # its own COUNT(*) since the +1 trick only bounds the current page.
-        filters = []
-        if status is not None:
-            filters.append(ToolEscalation.status == status)
-        if source is not None:
-            filters.append(ToolEscalation.source == source)
-        if tool_domain is not None:
-            filters.append(ToolEscalation.tool_domain == tool_domain)
-
-        count_stmt = select(sa.func.count()).select_from(ToolEscalation)
-        for f in filters:
-            count_stmt = count_stmt.where(f)
-        total = (await self._session.exec(count_stmt)).one()
-
-        stmt = select(ToolEscalation)
-        for f in filters:
-            stmt = stmt.where(f)
-        result = await self._session.exec(
-            stmt.order_by(sa.desc(ToolEscalation.created_at)).limit(limit + 1).offset(offset)
-        )
-        rows = result.all()
-        return rows[:limit], len(rows) > limit, total
-
-    async def get(self, escalation_id: str) -> ToolEscalation | None:
-        return await self._session.get(ToolEscalation, escalation_id)
-
-    async def update(
-        self,
-        escalation_id: str,
-        *,
-        name: str | None = None,
-        status: EscalationStatus | None = None,
-    ) -> ToolEscalation | None:
-        # Partial update: only fields explicitly provided are changed. `name`
-        # can't be cleared back to NULL through this path (None means
-        # "leave as-is"), which is fine — an admin sets a label, never unsets.
-        escalation = await self._session.get(ToolEscalation, escalation_id)
-        if escalation is None:
-            return None
-        if name is not None:
-            escalation.name = name
-        if status is not None:
-            escalation.status = status
-        self._session.add(escalation)
-        await self._session.commit()
-        await self._session.refresh(escalation)
-        return escalation
-
-    async def mark_promoted(self, escalation_id: str) -> ToolEscalation | None:
-        escalation = await self._session.get(ToolEscalation, escalation_id)
-        if escalation is None:
-            return None
-        escalation.promoted_at = naive_utcnow()
-        self._session.add(escalation)
-        await self._session.commit()
-        await self._session.refresh(escalation)
-        return escalation
-
-    async def delete(self, escalation_id: str) -> bool:
-        escalation = await self._session.get(ToolEscalation, escalation_id)
-        if escalation is None:
-            return False
-        await self._session.delete(escalation)
-        await self._session.commit()
-        return True
-
-
 class PostgresSemanticCacheStore:
-    """Embedding-similarity lookups/writes against `SemanticCacheEntry` —
-    its own table, deliberately not `ToolEscalation` (see that model's
-    docstring for why sharing one table conflated two different
-    lifecycles). Takes an injected session like every other
-    `Postgres*Store` here; `PostgresEmbeddingCacheStore` below is the
-    self-session-opening wrapper `ai_gateway.cache.SemanticCache` actually
-    talks to."""
+    """Embedding-similarity lookups/writes against `SemanticCacheEntry`.
+    Takes an injected session like every other `Postgres*Store` here;
+    `PostgresEmbeddingCacheStore` below is the self-session-opening wrapper
+    `ai_gateway.cache.SemanticCache` actually talks to."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -360,9 +214,8 @@ class PostgresSemanticCacheStore:
     async def find_similar(
         self, *, namespace: str, embedding: list[float], threshold: float, limit: int = 500
     ) -> dict[str, Any] | None:
-        # Same pgvector-in-Postgres / brute-force-in-SQLite split
-        # `PostgresEscalationStore.find_similar` used before this table
-        # existed — see git history for the original rationale.
+        # Same pgvector-in-Postgres / brute-force-in-SQLite split used
+        # throughout this file.
         dialect = self._session.bind.dialect.name if self._session.bind is not None else ""
         if dialect == "postgresql":
             return await self._find_similar_pgvector(
@@ -378,11 +231,9 @@ class PostgresSemanticCacheStore:
         distance = SemanticCacheEntry.embedding.cosine_distance(embedding)
         result = await self._session.exec(
             sa.select(SemanticCacheEntry, distance.label("distance"))
-            .outerjoin(ToolEscalation, SemanticCacheEntry.source_ref == ToolEscalation.id)
             .where(
                 SemanticCacheEntry.namespace == namespace,
                 SemanticCacheEntry.embedding.is_not(None),
-                _not_retired_by_escalation(),
             )
             .order_by(distance)
             .limit(1)
@@ -406,11 +257,7 @@ class PostgresSemanticCacheStore:
     ) -> dict[str, Any] | None:
         result = await self._session.exec(
             select(SemanticCacheEntry)
-            .outerjoin(ToolEscalation, SemanticCacheEntry.source_ref == ToolEscalation.id)
-            .where(
-                SemanticCacheEntry.namespace == namespace,
-                _not_retired_by_escalation(),
-            )
+            .where(SemanticCacheEntry.namespace == namespace)
             .order_by(sa.desc(SemanticCacheEntry.created_at))
             .limit(limit)
         )
@@ -505,10 +352,8 @@ class PostgresSemanticCacheStore:
 class PostgresEmbeddingCacheStore:
     """`storages.interface.EmbeddingCacheStore` backed by
     `PostgresSemanticCacheStore`. Opens its own session per call rather than
-    taking one injected — called deep in a tool-execution path
-    (`tools.escalation.agent`) with no ambient request-scoped session to
-    inject, same reasoning as `storages.providers.get_escalation_store`.
-    Best-effort: a lookup/save/invalidate failure degrades to a no-op,
+    taking one injected — called deep in a tool-execution path with no
+    ambient request-scoped session to inject. Best-effort: a lookup/save/invalidate failure degrades to a no-op,
     never an error surfaced to the caller."""
 
     async def find_similar(
@@ -581,8 +426,7 @@ class PostgresToolCatalogStore:
     """`storages.interface.ToolCatalogStore` over the `ai_tools` table. Takes
     an injected session like the other `Postgres*Store` classes here; the
     self-session-opening wrapper the tool-router/sync path talks to is
-    `storages.providers.get_tool_catalog_store` (an async context manager,
-    same reasoning as `get_escalation_store`)."""
+    `storages.providers.get_tool_catalog_store` (an async context manager)."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -945,252 +789,279 @@ class PostgresToolDomainCatalogStore:
         return deleted
 
 
-def _grade_priority(row_grade: str | None, grade_in: list[str]) -> int:
-    """Lower is better. The requested grade itself (last in `grade_in`,
-    which the caller built ascending) ranks 0; each grade below it ranks
-    one worse; a generic (NULL) row ranks worst of all — mirrors the
-    `sa.case` built in `_retrieve_pgvector`."""
-    if row_grade is None:
-        return len(grade_in)
-    return len(grade_in) - 1 - grade_in.index(row_grade)
+def _principal_filter(
+    principal_ids: Sequence[tuple[str, str]] | None,
+) -> Any:
+    """Builds the ACL predicate for `ChunkStore.dense_search`/`sparse_search`:
+    `None` returns `None` (caller skips the join/filter entirely — an
+    internal/unscoped call); any list, including `[]`, fails closed via an
+    `EXISTS` against `document_acl` — a document with zero matching ACL rows
+    is excluded even when the caller passed a non-empty principal list that
+    just didn't match anything."""
+    if principal_ids is None:
+        return None
+    ors = [
+        sa.and_(DocumentAcl.principal_type == ptype, DocumentAcl.principal_id == pid)
+        for ptype, pid in principal_ids
+    ]
+    exists = (
+        sa.select(DocumentAcl.id)
+        .where(DocumentAcl.document_id == Document.id, sa.or_(*ors) if ors else sa.false())
+        .exists()
+    )
+    return exists
 
 
-class PostgresFewShotExampleStore:
-    """`storages.interface.FewShotExampleStore` over the `few_shot_examples`
-    table. Takes an injected session like the other `Postgres*Store` classes
-    here; the self-session-opening wrapper the flow/sync path talks to is
-    `storages.providers.get_few_shot_example_store` (an async context
-    manager, same reasoning as `get_tool_catalog_store`)."""
+class PostgresDocumentStore:
+    """`storages.interface.DocumentStore` over the `documents` table."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def retrieve(
-        self,
-        *,
-        output_field: ExampleOutputField,
-        embedding: list[float] | None,
-        limit: int,
-        domain_id: str | None = None,
-        grade_in: list[str] | None = None,
-        school: str | None = None,
-    ) -> list[dict[str, Any]]:
-        # No query embedding (embedding model unavailable) → can't rank, so
-        # degrade to "no examples" rather than an arbitrary unranked slice.
-        if embedding is None:
-            return []
-        dialect = self._session.bind.dialect.name if self._session.bind is not None else ""
-        if dialect == "postgresql":
-            return await self._retrieve_pgvector(
-                output_field=output_field,
-                embedding=embedding,
-                limit=limit,
-                domain_id=domain_id,
-                grade_in=grade_in,
-                school=school,
-            )
-        return await self._retrieve_in_python(
-            output_field=output_field,
-            embedding=embedding,
-            limit=limit,
-            domain_id=domain_id,
-            grade_in=grade_in,
-            school=school,
-        )
+    async def upsert(self, document: Document) -> Document:
+        existing = await self.get_by_source_uri(document.source_uri)
+        if existing is None:
+            self._session.add(document)
+            await self._session.commit()
+            await self._session.refresh(document)
+            return document
+        existing.collection_id = document.collection_id
+        existing.title = document.title
+        existing.mime = document.mime
+        existing.content_hash = document.content_hash
+        existing.status = document.status
+        existing.page_count = document.page_count
+        existing.meta = document.meta
+        existing.updated_at = naive_utcnow()
+        self._session.add(existing)
+        await self._session.commit()
+        await self._session.refresh(existing)
+        return existing
 
-    async def _retrieve_pgvector(
-        self,
-        *,
-        output_field: ExampleOutputField,
-        embedding: list[float],
-        limit: int,
-        domain_id: str | None,
-        grade_in: list[str] | None,
-        school: str | None,
-    ) -> list[dict[str, Any]]:
-        column = getattr(FewShotExample, output_field.value)
-        dist = FewShotExample.embedding.cosine_distance(embedding).label("dist")
-        stmt = sa.select(FewShotExample.question, column, dist).where(
-            column.is_not(None), FewShotExample.embedding.is_not(None)
-        )
-        if domain_id is not None:
-            stmt = stmt.where(FewShotExample.domain_id == domain_id)
-        # A NULL grade/school is a generic example, not "grade/school
-        # unknown" — it matches every value for that dimension rather than
-        # only being visible when the caller passes no filter at all.
-        # `grade_in` is the already-expanded set of acceptable grade labels
-        # (every grade at or below the one requested, ascending) — the
-        # caller resolved the ordering, this layer just does a plain
-        # membership check for the WHERE clause.
-        if grade_in is not None:
-            stmt = stmt.where(
-                sa.or_(FewShotExample.grade.is_(None), FewShotExample.grade.in_(grade_in))
-            )
-        if school is not None:
-            stmt = stmt.where(
-                sa.or_(FewShotExample.school.is_(None), FewShotExample.school == school)
-            )
-        if grade_in is not None:
-            # Primary sort key: how close a row's grade is to the one
-            # requested — the requested grade itself (last in `grade_in`)
-            # ranks 0 (best), each grade below it ranks one worse, and a
-            # generic (NULL) row ranks worst of all, so a grade-10 student
-            # sees the grade-10 example before a grade-8 or generic one for
-            # the same question, not merely whichever embeds closest.
-            # Cosine distance is only the tiebreaker.
-            priority = sa.case(
-                *[
-                    (FewShotExample.grade == label, len(grade_in) - 1 - i)
-                    for i, label in enumerate(grade_in)
-                ],
-                else_=len(grade_in),
-            )
-            stmt = stmt.order_by(priority, dist)
-        else:
-            stmt = stmt.order_by(dist)
-        result = await self._session.exec(stmt.limit(limit))
-        return [
-            {"question": row.question, "output": getattr(row, output_field.value)}
-            for row in result.all()
-        ]
+    async def get(self, document_id: str) -> Document | None:
+        return await self._session.get(Document, document_id)
 
-    async def _retrieve_in_python(
-        self,
-        *,
-        output_field: ExampleOutputField,
-        embedding: list[float],
-        limit: int,
-        domain_id: str | None,
-        grade_in: list[str] | None,
-        school: str | None,
-    ) -> list[dict[str, Any]]:
-        result = await self._session.exec(select(FewShotExample))
-        scored: list[tuple[int, float, FewShotExample]] = []
-        for row in result.all():
-            output = getattr(row, output_field.value)
-            if output is None or row.embedding is None:
-                continue
-            if domain_id is not None and row.domain_id != domain_id:
-                continue
-            # A NULL grade/school is generic and matches every requested
-            # value for that dimension, same as the pgvector path.
-            if grade_in is not None and row.grade is not None and row.grade not in grade_in:
-                continue
-            if school is not None and row.school is not None and row.school != school:
-                continue
-            priority = _grade_priority(row.grade, grade_in) if grade_in is not None else 0
-            scored.append((priority, cosine_similarity(embedding, row.embedding), row))
-        # Ascending priority (0 = requested grade itself), descending
-        # similarity as the tiebreaker within the same priority.
-        scored.sort(key=lambda item: (item[0], -item[1]))
-        return [
-            {"question": row.question, "output": getattr(row, output_field.value)}
-            for _, _, row in scored[:limit]
-        ]
+    async def get_by_source_uri(self, source_uri: str) -> Document | None:
+        result = await self._session.exec(select(Document).where(Document.source_uri == source_uri))
+        return result.first()
 
-    async def list_examples(
-        self,
-        *,
-        has_hint: bool | None = None,
-        has_solution: bool | None = None,
-        search: str | None = None,
-        limit: int,
-        offset: int,
-    ) -> tuple[Sequence[FewShotExample], bool, int]:
+    async def list_documents(
+        self, *, collection_id: str | None = None, limit: int, offset: int
+    ) -> tuple[Sequence[Document], bool, int]:
         filters = []
-        if has_hint is not None:
-            filters.append(
-                FewShotExample.hint_output.is_not(None)
-                if has_hint
-                else FewShotExample.hint_output.is_(None)
-            )
-        if has_solution is not None:
-            filters.append(
-                FewShotExample.solution_output.is_not(None)
-                if has_solution
-                else FewShotExample.solution_output.is_(None)
-            )
-        if search is not None:
-            pattern = f"%{search}%"
-            filters.append(
-                sa.or_(FewShotExample.key.ilike(pattern), FewShotExample.question.ilike(pattern))
-            )
+        if collection_id is not None:
+            filters.append(Document.collection_id == collection_id)
 
-        count_stmt = select(sa.func.count()).select_from(FewShotExample)
+        count_stmt = select(sa.func.count()).select_from(Document)
         for f in filters:
             count_stmt = count_stmt.where(f)
         total = (await self._session.exec(count_stmt)).one()
 
-        stmt = select(FewShotExample)
+        stmt = select(Document)
         for f in filters:
             stmt = stmt.where(f)
         result = await self._session.exec(
-            stmt.order_by(sa.desc(FewShotExample.created_at)).limit(limit + 1).offset(offset)
+            stmt.order_by(sa.desc(Document.created_at)).limit(limit + 1).offset(offset)
         )
         rows = result.all()
         return rows[:limit], len(rows) > limit, total
 
-    async def get_example(self, key: str) -> FewShotExample | None:
-        result = await self._session.exec(select(FewShotExample).where(FewShotExample.key == key))
-        return result.first()
-
-    async def get_content_hashes(self) -> dict[str, str]:
-        result = await self._session.exec(select(FewShotExample))
-        return {row.key: row.content_hash for row in result.all()}
-
-    async def upsert(
-        self,
-        *,
-        key: str,
-        question: str,
-        hint_output: dict[str, Any] | None,
-        solution_output: dict[str, Any] | None,
-        embedding: list[float] | None,
-        content_hash: str = "",
-        domain_id: str | None = None,
-        grade: str | None = None,
-        school: str | None = None,
-    ) -> None:
-        result = await self._session.exec(select(FewShotExample).where(FewShotExample.key == key))
-        row = result.first()
-        if row is None:
-            self._session.add(
-                FewShotExample(
-                    key=key,
-                    question=question,
-                    hint_output=hint_output,
-                    solution_output=solution_output,
-                    embedding=embedding,
-                    content_hash=content_hash,
-                    domain_id=domain_id,
-                    grade=grade,
-                    school=school,
-                )
-            )
-        else:
-            row.question = question
-            row.hint_output = hint_output
-            row.solution_output = solution_output
-            row.embedding = embedding
-            row.content_hash = content_hash
-            row.domain_id = domain_id
-            row.grade = grade
-            row.school = school
-            row.updated_at = naive_utcnow()
-            self._session.add(row)
+    async def set_status(
+        self, document_id: str, *, status: str, page_count: int | None = None
+    ) -> Document | None:
+        document = await self._session.get(Document, document_id)
+        if document is None:
+            return None
+        document.status = status
+        if page_count is not None:
+            document.page_count = page_count
+        document.updated_at = naive_utcnow()
+        self._session.add(document)
         await self._session.commit()
+        await self._session.refresh(document)
+        return document
 
-    async def prune(self, keep_keys: Sequence[str]) -> int:
-        keep = set(keep_keys)
-        result = await self._session.exec(select(FewShotExample))
+    async def prune_missing(self, keep_source_uris: Sequence[str]) -> int:
+        keep = set(keep_source_uris)
+        result = await self._session.exec(select(Document))
         deleted = 0
         for row in result.all():
-            if row.key not in keep:
+            if row.source_uri not in keep:
                 await self._session.delete(row)
                 deleted += 1
         if deleted:
             await self._session.commit()
         return deleted
+
+
+class PostgresChunkStore:
+    """`storages.interface.ChunkStore` over the `chunks` table."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def replace_for_document(self, document_id: str, chunks: Sequence[Chunk]) -> None:
+        existing = await self._session.exec(select(Chunk).where(Chunk.document_id == document_id))
+        for row in existing.all():
+            await self._session.delete(row)
+        for chunk in chunks:
+            self._session.add(chunk)
+        await self._session.commit()
+
+    async def dense_search(
+        self,
+        *,
+        embedding: list[float] | None,
+        limit: int,
+        collection_id: str | None = None,
+        principal_ids: Sequence[tuple[str, str]] | None = None,
+    ) -> list[tuple[Chunk, float]]:
+        if embedding is None:
+            return []
+        dialect = self._session.bind.dialect.name if self._session.bind is not None else ""
+        if dialect == "postgresql":
+            return await self._dense_search_pgvector(
+                embedding=embedding,
+                limit=limit,
+                collection_id=collection_id,
+                principal_ids=principal_ids,
+            )
+        return await self._dense_search_in_python(
+            embedding=embedding,
+            limit=limit,
+            collection_id=collection_id,
+            principal_ids=principal_ids,
+        )
+
+    async def _dense_search_pgvector(
+        self,
+        *,
+        embedding: list[float],
+        limit: int,
+        collection_id: str | None,
+        principal_ids: Sequence[tuple[str, str]] | None,
+    ) -> list[tuple[Chunk, float]]:
+        dist = Chunk.embedding.cosine_distance(embedding).label("dist")
+        stmt = (
+            sa.select(Chunk, dist)
+            .join(Document, Document.id == Chunk.document_id)
+            .where(Chunk.embedding.is_not(None))
+        )
+        if collection_id is not None:
+            stmt = stmt.where(Document.collection_id == collection_id)
+        acl_filter = _principal_filter(principal_ids)
+        if acl_filter is not None:
+            stmt = stmt.where(acl_filter)
+        result = await self._session.exec(stmt.order_by(dist).limit(limit))
+        return [(row[0], row[1]) for row in result.all()]
+
+    async def _dense_search_in_python(
+        self,
+        *,
+        embedding: list[float],
+        limit: int,
+        collection_id: str | None,
+        principal_ids: Sequence[tuple[str, str]] | None,
+    ) -> list[tuple[Chunk, float]]:
+        stmt = sa.select(Chunk, Document).join(Document, Document.id == Chunk.document_id)
+        if collection_id is not None:
+            stmt = stmt.where(Document.collection_id == collection_id)
+        result = await self._session.exec(stmt)
+        allowed_doc_ids: set[str] | None = None
+        if principal_ids is not None:
+            acl_result = await self._session.exec(select(DocumentAcl))
+            allowed_doc_ids = {
+                row.document_id
+                for row in acl_result.all()
+                if (row.principal_type, row.principal_id) in set(principal_ids)
+            }
+        scored: list[tuple[Chunk, float]] = []
+        for chunk, document in result.all():
+            if chunk.embedding is None:
+                continue
+            if allowed_doc_ids is not None and document.id not in allowed_doc_ids:
+                continue
+            scored.append((chunk, cosine_similarity(embedding, chunk.embedding)))
+        # Sorted by distance (lower = closer), matching the pgvector path's
+        # ordering — similarity is converted to a "distance" via 1-sim.
+        scored.sort(key=lambda item: 1 - item[1])
+        return [(chunk, 1 - sim) for chunk, sim in scored[:limit]]
+
+    async def sparse_search(
+        self,
+        *,
+        query: str,
+        limit: int,
+        collection_id: str | None = None,
+        principal_ids: Sequence[tuple[str, str]] | None = None,
+    ) -> list[tuple[Chunk, float]]:
+        dialect = self._session.bind.dialect.name if self._session.bind is not None else ""
+        if dialect != "postgresql":
+            raise NotImplementedError("sparse_search requires Postgres full-text search")
+        tsquery = sa.func.websearch_to_tsquery("english", query)
+        rank = sa.func.ts_rank(sa.column("tsv"), tsquery).label("rank")
+        stmt = (
+            sa.select(Chunk, rank)
+            .join(Document, Document.id == Chunk.document_id)
+            .where(sa.column("tsv").op("@@")(tsquery))
+        )
+        if collection_id is not None:
+            stmt = stmt.where(Document.collection_id == collection_id)
+        acl_filter = _principal_filter(principal_ids)
+        if acl_filter is not None:
+            stmt = stmt.where(acl_filter)
+        result = await self._session.exec(stmt.order_by(sa.desc(rank)).limit(limit))
+        return [(row[0], row[1]) for row in result.all()]
+
+
+class PostgresFigureStore:
+    """`storages.interface.FigureStore` over the `figures` table."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def replace_for_document(self, document_id: str, figures: Sequence[Figure]) -> None:
+        existing = await self._session.exec(select(Figure).where(Figure.document_id == document_id))
+        for row in existing.all():
+            await self._session.delete(row)
+        for figure in figures:
+            self._session.add(figure)
+        await self._session.commit()
+
+    async def get_by_key(self, object_key: str) -> Figure | None:
+        result = await self._session.exec(select(Figure).where(Figure.object_key == object_key))
+        return result.first()
+
+
+class PostgresIngestionJobStore:
+    """`storages.interface.IngestionJobStore` over the `ingestion_jobs`
+    table."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create(self, job: IngestionJob) -> IngestionJob:
+        self._session.add(job)
+        await self._session.commit()
+        await self._session.refresh(job)
+        return job
+
+    async def finish(
+        self, job_id: str, *, state: str, error: str | None = None
+    ) -> IngestionJob | None:
+        job = await self._session.get(IngestionJob, job_id)
+        if job is None:
+            return None
+        job.state = state
+        job.error = error
+        job.finished_at = naive_utcnow()
+        self._session.add(job)
+        await self._session.commit()
+        await self._session.refresh(job)
+        return job
+
+    async def get(self, job_id: str) -> IngestionJob | None:
+        return await self._session.get(IngestionJob, job_id)
 
 
 class PostgresSessionStore:

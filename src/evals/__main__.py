@@ -66,8 +66,6 @@ def main() -> None:
         # instead of relying on a lookup that won't exist there.
         if case := case_by_id.get(result.case_id):
             print(f"    task={case.task.value} question={case.question!r}", flush=True)
-            if case.student_attempt:
-                print(f"    student_attempt={case.student_attempt!r}", flush=True)
             if case.expected_answer:
                 print(f"    expected_answer={case.expected_answer!r}", flush=True)
             if case.expected_tool or case.expected_tool_domain:

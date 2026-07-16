@@ -27,7 +27,6 @@ import logging
 from pydantic import BaseModel
 
 from evals.runner import GOLDEN_SET, EvalCase, case_type
-from examples.school import SchoolLevel
 from task_type import TaskType
 from tool_names import ToolDomain
 from pkg.utils import naive_utcnow, uuid7
@@ -76,9 +75,6 @@ def case_row(case: EvalCase) -> EvalCaseRow:
         case_id=case.id,
         task=case.task.value,
         question=case.question,
-        student_attempt=case.student_attempt,
-        grade=case.grade,
-        school=case.school.value if case.school else None,
         expected_answer=case.expected_answer,
         expected_tool=case.expected_tool,
         expected_tool_domain=case.expected_tool_domain.value if case.expected_tool_domain else None,
@@ -99,9 +95,6 @@ def case_from_row(row: EvalCaseRow) -> EvalCase:
         id=row.case_id,
         task=TaskType(row.task),
         question=row.question,
-        student_attempt=row.student_attempt,
-        grade=row.grade,
-        school=SchoolLevel(row.school) if row.school else None,
         expected_answer=row.expected_answer,
         expected_tool=row.expected_tool,
         expected_tool_domain=ToolDomain(row.expected_tool_domain)

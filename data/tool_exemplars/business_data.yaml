@@ -1,0 +1,10 @@
+domain: business_data
+description: >
+  Curated, read-only queries against structured business data tables/views
+  (e.g. sales, inventory, customer records) via a fixed, parameterized
+  registry of admin-approved views — never free-form SQL.
+domain_exemplars:
+  - "What were total sales last quarter?"
+  - "How many open support tickets does customer Acme have?"
+  - "List the top 10 products by revenue this month."
+tool_exemplars: {}

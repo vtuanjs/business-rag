@@ -95,11 +95,11 @@ async def test_list_sessions_paginates(client, admin_headers, db_session_factory
 async def test_get_session_returns_detail_with_spans_and_scores(
     client, admin_headers, db_session_factory
 ):
-    session_id = await _seed_session(db_session_factory, kind=TraceSessionKind.HINT)
+    session_id = await _seed_session(db_session_factory, kind=TraceSessionKind.CHAT)
     await _seed_span(
         db_session_factory,
         session_id=session_id,
-        name="generate_hints",
+        name="chat_reply",
         model_id="openrouter:openai/gpt-4o",
         cost_usd=0.002,
     )
@@ -108,9 +108,9 @@ async def test_get_session_returns_detail_with_spans_and_scores(
     response = await client.get(f"/admin/sessions/{session_id}", headers=admin_headers)
     assert response.status_code == 200
     body = response.json()
-    assert body["kind"] == "HINT"
+    assert body["kind"] == "CHAT"
     assert len(body["spans"]) == 1
-    assert body["spans"][0]["name"] == "generate_hints"
+    assert body["spans"][0]["name"] == "chat_reply"
     assert body["spans"][0]["cost_usd"] == 0.002
     assert len(body["scores"]) == 1
     assert body["scores"][0]["name"] == "prompt_version"

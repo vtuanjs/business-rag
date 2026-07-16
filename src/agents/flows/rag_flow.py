@@ -1,0 +1,389 @@
+"""Multi-step LLM orchestration for the RAG chat, kept out of graph.py so the
+graph stays about routing, not business logic."""
+
+import json
+import logging
+
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langchain_core.tools import BaseTool
+
+from agents.context import RagContext
+from agents.memory import condense_history
+from observability.otel import (
+    observe,
+    score_current_trace,
+    update_current_observation,
+    update_current_span,
+)
+from agents.state import RagState
+from status import StatusStage, emit_status, emit_token
+from ai_gateway import AIGateway, GatewayError, get_gateway
+from ai_gateway.guardrails import resolve_guardrails
+from pkg.utils import short_hash
+from settings import get_settings
+from tool_names import DomainToolName
+from tools import TOOL_REGISTRY, resolve_tools
+from tools.router import ToolRouter, ToolSelection
+from storages.postgres.models import SpanKind
+
+logger = logging.getLogger(__name__)
+
+# Fixed refusal for guardrail-blocked input — a constant so evals and tests
+# can detect the block deterministically instead of pattern-matching prose.
+GUARDRAIL_REFUSAL = "I can't help with that request."
+
+# When the router confidently matched a business-data domain, force the
+# round-0 model call to actually call a tool instead of answering directly.
+# This defends against weak fallback models (e.g. the free last-resort chain
+# link reached once every paid provider is over budget) that ignore the
+# "tool use is mandatory" system prompt. LangChain normalizes "required" per
+# provider.
+_FORCE_TOOL_CHOICE = "required"
+
+# Score emitted on every confident domain match: 1.0 when the model called a
+# tool on its own, 0.0 when it didn't. Averaged across traces this is the
+# tool-compliance rate — tracked for free (deterministic, no judge model).
+_TOOL_COMPLIANCE_SCORE = "tool_compliance"
+_SCORE_COMMENT_MAX_CHARS = 200
+# A short hash of the resolved system prompt actually used this call — tags
+# the trace with which prompt edit was live, so a live quality regression can
+# be pinned to a specific prompt version instead of just "sometime between
+# these two deploys." Categorical (not numeric): it's an identifier, not a
+# quantity to average.
+_PROMPT_VERSION_SCORE = "prompt_version"
+
+# Emitted whenever the tool loop replays a cached result instead of
+# re-executing an identical (name+args) call — a stuck-loop signal that
+# would otherwise be invisible on the trace.
+_TOOL_LOOP_DETECTED_SCORE = "tool_loop_detected"
+
+
+def _tool_call_signature(call: dict) -> tuple[str, str]:
+    return call["name"], json.dumps(call.get("args", {}), sort_keys=True, default=str)
+
+
+class RagFlow:
+    def __init__(self, state: RagState, context: RagContext, gateway: AIGateway | None = None):
+        self.state = state
+        self.context = context
+        self.gateway = gateway or get_gateway()
+        # 2-layer tool routing: narrows chat's granted domain tools to the
+        # relevant raw tools per query (see tools.router). Shares this
+        # flow's gateway so its Layer-1 router call rides the same fallback
+        # chain (and the same stub in tests).
+        self.tool_router = ToolRouter(gateway=self.gateway)
+
+    @observe(name="chat_reply", kind=SpanKind.CHAT)
+    async def chat_reply(self, *, config: dict | None = None) -> list[BaseMessage]:
+        """One conversational turn over the accumulated message history.
+
+        Runs a bounded tool loop (Reason -> Act -> Observe): the model may
+        request registered tools (always including `search_documents`), we
+        execute them and feed results back until it produces a final answer
+        or the round budget runs out. Returns every message produced this
+        turn (tool-call requests, tool results, final reply) so the graph
+        can persist the full trajectory on the thread.
+        """
+        score_current_trace(
+            name=_PROMPT_VERSION_SCORE,
+            value=short_hash(self.context.chat_system_prompt),
+            data_type="CATEGORICAL",
+        )
+        history = list(self.state.messages)
+        emit_status(StatusStage.ORCHESTRATING)
+        blocked = await self._apply_input_guardrails(history)
+        if blocked is not None:
+            update_current_observation(
+                input=self._latest_user_text(history), output=self._content_text(blocked.content)
+            )
+            return [blocked]
+
+        # Rolling-summary memory: condense old turns so long threads stop
+        # growing the prompt linearly. Only the tail not yet folded into
+        # chat_summary is considered — otherwise every turn past
+        # keep_recent_turns would re-condense turns a prior call already
+        # summarized. Persisted back onto self.state so the caller (graph.py's
+        # chat node) can checkpoint it for next turn.
+        unfolded = history[self.state.condensed_message_count :]
+        summary, recent = await condense_history(
+            unfolded,
+            existing_summary=self.state.chat_summary,
+            gateway=self.gateway,
+            model_chain=self.context.memory_model_chain,
+            temperature=self.context.memory_temperature,
+            system_prompt=self.context.memory_system_prompt,
+            max_tokens=self.context.memory_max_tokens,
+            config=config,
+        )
+        self.state.chat_summary = summary
+        self.state.condensed_message_count = len(history) - len(recent)
+
+        query = self._latest_user_text(history)
+        selection = await self._resolve_chat_tools(history)
+        update_current_span(
+            metadata={
+                "tool_domain_matched": selection.domain_matched,
+                "tool_domain": selection.domain.value if selection.domain else None,
+            }
+        )
+        tools = selection.tools
+        tools_by_name = {tool.name: tool for tool in tools}
+        messages: list = [SystemMessage(content=self.context.chat_system_prompt)]
+        if selection.notice:
+            messages.append(SystemMessage(content=selection.notice))
+        if summary:
+            messages.append(SystemMessage(content=f"Conversation so far (summary):\n{summary}"))
+        messages.extend(recent)
+        self._attach_image_for_this_call(messages)
+        produced: list[BaseMessage] = []
+        # Maps a tool call's (name, args) signature to the content it already
+        # produced this turn — a repeat of the same call replays that cached
+        # result instead of re-executing, since it's a stuck loop, not new
+        # information.
+        seen_calls: dict[tuple[str, str], str] = {}
+
+        emit_status(StatusStage.ORCHESTRATING)
+        max_tool_rounds = get_settings().max_tool_rounds
+        for round_num in range(max_tool_rounds if tools else 0):
+            logger.debug(
+                "tool-loop round %d: model_chain=%s", round_num, self.context.chat_model_chain
+            )
+            if round_num > 0:
+                emit_status(StatusStage.ANSWERING)
+            # Only force on round 0: after a tool has run, the model must be
+            # free to compose its reply from the result.
+            force_tool = selection.domain_matched and round_num == 0
+            try:
+                if round_num > 0:
+                    reply = await self._stream_round(messages, tools, config=config)
+                else:
+                    reply = await self.gateway.chat(
+                        messages,
+                        model_chain=self.context.chat_model_chain,
+                        temperature=self.context.chat_temperature,
+                        tools=tools,
+                        tool_choice=_FORCE_TOOL_CHOICE if force_tool else None,
+                        max_tokens=self.context.chat_max_tokens,
+                        config=config,
+                    )
+            except GatewayError:
+                # No tool-capable model available (e.g. keyless local dev on
+                # a tiny Ollama model) — degrade to plain chat.
+                logger.warning("No tool-capable model in chain; answering without tools")
+                break
+            requested_calls = getattr(reply, "tool_calls", None)
+            if round_num == 0 and selection.domain_matched:
+                # Deterministic, judge-free quality signal: on a confident
+                # domain match, did the model call a tool itself (1.0) or
+                # not (0.0)? The average across sessions is the
+                # tool-compliance rate — measured for free, no model cost.
+                score_current_trace(
+                    name=_TOOL_COMPLIANCE_SCORE,
+                    value=1.0 if requested_calls else 0.0,
+                    data_type="NUMERIC",
+                    comment=query[:_SCORE_COMMENT_MAX_CHARS],
+                )
+            if not requested_calls:
+                logger.debug("tool-loop round %d: final answer, no tool calls requested", round_num)
+                update_current_observation(input=query, output=self._content_text(reply.content))
+                return [*produced, reply]
+
+            logger.info(
+                "tool-loop round %d: tool calls requested=%s",
+                round_num,
+                [call["name"] for call in requested_calls],
+            )
+            messages.append(reply)
+            produced.append(reply)
+            for call in reply.tool_calls:
+                signature = _tool_call_signature(call)
+                if signature in seen_calls:
+                    logger.warning(
+                        "tool-loop round %d: repeated call detected, replaying cached "
+                        "result instead of re-executing: %s",
+                        round_num,
+                        signature,
+                    )
+                    score_current_trace(
+                        name=_TOOL_LOOP_DETECTED_SCORE,
+                        value=call["name"],
+                        data_type="CATEGORICAL",
+                    )
+                    observation = ToolMessage(
+                        content=seen_calls[signature], tool_call_id=call["id"], name=call["name"]
+                    )
+                else:
+                    observation = await self._run_tool_call(call, tools_by_name)
+                    seen_calls[signature] = observation.content
+                logger.info(
+                    "tool-loop round %d: tool %s result=%r",
+                    round_num,
+                    observation.name,
+                    observation.content,
+                )
+                messages.append(observation)
+                produced.append(observation)
+
+        # Round budget exhausted (or no tools granted): final answer, no tools.
+        logger.debug(
+            "tool-loop: round budget exhausted or no tools; final answer without tools, "
+            "model_chain=%s",
+            self.context.chat_model_chain,
+        )
+        emit_status(StatusStage.ANSWERING)
+        chunks: list[str] = []
+        try:
+            async for chunk in self.gateway.stream(
+                messages,
+                model_chain=self.context.chat_model_chain,
+                temperature=self.context.chat_temperature,
+                max_tokens=self.context.chat_max_tokens,
+                config=config,
+            ):
+                if chunk.text:
+                    chunks.append(chunk.text)
+                    emit_token(chunk.text)
+        except GatewayError:
+            logger.warning("Final post-tool-loop gateway call failed; no model available")
+            raise
+        final = AIMessage(content="".join(chunks))
+        update_current_observation(input=query, output=self._content_text(final.content))
+        return [*produced, final]
+
+    async def _stream_round(
+        self,
+        messages: list,
+        tools: list[BaseTool],
+        *,
+        config: dict | None,
+    ) -> AIMessage:
+        """Stream a tool-loop round's model call, relaying text live via
+        `emit_token`, and reconstruct the accumulated tool-call requests (if
+        any) from the trailing `StreamChunk` `AIGateway.stream(tools=...)`
+        yields once the provider stream ends. Returned as a plain `AIMessage`
+        so callers can treat it exactly like a buffered
+        `gateway.chat(tools=...)` result."""
+        chunks: list[str] = []
+        tool_calls: list[dict] = []
+        async for chunk in self.gateway.stream(
+            messages,
+            model_chain=self.context.chat_model_chain,
+            temperature=self.context.chat_temperature,
+            tools=tools,
+            tool_choice=None,
+            max_tokens=self.context.chat_max_tokens,
+            config=config,
+        ):
+            if chunk.text:
+                chunks.append(chunk.text)
+                emit_token(chunk.text)
+            if chunk.tool_calls is not None:
+                tool_calls = chunk.tool_calls
+        return AIMessage(content="".join(chunks), tool_calls=tool_calls)
+
+    async def _resolve_chat_tools(self, history: list) -> ToolSelection:
+        """Pick this turn's tools via 2-layer routing over the latest user
+        message (see `ToolRouter.select_tools`)."""
+        query = self._latest_user_text(history)
+        if not query:
+            # Can't embed nothing to route on — resolve any raw-tool-name
+            # override as-is, still with search_documents always available.
+            search_documents = TOOL_REGISTRY[DomainToolName.SEARCH_DOCUMENTS]
+            return ToolSelection(
+                tools=[*resolve_tools(self.context.chat_tool_names), search_documents]
+            )
+        return await self.tool_router.select_tools(
+            query=query, raw_tool_names=self.context.chat_tool_names
+        )
+
+    @staticmethod
+    def _content_text(content: object) -> str:
+        """Plain text of a message's content, dropping non-text parts of the
+        multimodal content-list shape (text + image blocks)."""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return " ".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        return ""
+
+    @classmethod
+    def _latest_user_text(cls, messages: list) -> str:
+        """The newest human turn's text — the routing query."""
+        for message in reversed(messages):
+            if isinstance(message, HumanMessage):
+                return cls._content_text(message.content)
+        return ""
+
+    def _attach_image_for_this_call(self, messages: list) -> None:
+        """Swap the newest human turn's content for a multimodal list
+        (text + `context.chat_image_block`) — for this gateway call only.
+        `messages` is a fresh list built by `chat_reply` from `self.state`'s
+        objects by reference, so replacing an element here never mutates
+        `self.state.messages` (what the checkpointer persists)."""
+        if not self.context.chat_image_block:
+            return
+        for i in range(len(messages) - 1, -1, -1):
+            if isinstance(messages[i], HumanMessage):
+                text = messages[i].content
+                messages[i] = HumanMessage(
+                    content=[{"type": "text", "text": text}, self.context.chat_image_block]
+                )
+                return
+
+    async def _run_tool_call(self, call: dict, tools_by_name: dict[str, BaseTool]) -> ToolMessage:
+        """Emit status for one requested tool call, execute it, and return
+        the observation."""
+        name = call["name"]
+        emit_status(StatusStage.CALLING_TOOL, tool=name)
+        content = await self._execute_tool(tools_by_name, name, call["args"])
+        return ToolMessage(content=content, tool_call_id=call["id"], name=name)
+
+    @observe(name="tool_call", kind=SpanKind.TOOL)
+    async def _execute_tool(self, tools_by_name: dict[str, BaseTool], name: str, args: dict) -> str:
+        # Span starts named "tool_call" (the `@observe` default, since the
+        # tool name isn't known until the call arrives) — rename it here so
+        # the trace waterfall shows which tool actually ran.
+        update_current_span(name=f"tool_call:{name}", metadata={"tool_name": name})
+        tool = tools_by_name.get(name)
+        if tool is None:
+            result = f"Error: unknown tool {name!r}."
+            update_current_observation(input=args, output=result)
+            return result
+        try:
+            result = str(await tool.ainvoke(args))
+            update_current_observation(input=args, output=result)
+            return result
+        except Exception as exc:  # noqa: BLE001 — surfaced to the model
+            result = f"Error: tool {name!r} failed: {exc}"
+            update_current_observation(input=args, output=result)
+            return result
+
+    async def _apply_input_guardrails(self, history: list) -> AIMessage | None:
+        """Run configured guardrails over the latest user message, rewriting
+        it in place (e.g. PII placeholders). Returns a refusal message when
+        a guardrail blocks — the model is never called in that case."""
+        guardrails = resolve_guardrails(self.context.chat_guardrail_names)
+        if not guardrails or not history:
+            return None
+        content = getattr(history[-1], "content", None)
+        if not isinstance(content, str):
+            return None
+        for guardrail in guardrails:
+            verdict = await guardrail.check(content)
+            if not verdict.allowed:
+                logger.warning("Guardrail %s blocked input: %s", guardrail.name, verdict.reason)
+                return AIMessage(content=GUARDRAIL_REFUSAL)
+            content = verdict.text
+        if content != history[-1].content:
+            history[-1] = HumanMessage(content=content)
+        return None

@@ -3,23 +3,11 @@
 rule the rest of the storage-layer tests follow. Unlike every other
 Postgres*Store test, `PostgresEmbeddingCacheStore` doesn't take an injected
 session — it opens its own per call (see its docstring), so these tests
-patch `get_engine` instead. Backed by its own `semantic_cache_entries`
-table, separate from `tool_escalations` — see `storages.postgres.models.
-SemanticCacheEntry` for why."""
+patch `get_engine` instead."""
 
 import pytest
 
-from storages.postgres.models import EscalationStatus
 from storages.postgres.store import PostgresEmbeddingCacheStore, PostgresSemanticCacheStore
-from tests.factories import make_tool_escalation
-
-
-async def _seed_escalation(session, *, status: EscalationStatus) -> str:
-    escalation = make_tool_escalation(status=status)
-    session.add(escalation)
-    await session.commit()
-    await session.refresh(escalation)
-    return escalation.id
 
 
 @pytest.fixture
@@ -200,85 +188,6 @@ class TestSemanticCacheStoreSessionLevel:
         )
 
         assert hit is None
-
-
-class TestEscalationStatusRetiresCacheEntry:
-    """A cache entry linked (via `source_ref`) to a `DONE`/`SKIPPED`
-    escalation is no longer served — the read-time complement to the
-    promote-command's `delete_by_ref`."""
-
-    @pytest.mark.parametrize("status", [EscalationStatus.DONE, EscalationStatus.SKIPPED])
-    async def test_terminal_status_excludes_the_entry(self, engine, session_store, status):
-        escalation_id = await _seed_escalation(session_store._session, status=status)
-        await session_store.save(
-            namespace="EscalationOutput",
-            embedding=[1.0, 0.0],
-            payload={"final_answer": "42"},
-            source_ref=escalation_id,
-        )
-
-        hit = await session_store.find_similar(
-            namespace="EscalationOutput", embedding=[1.0, 0.0], threshold=0.9
-        )
-
-        assert hit is None
-
-    @pytest.mark.parametrize(
-        "status",
-        [EscalationStatus.NEW, EscalationStatus.IN_PROGRESS, EscalationStatus.QA],
-    )
-    async def test_non_terminal_status_still_served(self, engine, session_store, status):
-        escalation_id = await _seed_escalation(session_store._session, status=status)
-        await session_store.save(
-            namespace="EscalationOutput",
-            embedding=[1.0, 0.0],
-            payload={"final_answer": "42"},
-            source_ref=escalation_id,
-        )
-
-        hit = await session_store.find_similar(
-            namespace="EscalationOutput", embedding=[1.0, 0.0], threshold=0.9
-        )
-
-        assert hit["payload"] == {"final_answer": "42"}
-
-    async def test_entry_with_no_linked_escalation_still_served(self, session_store):
-        # An opaque/unlinked source_ref (no matching escalation row) is kept —
-        # the outer join's NULL side.
-        await session_store.save(
-            namespace="EscalationOutput",
-            embedding=[1.0, 0.0],
-            payload={"final_answer": "42"},
-            source_ref="not-an-escalation-id",
-        )
-
-        hit = await session_store.find_similar(
-            namespace="EscalationOutput", embedding=[1.0, 0.0], threshold=0.9
-        )
-
-        assert hit["payload"] == {"final_answer": "42"}
-
-    async def test_falls_through_to_next_best_when_closest_is_retired(self, engine, session_store):
-        # The single closest match being retired must not hide a valid,
-        # slightly-further match behind it.
-        done_id = await _seed_escalation(session_store._session, status=EscalationStatus.DONE)
-        await session_store.save(
-            namespace="EscalationOutput",
-            embedding=[1.0, 0.0],
-            payload={"final_answer": "retired"},
-            source_ref=done_id,
-        )
-        await session_store.save(
-            namespace="EscalationOutput",
-            embedding=[0.9, 0.1],
-            payload={"final_answer": "live"},
-        )
-
-        hit = await session_store.find_similar(
-            namespace="EscalationOutput", embedding=[1.0, 0.0], threshold=0.5
-        )
-
-        assert hit["payload"] == {"final_answer": "live"}
 
 
 class TestAdminBrowseAndRevoke:

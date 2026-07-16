@@ -1,8 +1,8 @@
-"""Generic endpoints of the `api` gateway that carry no tutor-specific logic:
-liveness/circuit-breaker status and uploaded-file storage. Kept tutor-agnostic
-(no imports from the tutor-domain packages) so a future feature module could
+"""Generic endpoints of the `api` gateway that carry no business-domain-specific logic:
+liveness/circuit-breaker status and uploaded-file storage. Kept generic
+(no imports from the business-domain packages) so a future feature module could
 reuse this router without duplicating it — `api.app` mounts it alongside the
-tutor-specific routes that do call into them as a handler."""
+business-domain routes that do call into them as a handler."""
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import Response
@@ -45,7 +45,10 @@ async def upload_file(
     it."""
     user_id_var.set(str(current_user.id))
     upload_settings = get_upload_settings()
-    if file.content_type not in upload_settings.allowed_image_content_types:
+    allowed = (
+        upload_settings.allowed_image_content_types | upload_settings.allowed_document_content_types
+    )
+    if file.content_type not in allowed:
         raise HTTPException(
             status_code=415, detail=f"Unsupported content type {file.content_type!r}"
         )
