@@ -1,0 +1,67 @@
+"""A Postgres-checkpointed compilation of the chat graph, for callers outside
+the FastAPI request lifecycle.
+
+`api.app` compiles the graph with a Postgres checkpointer inside its
+`lifespan` and keeps it for the server's lifetime. A background job (e.g.
+`feedback.harvest`, which needs to read a thread's message history) has no
+such long-lived graph, so it opens its own short-lived one here — the same
+pool/`AsyncPostgresSaver`/compile recipe, wrapped in an async context manager
+so the connection pool is always closed.
+
+`thread_history` renders a thread's checkpointed messages into the same
+`(role, text)` shape `GET /chat/threads/{id}` produces, so a caller can pair
+a `message_index` back to its text.
+"""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.graph.state import CompiledStateGraph
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+from agents.graph import graph_builder
+from settings import get_settings
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def open_checkpointed_graph() -> AsyncIterator[CompiledStateGraph]:
+    """Compile the chat graph against a Postgres checkpointer for the lifetime
+    of the `async with` block. Same recipe as `api.app`'s lifespan, factored
+    out so a background job can reuse it without duplicating the pool setup."""
+    pool = AsyncConnectionPool(
+        conninfo=get_settings().checkpoint_database_url,
+        kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": 0},
+        open=False,
+    )
+    await pool.open()
+    try:
+        checkpointer = AsyncPostgresSaver(pool)
+        yield graph_builder.compile(checkpointer=checkpointer)
+    finally:
+        await pool.close()
+
+
+async def thread_history(graph: CompiledStateGraph, thread_id: str) -> list[tuple[str, str]]:
+    """A thread's checkpointed messages as `(role, text)` pairs, chronological
+    — the resolver shape `feedback.harvest` consumes. Empty when the thread
+    has no state yet."""
+    snapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}})
+    history: list[tuple[str, str]] = []
+    for message in snapshot.values.get("messages", []):
+        if isinstance(message, HumanMessage):
+            role = "user"
+        elif isinstance(message, AIMessage):
+            role = "assistant"
+        else:
+            continue
+        content = message.content
+        text = content if isinstance(content, str) else str(content)
+        if text:
+            history.append((role, text))
+    return history

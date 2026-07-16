@@ -26,7 +26,13 @@ _broker_url = get_redis_settings().url or "redis://localhost:6380/0"
 celery_app = Celery(
     "ai_tutor",
     broker=_broker_url,
-    include=["evals.tasks", "observability.tasks"],
+    include=[
+        "evals.tasks",
+        "observability.tasks",
+        "experiments.tasks",
+        "feedback.tasks",
+        "finetune.tasks",
+    ],
 )
 celery_app.conf.update(
     # evals.tasks's durability reasoning (crash recovery via broker

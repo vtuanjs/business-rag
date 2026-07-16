@@ -30,10 +30,22 @@ from api.schemas import (
     DailyStatPoint,
     DashboardModelStat,
     DashboardStatsResponse,
+    CreateExperimentRequest,
+    CreateFineTuneJobRequest,
     DatasetImportResponse,
     DocumentAclListResponse,
     DocumentAclResponse,
+    DriftReportDetail,
+    DriftReportPage,
+    DriftReportSummary,
     EvalCaseHistoryEntry,
+    ExperimentDetail,
+    ExperimentPage,
+    ExperimentSummary,
+    FineTuneJobDetail,
+    FineTuneJobPage,
+    FineTuneJobSummary,
+    HarvestResponse,
     EvalCaseHistoryResponse,
     EvalCaseResultSummary,
     EvalCaseStatusPage,
@@ -68,14 +80,24 @@ from api.schemas import (
     ToolExemplarSummary,
     ToolPage,
     ToolSummary,
+    TrainingExampleDetail,
+    TrainingExamplePage,
+    TrainingExampleSummary,
     TriggerEvalRunRequest,
+    UpdateExperimentStatusRequest,
     UpdateToolDomainRequest,
     UpdateToolRequest,
+    UpdateTrainingExampleRequest,
 )
 from evals.catalog import GOLDEN_SET_SUITE_NAME, case_from_row, case_row
 from evals.dataset_io import DatasetFormat, DatasetParseError, export_dataset, parse_dataset
 from evals.runner import select_cases
 from evals.tasks import reconcile_eval_run, run_eval_case_task
+from experiments.models import ExperimentResults
+from experiments.service import experiment_results
+from feedback.tasks import harvest_all
+from finetune.jobs import create_finetune_job
+from finetune.tasks import run_finetune_job_task
 from auth import get_current_admin
 from observability.alerts import send_alert
 from observability.archive_query import query_archived_scores, query_archived_spans
@@ -85,11 +107,16 @@ from storages import (
     CriteriaCatalogStore,
     DailyStatStore,
     DocumentStore,
+    DriftReportStore,
     EmbeddingCacheStore,
     EvalCatalogStore,
     EvalRun,
     EvalRunStore,
     EvalSuite,
+    Experiment,
+    ExperimentStatus,
+    ExperimentStore,
+    FineTuneJobStore,
     IngestionJobStore,
     ObjectStore,
     PromptCatalogStore,
@@ -101,15 +128,20 @@ from storages import (
     TraceSession,
     TraceSessionKind,
     TraceStore,
+    TrainingExampleStatus,
+    TrainingExampleStore,
     User,
     get_chat_cache_store,
     get_chat_thread_store,
     get_criteria_catalog_store_dep,
     get_daily_stat_store_dep,
     get_document_store_dep,
+    get_drift_report_store_dep,
     get_embedding_cache_store_dep,
     get_eval_catalog_store_dep,
     get_eval_run_store_dep,
+    get_experiment_store_dep,
+    get_finetune_job_store_dep,
     get_ingestion_job_store_dep,
     get_object_store,
     get_prompt_catalog_store_dep,
@@ -117,6 +149,7 @@ from storages import (
     get_tool_catalog_store_dep,
     get_tool_domain_catalog_store_dep,
     get_trace_store_dep,
+    get_training_example_store_dep,
 )
 
 router = APIRouter(
@@ -144,6 +177,12 @@ _SEMANTIC_ENTRY_NOT_FOUND = HTTPException(
 )
 _DOCUMENT_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Document not found")
 _ACL_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="ACL grant not found")
+_EXPERIMENT_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Experiment not found")
+_TRAINING_EXAMPLE_NOT_FOUND = HTTPException(
+    status.HTTP_404_NOT_FOUND, detail="Training example not found"
+)
+_FINETUNE_JOB_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Fine-tune job not found")
+_DRIFT_REPORT_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Drift report not found")
 
 DEFAULT_EVAL_RUN_LIST_LIMIT = 20
 DEFAULT_EVAL_CASE_LIST_LIMIT = 20
@@ -152,6 +191,10 @@ DEFAULT_SPAN_LIST_LIMIT = 50
 DEFAULT_TOOL_LIST_LIMIT = 50
 DEFAULT_KV_CACHE_SCAN_COUNT = 20
 DEFAULT_SEMANTIC_CACHE_LIST_LIMIT = 20
+DEFAULT_EXPERIMENT_LIST_LIMIT = 20
+DEFAULT_TRAINING_DATA_LIST_LIMIT = 50
+DEFAULT_FINETUNE_LIST_LIMIT = 20
+DEFAULT_DRIFT_LIST_LIMIT = 30
 
 # Selectable windows for the `/admin` dashboard's `range` query param.
 DASHBOARD_RANGE_DAYS: dict[str, int] = {"1d": 1, "7d": 7, "30d": 30}
@@ -1159,3 +1202,233 @@ async def clear_semantic_cache(
     store: EmbeddingCacheStore = Depends(get_embedding_cache_store_dep),
 ) -> None:
     await store.clear_all(namespace=namespace)
+
+
+# --- Experiments (A/B + canary), ADR 0014 -------------------------------------
+
+
+def _experiment_summary(row: Experiment) -> ExperimentSummary:
+    return ExperimentSummary.model_validate(row, from_attributes=True)
+
+
+def _experiment_detail(row: Experiment) -> ExperimentDetail:
+    return ExperimentDetail(
+        **_experiment_summary(row).model_dump(),
+        variants=row.variants,
+        guardrails=row.guardrails,
+    )
+
+
+@router.post("/experiments", response_model=ExperimentDetail, status_code=status.HTTP_201_CREATED)
+async def create_experiment(
+    body: CreateExperimentRequest,
+    current_admin: User = Depends(get_current_admin),
+    store: ExperimentStore = Depends(get_experiment_store_dep),
+) -> ExperimentDetail:
+    if await store.get_by_name(body.name) is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail=f"Experiment {body.name!r} already exists"
+        )
+    keys = [v.key for v in body.variants]
+    if len(set(keys)) != len(keys):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="variant keys must be unique")
+    row = await store.create(
+        Experiment(
+            name=body.name,
+            kind=body.kind,
+            unit_scope=body.unit_scope,
+            description=body.description,
+            variants=[v.model_dump() for v in body.variants],
+            guardrails=body.guardrails.model_dump(),
+            created_by=current_admin.id,
+        )
+    )
+    return _experiment_detail(row)
+
+
+@router.get("/experiments", response_model=ExperimentPage)
+async def list_experiments(
+    status_filter: ExperimentStatus | None = Query(None, alias="status"),
+    limit: int = Query(DEFAULT_EXPERIMENT_LIST_LIMIT, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    store: ExperimentStore = Depends(get_experiment_store_dep),
+) -> ExperimentPage:
+    rows, has_more, total = await store.list_experiments(
+        status=status_filter, limit=limit, offset=offset
+    )
+    return ExperimentPage(
+        items=[_experiment_summary(r) for r in rows], has_more=has_more, total=total
+    )
+
+
+@router.get("/experiments/{experiment_id}", response_model=ExperimentDetail)
+async def get_experiment(
+    experiment_id: str,
+    store: ExperimentStore = Depends(get_experiment_store_dep),
+) -> ExperimentDetail:
+    row = await store.get(experiment_id)
+    if row is None:
+        raise _EXPERIMENT_NOT_FOUND
+    return _experiment_detail(row)
+
+
+@router.patch("/experiments/{experiment_id}/status", response_model=ExperimentDetail)
+async def update_experiment_status(
+    experiment_id: str,
+    body: UpdateExperimentStatusRequest,
+    store: ExperimentStore = Depends(get_experiment_store_dep),
+) -> ExperimentDetail:
+    # A manual move to a terminal state stamps `decided_at`, same as the
+    # canary auto-verdict does.
+    decided = body.status in {
+        ExperimentStatus.COMPLETED,
+        ExperimentStatus.PROMOTED,
+        ExperimentStatus.ROLLED_BACK,
+    }
+    row = await store.set_status(experiment_id, body.status, decided=decided)
+    if row is None:
+        raise _EXPERIMENT_NOT_FOUND
+    return _experiment_detail(row)
+
+
+@router.get("/experiments/{experiment_id}/results", response_model=ExperimentResults)
+async def get_experiment_results(
+    experiment_id: str,
+    store: ExperimentStore = Depends(get_experiment_store_dep),
+    trace_store: TraceStore = Depends(get_trace_store_dep),
+) -> ExperimentResults:
+    row = await store.get(experiment_id)
+    if row is None:
+        raise _EXPERIMENT_NOT_FOUND
+    return await experiment_results(store, trace_store, row)
+
+
+# --- Training data / feedback harvest, ADR 0015 -------------------------------
+
+
+@router.get("/training-data", response_model=TrainingExamplePage)
+async def list_training_data(
+    status_filter: TrainingExampleStatus | None = Query(None, alias="status"),
+    source: str | None = Query(None),
+    limit: int = Query(DEFAULT_TRAINING_DATA_LIST_LIMIT, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    store: TrainingExampleStore = Depends(get_training_example_store_dep),
+) -> TrainingExamplePage:
+    rows, has_more, total = await store.list_examples(
+        status=status_filter, source=source, limit=limit, offset=offset
+    )
+    counts = await store.counts_by_status()
+    return TrainingExamplePage(
+        items=[TrainingExampleSummary.model_validate(r, from_attributes=True) for r in rows],
+        has_more=has_more,
+        total=total,
+        counts_by_status=counts,
+    )
+
+
+@router.get("/training-data/{example_id}", response_model=TrainingExampleDetail)
+async def get_training_example(
+    example_id: str,
+    store: TrainingExampleStore = Depends(get_training_example_store_dep),
+) -> TrainingExampleDetail:
+    row = await store.get(example_id)
+    if row is None:
+        raise _TRAINING_EXAMPLE_NOT_FOUND
+    return TrainingExampleDetail.model_validate(row, from_attributes=True)
+
+
+@router.patch("/training-data/{example_id}", response_model=TrainingExampleDetail)
+async def update_training_example(
+    example_id: str,
+    body: UpdateTrainingExampleRequest,
+    current_admin: User = Depends(get_current_admin),
+    store: TrainingExampleStore = Depends(get_training_example_store_dep),
+) -> TrainingExampleDetail:
+    row = await store.set_status(example_id, body.status, reviewed_by=current_admin.id)
+    if row is None:
+        raise _TRAINING_EXAMPLE_NOT_FOUND
+    return TrainingExampleDetail.model_validate(row, from_attributes=True)
+
+
+@router.post("/training-data/harvest", response_model=HarvestResponse)
+async def trigger_harvest() -> HarvestResponse:
+    # Runs inline (not via Celery) so the admin sees the counts immediately;
+    # it's idempotent, so a concurrent scheduled run can't corrupt anything.
+    counts = await harvest_all()
+    return HarvestResponse(feedback=counts["feedback"], eval=counts["eval"])
+
+
+# --- Fine-tuning, ADR 0015 ----------------------------------------------------
+
+
+def _finetune_summary(row) -> FineTuneJobSummary:
+    return FineTuneJobSummary.model_validate(row, from_attributes=True)
+
+
+@router.post("/finetune", response_model=FineTuneJobDetail, status_code=status.HTTP_202_ACCEPTED)
+async def create_finetune(
+    body: CreateFineTuneJobRequest,
+    current_admin: User = Depends(get_current_admin),
+    job_store: FineTuneJobStore = Depends(get_finetune_job_store_dep),
+    training_store: TrainingExampleStore = Depends(get_training_example_store_dep),
+) -> FineTuneJobDetail:
+    job = await create_finetune_job(
+        job_store,
+        training_store,
+        base_model=body.base_model,
+        suffix=body.suffix,
+        created_by=current_admin.id,
+        hyperparams=body.hyperparams,
+    )
+    # The (simulated) training runs in the Celery worker — same
+    # durable-queue pattern as an eval run; see `finetune.tasks`.
+    run_finetune_job_task.delay(job.id)
+    return FineTuneJobDetail.model_validate(job, from_attributes=True)
+
+
+@router.get("/finetune", response_model=FineTuneJobPage)
+async def list_finetune(
+    limit: int = Query(DEFAULT_FINETUNE_LIST_LIMIT, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    store: FineTuneJobStore = Depends(get_finetune_job_store_dep),
+) -> FineTuneJobPage:
+    rows, has_more, total = await store.list_jobs(limit=limit, offset=offset)
+    return FineTuneJobPage(
+        items=[_finetune_summary(r) for r in rows], has_more=has_more, total=total
+    )
+
+
+@router.get("/finetune/{job_id}", response_model=FineTuneJobDetail)
+async def get_finetune(
+    job_id: str,
+    store: FineTuneJobStore = Depends(get_finetune_job_store_dep),
+) -> FineTuneJobDetail:
+    row = await store.get(job_id)
+    if row is None:
+        raise _FINETUNE_JOB_NOT_FOUND
+    return FineTuneJobDetail.model_validate(row, from_attributes=True)
+
+
+# --- Drift detection, ADR 0016 ------------------------------------------------
+
+
+@router.get("/drift", response_model=DriftReportPage)
+async def list_drift(
+    limit: int = Query(DEFAULT_DRIFT_LIST_LIMIT, ge=1, le=180),
+    store: DriftReportStore = Depends(get_drift_report_store_dep),
+) -> DriftReportPage:
+    rows = await store.list_recent(limit=limit)
+    return DriftReportPage(
+        items=[DriftReportSummary.model_validate(r, from_attributes=True) for r in rows]
+    )
+
+
+@router.get("/drift/{day}", response_model=DriftReportDetail)
+async def get_drift(
+    day: str,
+    store: DriftReportStore = Depends(get_drift_report_store_dep),
+) -> DriftReportDetail:
+    row = await store.get(day)
+    if row is None:
+        raise _DRIFT_REPORT_NOT_FOUND
+    return DriftReportDetail.model_validate(row, from_attributes=True)

@@ -105,6 +105,26 @@ archive-traces:
 daily-stats:
     uv run python -m observability.daily_stats_cli
 
+# Computes yesterday's drift report (recent-vs-baseline window comparison of
+# retrieval confidence, tool compliance, error rate, latency, cost, and
+# thumbs-down rate) and alerts on any breach (ADR 0016). Same claim/catch-up
+# mechanism as daily-stats; `just up-app`'s worker runs it daily. Manual
+# one-off. Needs Postgres (`just up`).
+drift:
+    uv run python -m observability.drift_cli
+
+# Harvests curated training examples from thumbs feedback + passed eval cases
+# into the training_examples review queue (ADR 0015). Idempotent. `just up-app`'s
+# worker runs it daily; manual one-off here. Needs Postgres (`just up`).
+harvest-feedback:
+    uv run python -m feedback
+
+# Evaluates every RUNNING canary experiment once and promotes/rolls-back per
+# its guardrails (ADR 0014). `just up-app`'s worker runs it every 15 min;
+# manual one-off here. Needs Postgres (`just up`).
+canary-check:
+    uv run python -m experiments
+
 # Apply pending seed data (db/seed/*.sql) via goose, tracked in its own
 # goose_seed_revisions table — independent from Alembic's schema migrations,
 # same split as apps/*/sql/seed in the bazel monorepo.

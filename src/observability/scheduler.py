@@ -43,6 +43,7 @@ from datetime import date, timedelta
 
 from observability.archive import archive_old_traces
 from observability.daily_stats import compute_and_store_daily_stats
+from observability.drift import compute_drift
 from pkg.utils import naive_utcnow
 from storages.providers import get_job_checkpoint_store
 
@@ -107,3 +108,24 @@ async def run_daily_stats_if_due() -> list[date]:
             await store.mark_completed(_DAILY_STATS_CHECKPOINT_NAME, day)
         computed.append(day)
     return computed
+
+
+_DRIFT_CHECKPOINT_NAME = "drift_detection"
+_DRIFT_STALE_AFTER = timedelta(hours=1)
+
+
+async def run_drift_if_due() -> bool:
+    """Compute yesterday's drift report unless it's already claimed-and-in-
+    progress or completed. Yesterday (not today) because the recent window
+    should be a full set of complete UTC days. Returns whether it ran."""
+    yesterday = naive_utcnow().date() - timedelta(days=1)
+    async with get_job_checkpoint_store() as store:
+        claimed = await store.claim_daily_run(
+            _DRIFT_CHECKPOINT_NAME, yesterday, stale_after=_DRIFT_STALE_AFTER
+        )
+    if not claimed:
+        return False
+    await compute_drift(yesterday)
+    async with get_job_checkpoint_store() as store:
+        await store.mark_completed(_DRIFT_CHECKPOINT_NAME, yesterday)
+    return True

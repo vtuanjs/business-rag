@@ -29,10 +29,16 @@ from storages.postgres.models import (
     Document,
     DocumentAcl,
     DocumentAclPrincipalType,
+    DriftReport,
     Entity,
     EntityRelation,
+    Experiment,
+    ExperimentAssignment,
+    ExperimentStatus,
     FeedbackRating,
     Figure,
+    FineTuneJob,
+    FineTuneJobStatus,
     IngestionJob,
     JobCheckpoint,
     EvalCaseResult,
@@ -41,6 +47,8 @@ from storages.postgres.models import (
     EvalRun,
     EvalSuite,
     RefreshToken,
+    TrainingExample,
+    TrainingExampleStatus,
     SemanticCacheEntry,
     SpanKind,
     SuiteCaseStatuses,
@@ -195,6 +203,33 @@ class PostgresChatFeedbackStore:
         await self._session.commit()
         await self._session.refresh(feedback)
         return feedback
+
+    async def list_recent(
+        self, *, created_after: datetime | None = None, limit: int
+    ) -> Sequence[ChatMessageFeedback]:
+        stmt = select(ChatMessageFeedback)
+        if created_after is not None:
+            stmt = stmt.where(ChatMessageFeedback.created_at >= created_after)
+        result = await self._session.exec(
+            stmt.order_by(sa.desc(ChatMessageFeedback.created_at)).limit(limit)
+        )
+        return result.all()
+
+    async def counts_by_rating(
+        self, *, created_after: datetime, created_before: datetime
+    ) -> dict[str, int]:
+        result = await self._session.exec(
+            select(ChatMessageFeedback.rating, sa.func.count(ChatMessageFeedback.id))
+            .where(
+                ChatMessageFeedback.created_at >= created_after,
+                ChatMessageFeedback.created_at < created_before,
+            )
+            .group_by(ChatMessageFeedback.rating)
+        )
+        counts = {FeedbackRating.UP.value: 0, FeedbackRating.DOWN.value: 0}
+        for rating, count in result.all():
+            counts[str(rating)] = int(count)
+        return counts
 
 
 class PostgresRefreshTokenStore:
@@ -1485,6 +1520,102 @@ class PostgresTraceStore:
             for session_id, span_count, total_cost, total_tokens in result.all()
         }
 
+    async def session_ids_for_score(
+        self, *, name: str, value: str, started_after: datetime | None = None, limit: int = 5000
+    ) -> list[str]:
+        stmt = select(TraceScore.session_id).where(
+            TraceScore.name == name, TraceScore.value_str == value
+        )
+        if started_after is not None:
+            stmt = stmt.where(TraceScore.created_at >= started_after)
+        result = await self._session.exec(stmt.distinct().limit(limit))
+        return list(result.all())
+
+    async def aggregate_scores_for_sessions(
+        self, session_ids: Sequence[str]
+    ) -> dict[str, dict[str, float]]:
+        if not session_ids:
+            return {}
+        result = await self._session.exec(
+            select(
+                TraceScore.name,
+                sa.func.count(TraceScore.id),
+                sa.func.avg(TraceScore.value_num),
+            )
+            .where(
+                TraceScore.session_id.in_(session_ids),
+                TraceScore.value_num.is_not(None),
+            )
+            .group_by(TraceScore.name)
+        )
+        return {
+            name: {"count": int(count), "mean": float(mean)} for name, count, mean in result.all()
+        }
+
+    async def aggregate_scores_for_range(
+        self, *, started_after: datetime, started_before: datetime
+    ) -> dict[str, dict[str, float]]:
+        result = await self._session.exec(
+            select(
+                TraceScore.name,
+                sa.func.count(TraceScore.id),
+                sa.func.avg(TraceScore.value_num),
+            )
+            .where(
+                TraceScore.created_at >= started_after,
+                TraceScore.created_at < started_before,
+                TraceScore.value_num.is_not(None),
+            )
+            .group_by(TraceScore.name)
+        )
+        return {
+            name: {"count": int(count), "mean": float(mean)} for name, count, mean in result.all()
+        }
+
+    async def latency_stats_for_range(
+        self, *, started_after: datetime, started_before: datetime
+    ) -> dict[str, float]:
+        # p95 is computed in Python from the raw durations rather than in SQL:
+        # SQLite (the test engine) has no percentile function, so a portable
+        # store keeps the percentile out of the query. Volumes here are one
+        # window of model-attempt spans, well within a single fetch.
+        result = await self._session.exec(
+            select(TraceSpan.duration_ms, TraceSpan.outcome).where(
+                TraceSpan.started_at >= started_after,
+                TraceSpan.started_at < started_before,
+                TraceSpan.kind == SpanKind.MODEL_ATTEMPT,
+            )
+        )
+        return self._latency_stats(result.all())
+
+    @staticmethod
+    def _latency_stats(rows: Sequence[tuple[float | None, str | None]]) -> dict[str, float]:
+        if not rows:
+            return {"count": 0, "error_rate": 0.0, "avg_duration_ms": 0.0, "p95_duration_ms": 0.0}
+        durations = sorted(d for d, _ in rows if d is not None)
+        errors = sum(1 for _, outcome in rows if outcome is not None and outcome != "success")
+        p95 = 0.0
+        if durations:
+            idx = min(len(durations) - 1, int(round(0.95 * (len(durations) - 1))))
+            p95 = float(durations[idx])
+        return {
+            "count": len(rows),
+            "error_rate": errors / len(rows),
+            "avg_duration_ms": (sum(durations) / len(durations)) if durations else 0.0,
+            "p95_duration_ms": p95,
+        }
+
+    async def latency_stats_for_sessions(self, session_ids: Sequence[str]) -> dict[str, float]:
+        if not session_ids:
+            return {"count": 0, "error_rate": 0.0, "avg_duration_ms": 0.0, "p95_duration_ms": 0.0}
+        result = await self._session.exec(
+            select(TraceSpan.duration_ms, TraceSpan.outcome).where(
+                TraceSpan.session_id.in_(session_ids),
+                TraceSpan.kind == SpanKind.MODEL_ATTEMPT,
+            )
+        )
+        return self._latency_stats(result.all())
+
     async def aggregate_tokens_for_range(
         self, *, started_after: datetime, started_before: datetime
     ) -> dict[str, Any]:
@@ -1940,3 +2071,327 @@ class PostgresEvalRunStore:
 
         pairs.sort(key=lambda pair: pair[0].started_at, reverse=True)
         return pairs
+
+
+class PostgresExperimentStore:
+    """`experiments`/`experiment_assignments` persistence — see
+    `storages.interface.ExperimentStore`."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create(self, experiment: Experiment) -> Experiment:
+        self._session.add(experiment)
+        await self._session.commit()
+        await self._session.refresh(experiment)
+        return experiment
+
+    async def get(self, experiment_id: str) -> Experiment | None:
+        return await self._session.get(Experiment, experiment_id)
+
+    async def get_by_name(self, name: str) -> Experiment | None:
+        result = await self._session.exec(select(Experiment).where(Experiment.name == name))
+        return result.first()
+
+    async def list_experiments(
+        self, *, status: ExperimentStatus | None = None, limit: int, offset: int
+    ) -> tuple[Sequence[Experiment], bool, int]:
+        count_stmt = select(sa.func.count()).select_from(Experiment)
+        stmt = select(Experiment)
+        if status is not None:
+            count_stmt = count_stmt.where(Experiment.status == status)
+            stmt = stmt.where(Experiment.status == status)
+        total = (await self._session.exec(count_stmt)).one()
+        result = await self._session.exec(
+            stmt.order_by(sa.desc(Experiment.created_at)).limit(limit + 1).offset(offset)
+        )
+        rows = result.all()
+        return rows[:limit], len(rows) > limit, total
+
+    async def list_running(self) -> Sequence[Experiment]:
+        result = await self._session.exec(
+            select(Experiment)
+            .where(Experiment.status == ExperimentStatus.RUNNING)
+            .order_by(Experiment.created_at)
+        )
+        return result.all()
+
+    async def set_status(
+        self, experiment_id: str, status: ExperimentStatus, *, decided: bool = False
+    ) -> Experiment | None:
+        experiment = await self._session.get(Experiment, experiment_id)
+        if experiment is None:
+            return None
+        experiment.status = status
+        experiment.updated_at = naive_utcnow()
+        if decided:
+            experiment.decided_at = naive_utcnow()
+        self._session.add(experiment)
+        await self._session.commit()
+        await self._session.refresh(experiment)
+        return experiment
+
+    async def record_assignment(
+        self, *, experiment_id: str, unit_id: str, variant_key: str, session_id: str | None
+    ) -> ExperimentAssignment:
+        result = await self._session.exec(
+            select(ExperimentAssignment).where(
+                ExperimentAssignment.experiment_id == experiment_id,
+                ExperimentAssignment.unit_id == unit_id,
+            )
+        )
+        existing = result.first()
+        if existing is not None:
+            # Backfill the session id the first time an already-bucketed unit
+            # produces one, but never re-bucket — the assignment is sticky.
+            if existing.session_id is None and session_id is not None:
+                existing.session_id = session_id
+                self._session.add(existing)
+                await self._session.commit()
+                await self._session.refresh(existing)
+            return existing
+        assignment = ExperimentAssignment(
+            experiment_id=experiment_id,
+            unit_id=unit_id,
+            variant_key=variant_key,
+            session_id=session_id,
+        )
+        self._session.add(assignment)
+        try:
+            await self._session.commit()
+        except IntegrityError:
+            # A concurrent request for the same unit won the unique-constraint
+            # race; roll back and return the row it wrote.
+            await self._session.rollback()
+            result = await self._session.exec(
+                select(ExperimentAssignment).where(
+                    ExperimentAssignment.experiment_id == experiment_id,
+                    ExperimentAssignment.unit_id == unit_id,
+                )
+            )
+            return result.one()
+        await self._session.refresh(assignment)
+        return assignment
+
+    async def assignment_counts(self, experiment_id: str) -> dict[str, int]:
+        result = await self._session.exec(
+            select(ExperimentAssignment.variant_key, sa.func.count(ExperimentAssignment.id))
+            .where(ExperimentAssignment.experiment_id == experiment_id)
+            .group_by(ExperimentAssignment.variant_key)
+        )
+        return {variant_key: int(count) for variant_key, count in result.all()}
+
+    async def session_ids_by_variant(self, experiment_id: str) -> dict[str, list[str]]:
+        result = await self._session.exec(
+            select(ExperimentAssignment.variant_key, ExperimentAssignment.session_id).where(
+                ExperimentAssignment.experiment_id == experiment_id,
+                ExperimentAssignment.session_id.is_not(None),
+            )
+        )
+        by_variant: dict[str, list[str]] = {}
+        for variant_key, session_id in result.all():
+            by_variant.setdefault(variant_key, []).append(session_id)
+        return by_variant
+
+
+class PostgresTrainingExampleStore:
+    """`training_examples` persistence — see
+    `storages.interface.TrainingExampleStore`."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def upsert(self, example: TrainingExample) -> TrainingExample:
+        result = await self._session.exec(
+            select(TrainingExample).where(TrainingExample.dedupe_key == example.dedupe_key)
+        )
+        existing = result.first()
+        if existing is not None:
+            # Refresh the snapshot/metadata, but never clobber a human review
+            # decision (APPROVED/REJECTED) by re-harvesting.
+            existing.prompt = example.prompt
+            existing.completion = example.completion
+            existing.rating = example.rating
+            existing.session_id = example.session_id
+            existing.tags = example.tags
+            existing.meta = example.meta
+            existing.updated_at = naive_utcnow()
+            self._session.add(existing)
+            await self._session.commit()
+            await self._session.refresh(existing)
+            return existing
+        self._session.add(example)
+        try:
+            await self._session.commit()
+        except IntegrityError:
+            await self._session.rollback()
+            result = await self._session.exec(
+                select(TrainingExample).where(TrainingExample.dedupe_key == example.dedupe_key)
+            )
+            return result.one()
+        await self._session.refresh(example)
+        return example
+
+    async def get(self, example_id: str) -> TrainingExample | None:
+        return await self._session.get(TrainingExample, example_id)
+
+    async def list_examples(
+        self,
+        *,
+        status: TrainingExampleStatus | None = None,
+        source: str | None = None,
+        limit: int,
+        offset: int,
+    ) -> tuple[Sequence[TrainingExample], bool, int]:
+        filters = []
+        if status is not None:
+            filters.append(TrainingExample.status == status)
+        if source is not None:
+            filters.append(TrainingExample.source == source)
+        count_stmt = select(sa.func.count()).select_from(TrainingExample)
+        stmt = select(TrainingExample)
+        for f in filters:
+            count_stmt = count_stmt.where(f)
+            stmt = stmt.where(f)
+        total = (await self._session.exec(count_stmt)).one()
+        result = await self._session.exec(
+            stmt.order_by(sa.desc(TrainingExample.created_at)).limit(limit + 1).offset(offset)
+        )
+        rows = result.all()
+        return rows[:limit], len(rows) > limit, total
+
+    async def set_status(
+        self, example_id: str, status: TrainingExampleStatus, *, reviewed_by: int | None = None
+    ) -> TrainingExample | None:
+        example = await self._session.get(TrainingExample, example_id)
+        if example is None:
+            return None
+        example.status = status
+        example.reviewed_by = reviewed_by
+        example.updated_at = naive_utcnow()
+        self._session.add(example)
+        await self._session.commit()
+        await self._session.refresh(example)
+        return example
+
+    async def approved_for_export(self) -> Sequence[TrainingExample]:
+        result = await self._session.exec(
+            select(TrainingExample)
+            .where(TrainingExample.status == TrainingExampleStatus.APPROVED)
+            .order_by(TrainingExample.created_at)
+        )
+        return result.all()
+
+    async def mark_exported(self, example_ids: Sequence[str]) -> None:
+        if not example_ids:
+            return
+        await self._session.exec(
+            sa.update(TrainingExample)
+            .where(TrainingExample.id.in_(example_ids))
+            .values(status=TrainingExampleStatus.EXPORTED, updated_at=naive_utcnow())
+        )
+        await self._session.commit()
+
+    async def counts_by_status(self) -> dict[str, int]:
+        result = await self._session.exec(
+            select(TrainingExample.status, sa.func.count(TrainingExample.id)).group_by(
+                TrainingExample.status
+            )
+        )
+        return {str(status): int(count) for status, count in result.all()}
+
+
+class PostgresFineTuneJobStore:
+    """`finetune_jobs` persistence — see `storages.interface.FineTuneJobStore`."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create(self, job: FineTuneJob) -> FineTuneJob:
+        self._session.add(job)
+        await self._session.commit()
+        await self._session.refresh(job)
+        return job
+
+    async def get(self, job_id: str) -> FineTuneJob | None:
+        return await self._session.get(FineTuneJob, job_id)
+
+    async def update(
+        self,
+        job_id: str,
+        *,
+        status: FineTuneJobStatus | None = None,
+        dataset_size: int | None = None,
+        training_file_key: str | None = None,
+        result_model_id: str | None = None,
+        metrics: dict | None = None,
+        error: str | None = None,
+        started_at: datetime | None = None,
+        ended_at: datetime | None = None,
+    ) -> FineTuneJob | None:
+        job = await self._session.get(FineTuneJob, job_id)
+        if job is None:
+            return None
+        if status is not None:
+            job.status = status
+        if dataset_size is not None:
+            job.dataset_size = dataset_size
+        if training_file_key is not None:
+            job.training_file_key = training_file_key
+        if result_model_id is not None:
+            job.result_model_id = result_model_id
+        if metrics is not None:
+            job.metrics = metrics
+        if error is not None:
+            job.error = error
+        if started_at is not None:
+            job.started_at = started_at
+        if ended_at is not None:
+            job.ended_at = ended_at
+        job.updated_at = naive_utcnow()
+        self._session.add(job)
+        await self._session.commit()
+        await self._session.refresh(job)
+        return job
+
+    async def list_jobs(
+        self, *, limit: int, offset: int
+    ) -> tuple[Sequence[FineTuneJob], bool, int]:
+        total = (await self._session.exec(select(sa.func.count()).select_from(FineTuneJob))).one()
+        result = await self._session.exec(
+            select(FineTuneJob)
+            .order_by(sa.desc(FineTuneJob.created_at))
+            .limit(limit + 1)
+            .offset(offset)
+        )
+        rows = result.all()
+        return rows[:limit], len(rows) > limit, total
+
+
+class PostgresDriftReportStore:
+    """`drift_reports` persistence — see `storages.interface.DriftReportStore`."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def upsert(self, report: DriftReport) -> None:
+        existing = await self._session.get(DriftReport, report.date)
+        if existing is None:
+            self._session.add(report)
+        else:
+            existing.recent_window_days = report.recent_window_days
+            existing.baseline_window_days = report.baseline_window_days
+            existing.metrics = report.metrics
+            existing.any_breach = report.any_breach
+            existing.updated_at = naive_utcnow()
+            self._session.add(existing)
+        await self._session.commit()
+
+    async def get(self, day: str) -> DriftReport | None:
+        return await self._session.get(DriftReport, day)
+
+    async def list_recent(self, *, limit: int) -> Sequence[DriftReport]:
+        result = await self._session.exec(
+            select(DriftReport).order_by(sa.desc(DriftReport.date)).limit(limit)
+        )
+        return result.all()

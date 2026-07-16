@@ -29,7 +29,9 @@ from ai_gateway.embeddings import prewarm_embeddings
 from ai_gateway.settings import get_settings as get_gateway_settings
 from agents.graph import graph_builder
 from evals.tasks import reconcile_stale_eval_runs
-from observability.scheduler import run_daily_stats_if_due, run_if_due
+from feedback.tasks import harvest_all
+from finetune import resync_finetuned_models
+from observability.scheduler import run_daily_stats_if_due, run_drift_if_due, run_if_due
 from settings import get_settings
 from api import service
 from api.admin import router as admin_router
@@ -50,10 +52,12 @@ from pkg.logging_utils import configure_app_logging
 from storages import (
     ChatFeedbackStore,
     ChatThreadStore,
+    ExperimentStore,
     ObjectStore,
     User,
     get_chat_feedback_store,
     get_chat_thread_store,
+    get_experiment_store_dep,
     get_object_store,
 )
 from storages.rustfs import ensure_bucket
@@ -140,6 +144,25 @@ async def lifespan(app: FastAPI):
         await run_daily_stats_if_due()
     except Exception:  # noqa: BLE001 — best-effort, must not block startup
         logger.exception("daily stats catch-up check failed at startup")
+    # Same catch-up reasoning again, for drift detection (ADR 0016) — a
+    # missed daily fire computes yesterday's DriftReport on next startup.
+    try:
+        await run_drift_if_due()
+    except Exception:  # noqa: BLE001 — best-effort, must not block startup
+        logger.exception("drift detection catch-up check failed at startup")
+    # Daily training-data harvest catch-up (ADR 0015) — idempotent, so
+    # running here plus Beat plus an admin trigger just re-confirms rows.
+    try:
+        await harvest_all()
+    except Exception:  # noqa: BLE001 — best-effort, must not block startup
+        logger.exception("training-data harvest catch-up failed at startup")
+    # Re-register every succeeded fine-tuned model with the gateway so its
+    # price/capabilities are known in this process (the registry is
+    # process-local; the durable record is `finetune_jobs`). Best-effort.
+    try:
+        await resync_finetuned_models()
+    except Exception:  # noqa: BLE001 — best-effort, must not block startup
+        logger.exception("fine-tuned model registry re-sync failed at startup")
     try:
         yield
     finally:
@@ -173,11 +196,16 @@ async def chat_stream(
     current_user: User = Depends(get_current_user),
     chat_thread_store: ChatThreadStore = Depends(get_chat_thread_store),
     object_store: ObjectStore = Depends(get_object_store),
+    experiment_store: ExperimentStore = Depends(get_experiment_store_dep),
 ) -> EventSourceResponse:
     thread_id = await service.resolve_chat_thread_id(body, current_user, chat_thread_store)
-    state, context = await service.build_chat_state_and_context(body, object_store, current_user)
+    state, context, applied_variants = await service.build_chat_state_and_context(
+        body, object_store, current_user, experiment_store, thread_id
+    )
     return EventSourceResponse(
-        service.stream_chat_events(chat_graph, thread_id, state, context, current_user)
+        service.stream_chat_events(
+            chat_graph, thread_id, state, context, current_user, applied_variants
+        )
     )
 
 

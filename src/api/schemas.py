@@ -7,7 +7,16 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from storages.postgres.models import DocumentAclPrincipalType, FeedbackRating
+from experiments.models import CanaryGuard, Variant
+from storages.postgres.models import (
+    DocumentAclPrincipalType,
+    ExperimentKind,
+    ExperimentStatus,
+    ExperimentUnitScope,
+    FeedbackRating,
+    FineTuneJobStatus,
+    TrainingExampleStatus,
+)
 
 # Server-side backstop on free-text request bodies — the web UI enforces the
 # same limits client-side, but that's only a UX nicety; these are what
@@ -652,3 +661,156 @@ class DashboardStatsResponse(BaseModel):
     days: list[DailyStatPoint]
     totals: DailyStatPoint
     models: list[DashboardModelStat]
+
+
+# --- Experiments (A/B + canary), ADR 0014 -------------------------------------
+
+MAX_EXPERIMENT_NAME_LENGTH = 120
+
+
+class CreateExperimentRequest(BaseModel):
+    """`POST /admin/experiments` — create a DRAFT experiment. `variants` and
+    `guardrails` reuse the `experiments` typed shapes so their validation
+    (weights > 0, threshold shapes) is shared with the engine. Concrete model
+    ids inside a variant's `chat_model_chain` come from the admin (picked from
+    `GET /admin/evals/models`), never from code."""
+
+    name: str = Field(min_length=1, max_length=MAX_EXPERIMENT_NAME_LENGTH)
+    kind: ExperimentKind = ExperimentKind.AB_TEST
+    unit_scope: ExperimentUnitScope = ExperimentUnitScope.USER
+    description: str | None = Field(default=None, max_length=2000)
+    variants: list[Variant] = Field(min_length=2)
+    guardrails: CanaryGuard = Field(default_factory=CanaryGuard)
+
+
+class UpdateExperimentStatusRequest(BaseModel):
+    status: ExperimentStatus
+
+
+class ExperimentSummary(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+
+    id: str
+    name: str
+    kind: ExperimentKind
+    status: ExperimentStatus
+    unit_scope: ExperimentUnitScope
+    description: str | None
+    created_at: datetime
+    updated_at: datetime
+    decided_at: datetime | None
+
+
+class ExperimentDetail(ExperimentSummary):
+    variants: list[Variant]
+    guardrails: CanaryGuard
+
+
+class ExperimentPage(BaseModel):
+    items: list[ExperimentSummary]
+    has_more: bool
+    total: int
+
+
+# --- Training data / feedback harvest, ADR 0015 -------------------------------
+
+
+class TrainingExampleSummary(BaseModel):
+    id: str
+    source: str
+    status: TrainingExampleStatus
+    rating: FeedbackRating | None
+    thread_id: str | None
+    session_id: str | None
+    tags: list[str]
+    created_at: datetime
+    updated_at: datetime
+
+
+class TrainingExampleDetail(TrainingExampleSummary):
+    prompt: str
+    completion: str
+    message_index: int | None
+    meta: dict
+
+
+class TrainingExamplePage(BaseModel):
+    items: list[TrainingExampleSummary]
+    has_more: bool
+    total: int
+    counts_by_status: dict[str, int]
+
+
+class UpdateTrainingExampleRequest(BaseModel):
+    status: TrainingExampleStatus
+
+
+class HarvestResponse(BaseModel):
+    """`POST /admin/training-data/harvest` — how many examples each source
+    contributed on this run."""
+
+    feedback: int
+    eval: int
+
+
+# --- Fine-tuning, ADR 0015 ----------------------------------------------------
+
+MAX_FINETUNE_SUFFIX_LENGTH = 40
+
+
+class CreateFineTuneJobRequest(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+
+    base_model: str = Field(min_length=1)
+    suffix: str = Field(
+        min_length=1, max_length=MAX_FINETUNE_SUFFIX_LENGTH, pattern=r"^[a-z0-9-]+$"
+    )
+    hyperparams: dict | None = None
+
+
+class FineTuneJobSummary(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+
+    id: str
+    base_model: str
+    suffix: str
+    status: FineTuneJobStatus
+    dataset_size: int
+    result_model_id: str | None
+    error: str | None
+    created_at: datetime
+    updated_at: datetime
+    started_at: datetime | None
+    ended_at: datetime | None
+
+
+class FineTuneJobDetail(FineTuneJobSummary):
+    training_file_key: str | None
+    hyperparams: dict
+    metrics: dict
+
+
+class FineTuneJobPage(BaseModel):
+    items: list[FineTuneJobSummary]
+    has_more: bool
+    total: int
+
+
+# --- Drift detection, ADR 0016 ------------------------------------------------
+
+
+class DriftReportSummary(BaseModel):
+    date: str
+    recent_window_days: int
+    baseline_window_days: int
+    any_breach: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class DriftReportDetail(DriftReportSummary):
+    metrics: list[dict]
+
+
+class DriftReportPage(BaseModel):
+    items: list[DriftReportSummary]

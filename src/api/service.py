@@ -19,6 +19,13 @@ from agents.context import RagContext
 from agents.graph import default_context
 from agents.state import RagState
 from ai_gateway import GatewayError, image_content_block
+from experiments import (
+    AppliedVariant,
+    EXPERIMENT_SCORE_NAME,
+    apply_overrides,
+    assign_running_experiments,
+    experiment_score_value,
+)
 from api.schemas import (
     ChatMessage,
     ChatMessageFeedbackResponse,
@@ -27,11 +34,18 @@ from api.schemas import (
     ChatThreadPage,
     ChatThreadSummary,
 )
-from observability.otel import open_session, trace_callbacks
+from observability.otel import open_session, score_current_trace, trace_callbacks
 from middlewares import request_id_var, thread_id_var, user_id_var
 from pkg.utils import uuid7
 from api.platform import FILES_PATH_PREFIX
-from storages import ChatFeedbackStore, ChatThreadOwner, ChatThreadStore, ObjectStore, User
+from storages import (
+    ChatFeedbackStore,
+    ChatThreadOwner,
+    ChatThreadStore,
+    ExperimentStore,
+    ObjectStore,
+    User,
+)
 from storages.postgres.models import (
     AUTHENTICATED_ROLE_PRINCIPAL_ID,
     DocumentAclPrincipalType,
@@ -175,8 +189,12 @@ async def delete_chat_thread(
 
 
 async def build_chat_state_and_context(
-    body: ChatRequest, object_store: ObjectStore, current_user: User
-) -> tuple[RagState, RagContext]:
+    body: ChatRequest,
+    object_store: ObjectStore,
+    current_user: User,
+    experiment_store: ExperimentStore,
+    thread_id: str,
+) -> tuple[RagState, RagContext, list[AppliedVariant]]:
     message_content = body.message
     if body.image_path:
         # Persisted history only ever gets the path (a few dozen bytes) —
@@ -205,7 +223,16 @@ async def build_chat_state_and_context(
         context = context.model_copy(
             update={"chat_image_block": image_content_block(data, content_type)}
         )
-    return state, context
+    # A/B & canary: layer any running experiment's variant overrides onto the
+    # context, and return the assignments so the turn's trace session can be
+    # tagged with each variant (the join key results/canary analysis uses).
+    # Best-effort inside `experiments` — never breaks a chat turn.
+    assignments = await assign_running_experiments(
+        experiment_store, user_id=current_user.id, thread_id=thread_id
+    )
+    context = apply_overrides(context, [variant for variant, _ in assignments])
+    applied = [applied for _, applied in assignments]
+    return state, context, applied
 
 
 async def stream_chat_events(
@@ -214,6 +241,7 @@ async def stream_chat_events(
     state: RagState,
     context: RagContext,
     current_user: User,
+    applied_variants: list[AppliedVariant] | None = None,
 ):
     """Stream a chat reply over SSE.
 
@@ -247,6 +275,15 @@ async def stream_chat_events(
             thread_id=thread_id,
             request_id=request_id_var.get(),
         ):
+            # Tag this turn's session with each experiment variant it was
+            # assigned, so results/canary analysis can find it later.
+            for applied in applied_variants or []:
+                score_current_trace(
+                    name=EXPERIMENT_SCORE_NAME,
+                    value=experiment_score_value(applied.experiment_id, applied.variant_key),
+                    data_type="CATEGORICAL",
+                    comment=applied.experiment_name,
+                )
             async for mode, payload in chat_graph.astream(
                 state, config, context=context, stream_mode=["custom", "updates"]
             ):

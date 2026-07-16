@@ -1,4 +1,5 @@
-"""Celery Beat schedule for two self-scheduled daily jobs, run by the same
+"""Celery Beat schedule for the self-scheduled daily jobs (trace archive,
+daily-stats rollup, drift detection), run by the same
 worker container as `evals.tasks`'s eval-run task
 (`local/docker-compose.yml`'s `worker` service,
 `celery -A celery_app worker -B --loglevel=info --pool=solo`; `-B` embeds
@@ -30,7 +31,7 @@ import logging
 from celery.schedules import crontab
 
 from celery_app import celery_app
-from observability.scheduler import run_daily_stats_if_due, run_if_due
+from observability.scheduler import run_daily_stats_if_due, run_drift_if_due, run_if_due
 from pkg.utils import run_async
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,10 @@ celery_app.conf.beat_schedule = {
         "task": "observability.tasks.run_daily_stats",
         "schedule": crontab(hour=0, minute=0),
     },
+    "drift-detection-daily": {
+        "task": "observability.tasks.run_drift_detection",
+        "schedule": crontab(hour=1, minute=0),
+    },
 }
 
 
@@ -58,3 +63,9 @@ def run_trace_archive() -> None:
 def run_daily_stats() -> None:
     computed = run_async(run_daily_stats_if_due())
     logger.info("daily stats task: computed=%s", computed)
+
+
+@celery_app.task(name="observability.tasks.run_drift_detection")
+def run_drift_detection() -> None:
+    ran = run_async(run_drift_if_due())
+    logger.info("drift detection task: ran=%s", ran)

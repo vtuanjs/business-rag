@@ -23,17 +23,25 @@ from storages.postgres.models import (
     Document,
     DocumentAcl,
     DocumentAclPrincipalType,
+    DriftReport,
     Entity,
     EntityRelation,
     EvalCaseResult,
     EvalCaseRow,
     EvalRun,
     EvalSuite,
+    Experiment,
+    ExperimentAssignment,
+    ExperimentStatus,
+    FineTuneJob,
+    FineTuneJobStatus,
     SuiteCaseStatuses,
     FeedbackRating,
     Figure,
     IngestionJob,
     RefreshToken,
+    TrainingExample,
+    TrainingExampleStatus,
     SemanticCacheEntry,
     SpanKind,
     SyncedCriterion,
@@ -89,8 +97,10 @@ class ChatThreadStore(Protocol):
 
 class ChatFeedbackStore(Protocol):
     """Contract for thumbs feedback on a chat message (`chat_message_feedback`)
-    — the capture half of the "feedback loops (thumbs → eval set)" LLMOps
-    item; folding this into an eval set is a separate, not-yet-built step."""
+    — the capture half of the "feedback loops (thumbs → training data)" LLMOps
+    item. `feedback.harvest` reads it back (`list_recent`) to curate training
+    examples, and `observability.drift` counts it (`counts_by_rating`) as a
+    quality signal."""
 
     async def upsert_feedback(
         self,
@@ -104,6 +114,21 @@ class ChatFeedbackStore(Protocol):
         """Insert a new rating, or update the existing one in place if this
         user already rated this exact `(thread_id, message_index)` —
         one live row per user per message, not an accumulating history."""
+        ...
+
+    async def list_recent(
+        self, *, created_after: datetime | None = None, limit: int
+    ) -> Sequence[ChatMessageFeedback]:
+        """Most-recent-first feedback rows, optionally only those created at
+        or after `created_after` — `feedback.harvest`'s incremental read."""
+        ...
+
+    async def counts_by_rating(
+        self, *, created_after: datetime, created_before: datetime
+    ) -> dict[str, int]:
+        """`{"UP": n, "DOWN": n}` for feedback created in
+        `[created_after, created_before)` — the thumbs-down-rate signal
+        `observability.drift` compares across windows."""
         ...
 
 
@@ -777,6 +802,50 @@ class TraceStore(Protocol):
         spans yet is simply absent from the returned dict."""
         ...
 
+    async def session_ids_for_score(
+        self, *, name: str, value: str, started_after: datetime | None = None, limit: int = 5000
+    ) -> list[str]:
+        """Every distinct `session_id` carrying a CATEGORICAL `trace_scores`
+        row named `name` with `value_str == value` (optionally only those
+        created at/after `started_after`) — how `experiments.service` finds
+        the sessions an A/B variant produced (each chat turn tags its session
+        with an `experiment` score `"<experiment_id>:<variant_key>"`), and how
+        `experiments.canary` scopes a candidate variant's recent health."""
+        ...
+
+    async def aggregate_scores_for_sessions(
+        self, session_ids: Sequence[str]
+    ) -> dict[str, dict[str, float]]:
+        """`{score_name: {"count": int, "mean": float}}` over every NUMERIC
+        `trace_scores` row belonging to any session in `session_ids` — the
+        per-variant quality aggregate `experiments.service.experiment_results`
+        reports (e.g. mean `retrieval_confidence`/`tool_compliance` for each
+        A/B arm). Empty dict when the sessions carry no numeric scores."""
+        ...
+
+    async def aggregate_scores_for_range(
+        self, *, started_after: datetime, started_before: datetime
+    ) -> dict[str, dict[str, float]]:
+        """`{score_name: {"count": int, "mean": float}}` over NUMERIC
+        `trace_scores` created in `[started_after, started_before)` — the
+        window aggregate `observability.drift` compares recent-vs-baseline."""
+        ...
+
+    async def latency_stats_for_range(
+        self, *, started_after: datetime, started_before: datetime
+    ) -> dict[str, float]:
+        """`{"count": int, "error_rate": float, "avg_duration_ms": float,
+        "p95_duration_ms": float}` over `MODEL_ATTEMPT` spans started in
+        `[started_after, started_before)` — the latency/error drift signals.
+        Zeros when the range has no model-attempt spans."""
+        ...
+
+    async def latency_stats_for_sessions(self, session_ids: Sequence[str]) -> dict[str, float]:
+        """Same shape as `latency_stats_for_range`, but over the
+        `MODEL_ATTEMPT` spans of the given sessions — `experiments.canary`'s
+        per-variant health signals. Zeros for an empty/span-less set."""
+        ...
+
     async def aggregate_tokens_for_range(
         self, *, started_after: datetime, started_before: datetime
     ) -> dict[str, Any]:
@@ -902,3 +971,133 @@ class EvalRunStore(Protocol):
     async def history_for_case(
         self, suite_id: str, case_id: str
     ) -> Sequence[tuple[EvalRun, EvalCaseResult | None]]: ...
+
+
+class ExperimentStore(Protocol):
+    """Contract for A/B tests and canary rollouts (`experiments.*`). CRUD on
+    the `Experiment` row plus the sticky per-unit `ExperimentAssignment`.
+    `list_running` is the hot-path read the chat context seam calls on every
+    turn (`experiments.service.active_experiment`) — kept narrow (only
+    `RUNNING` rows) so that read stays cheap. `record_assignment` is
+    idempotent on `(experiment_id, unit_id)` so the same unit hitting the seam
+    twice concurrently can't create two assignment rows."""
+
+    async def create(self, experiment: Experiment) -> Experiment: ...
+
+    async def get(self, experiment_id: str) -> Experiment | None: ...
+
+    async def get_by_name(self, name: str) -> Experiment | None: ...
+
+    async def list_experiments(
+        self, *, status: ExperimentStatus | None = None, limit: int, offset: int
+    ) -> tuple[Sequence[Experiment], bool, int]: ...
+
+    async def list_running(self) -> Sequence[Experiment]: ...
+
+    async def set_status(
+        self, experiment_id: str, status: ExperimentStatus, *, decided: bool = False
+    ) -> Experiment | None:
+        """Transition an experiment's lifecycle state. `decided=True` stamps
+        `decided_at` (the canary health check's terminal promote/rollback, or
+        a manual A/B stop) so the results view can show when a verdict was
+        reached."""
+        ...
+
+    async def record_assignment(
+        self, *, experiment_id: str, unit_id: str, variant_key: str, session_id: str | None
+    ) -> ExperimentAssignment:
+        """Persist (or return the existing) sticky assignment for one unit.
+        Idempotent on `(experiment_id, unit_id)`."""
+        ...
+
+    async def assignment_counts(self, experiment_id: str) -> dict[str, int]:
+        """`variant_key -> assigned unit count` for one experiment — the
+        exposure denominator the results view reports alongside per-variant
+        quality/cost aggregates."""
+        ...
+
+    async def session_ids_by_variant(self, experiment_id: str) -> dict[str, list[str]]:
+        """`variant_key -> [session_id, ...]` for every assignment of one
+        experiment that recorded a session — the join key the results view
+        uses to pull each variant's trace aggregates from `trace_spans`/
+        `trace_scores`."""
+        ...
+
+
+class TrainingExampleStore(Protocol):
+    """Contract for the curated training corpus (`feedback.*`, `finetune.*`).
+    `upsert` is idempotent on `dedupe_key` so re-harvesting is safe. `list_*`
+    backs the `/admin/training-data` review queue; `set_status` is the
+    approve/reject action; `approved_for_export` is the fine-tune builder's
+    read (only `APPROVED`, positive-polarity rows)."""
+
+    async def upsert(self, example: TrainingExample) -> TrainingExample: ...
+
+    async def get(self, example_id: str) -> TrainingExample | None: ...
+
+    async def list_examples(
+        self,
+        *,
+        status: TrainingExampleStatus | None = None,
+        source: str | None = None,
+        limit: int,
+        offset: int,
+    ) -> tuple[Sequence[TrainingExample], bool, int]: ...
+
+    async def set_status(
+        self, example_id: str, status: TrainingExampleStatus, *, reviewed_by: int | None = None
+    ) -> TrainingExample | None: ...
+
+    async def approved_for_export(self) -> Sequence[TrainingExample]:
+        """Every `APPROVED` example eligible for a fine-tune training file —
+        the builder (`finetune.export`) filters these to positive polarity."""
+        ...
+
+    async def mark_exported(self, example_ids: Sequence[str]) -> None:
+        """Flip the given rows to `EXPORTED` after a fine-tune file is built,
+        so they aren't silently reused without an explicit re-approval."""
+        ...
+
+    async def counts_by_status(self) -> dict[str, int]: ...
+
+
+class FineTuneJobStore(Protocol):
+    """Contract for fine-tuning jobs (`finetune.jobs`). `create` writes the
+    `PENDING` row before any work; `update` advances the lifecycle/metrics as
+    the (simulated) training progresses; `list_jobs`/`get` back
+    `/admin/finetune`."""
+
+    async def create(self, job: FineTuneJob) -> FineTuneJob: ...
+
+    async def get(self, job_id: str) -> FineTuneJob | None: ...
+
+    async def update(
+        self,
+        job_id: str,
+        *,
+        status: FineTuneJobStatus | None = None,
+        dataset_size: int | None = None,
+        training_file_key: str | None = None,
+        result_model_id: str | None = None,
+        metrics: dict | None = None,
+        error: str | None = None,
+        started_at: datetime | None = None,
+        ended_at: datetime | None = None,
+    ) -> FineTuneJob | None: ...
+
+    async def list_jobs(
+        self, *, limit: int, offset: int
+    ) -> tuple[Sequence[FineTuneJob], bool, int]: ...
+
+
+class DriftReportStore(Protocol):
+    """Contract for `drift_reports` — one snapshot per UTC day, computed by
+    `observability.drift` (same self-scheduled two-phase-claim shape as
+    `daily_stats`). `upsert` idempotent on `date`; `list_recent`/`get` back
+    `/admin/drift`."""
+
+    async def upsert(self, report: DriftReport) -> None: ...
+
+    async def get(self, day: str) -> DriftReport | None: ...
+
+    async def list_recent(self, *, limit: int) -> Sequence[DriftReport]: ...

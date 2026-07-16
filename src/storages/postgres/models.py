@@ -108,9 +108,9 @@ class ChatThreadOwner(SQLModel, table=True):
 
 class FeedbackRating(StrEnum):
     """Thumbs up/down on one assistant message — the capture side of the
-    "feedback loops (thumbs → eval set)" LLMOps item. Only the capture
-    mechanism lives here; folding captured feedback into an eval set is a
-    separate, not-yet-built step."""
+    "feedback loops" LLMOps item. `feedback.harvest` folds these into the
+    `TrainingExample` corpus (ADR 0015); `observability.drift` counts them as
+    a quality signal (ADR 0016)."""
 
     UP = "UP"
     DOWN = "DOWN"
@@ -1013,3 +1013,248 @@ class SuiteCaseStatuses:
     by_case_id: dict[str, EvalCaseStatus]
     universal_running_since: datetime | None
     running_case_started_at: dict[str, datetime]
+
+
+# ---------------------------------------------------------------------------
+# ML lifecycle: experiments (A/B + canary), feedback→training-data curation,
+# fine-tuning jobs, and drift reports. These back the "production ML
+# lifecycle" surface (docs/mlops/) — the deferred LLMOps block. See
+# docs/adr/0014..0016 for the design rationale.
+# ---------------------------------------------------------------------------
+
+
+class ExperimentKind(StrEnum):
+    """What an `Experiment` is for. `AB_TEST` splits traffic across two or
+    more equally-legitimate variants to *measure* which performs better;
+    `CANARY` ships one candidate variant to a small slice of traffic to
+    *de-risk* a rollout, with an automated health check that promotes or
+    rolls it back (`experiments.canary`). Same table, different decision
+    procedure — hence one enum rather than two tables."""
+
+    AB_TEST = "AB_TEST"
+    CANARY = "CANARY"
+
+
+class ExperimentStatus(StrEnum):
+    """Lifecycle of an `Experiment`. Only `RUNNING` experiments affect live
+    traffic (`experiments.service.active_experiment`); every other state is
+    inert. `PROMOTED`/`ROLLED_BACK` are the two terminal canary verdicts the
+    scheduled health check writes; `COMPLETED` is the manual A/B stop."""
+
+    DRAFT = "DRAFT"
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    COMPLETED = "COMPLETED"
+    PROMOTED = "PROMOTED"
+    ROLLED_BACK = "ROLLED_BACK"
+
+
+class ExperimentUnitScope(StrEnum):
+    """What a variant assignment is *sticky* to. `USER` keeps a given user on
+    one variant across all their threads (the default — avoids a jarring
+    behaviour change mid-conversation-history); `THREAD` buckets per
+    conversation. The scope decides which id the deterministic bucketer hashes
+    (`experiments.assignment.assign`)."""
+
+    USER = "user"
+    THREAD = "thread"
+
+
+class Experiment(SQLModel, table=True):
+    """One A/B test or canary rollout. `variants` is a JSON list of
+    `experiments.models.Variant` dicts (`key`, `weight`, and an `overrides`
+    block of `RagContext` fields — `chat_model_chain`, `chat_system_prompt`,
+    `chat_temperature`); the concrete `"provider:model"` strings inside a
+    chain override are supplied by the admin at creation time (picked from
+    `GET /admin/evals/models`, i.e. the gateway's own `known_model_ids`), so
+    no business-domain code ever names a model — the model-routing-is-config
+    rule still holds. `guardrails` is a JSON `experiments.models.CanaryGuard`
+    (unused for `AB_TEST`): the metric ceilings the scheduled canary check
+    (`experiments.canary`) auto-rolls-back on. Stored as JSON rather than
+    child tables because a variant set is small, immutable once running, and
+    always read as a unit with its parent."""
+
+    __tablename__ = "experiments"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    name: str = Field(unique=True, index=True)
+    kind: ExperimentKind = Field(sa_column=Column(String, nullable=False))
+    status: ExperimentStatus = Field(
+        default=ExperimentStatus.DRAFT,
+        sa_column=Column(
+            String, nullable=False, index=True, server_default=ExperimentStatus.DRAFT.value
+        ),
+    )
+    unit_scope: ExperimentUnitScope = Field(
+        default=ExperimentUnitScope.USER,
+        sa_column=Column(String, nullable=False, server_default=ExperimentUnitScope.USER.value),
+    )
+    description: str | None = Field(default=None)
+    variants: list[dict] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    guardrails: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    created_by: int | None = Field(default=None)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+    decided_at: datetime | None = Field(default=None)
+
+
+class ExperimentAssignment(SQLModel, table=True):
+    """The variant one unit (a user or a thread, per the experiment's
+    `unit_scope`) was bucketed into — persisted so an assignment is *sticky*
+    and *auditable* even though the bucketing itself is a pure deterministic
+    hash (`experiments.assignment.assign`) that would recompute the same
+    answer anyway. Persisting it also lets the results query
+    (`experiments.service.experiment_results`) join real sessions back to the
+    variant that produced them. `session_id` links the assignment to the
+    first `trace_sessions` row it influenced. Unique on
+    `(experiment_id, unit_id)` — one variant per unit per experiment."""
+
+    __tablename__ = "experiment_assignments"
+    __table_args__ = (
+        UniqueConstraint("experiment_id", "unit_id", name="uq_experiment_assignments_unit"),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    experiment_id: str = Field(foreign_key="experiments.id", index=True)
+    unit_id: str = Field(index=True)
+    variant_key: str
+    session_id: str | None = Field(default=None)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class TrainingExampleSource(StrEnum):
+    """Where a curated `TrainingExample` came from. `FEEDBACK_UP`/
+    `FEEDBACK_DOWN` are harvested from `ChatMessageFeedback` (thumbs);
+    `EVAL_PASS` from a passed `EvalCaseResult`; `MANUAL` from an admin adding
+    one directly. The source decides the default polarity (a `DOWN` example is
+    a *negative* — kept for analysis, never exported into a fine-tune file)."""
+
+    FEEDBACK_UP = "FEEDBACK_UP"
+    FEEDBACK_DOWN = "FEEDBACK_DOWN"
+    EVAL_PASS = "EVAL_PASS"
+    MANUAL = "MANUAL"
+
+
+class TrainingExampleStatus(StrEnum):
+    """Review state of a curated `TrainingExample`. Harvested rows land
+    `PENDING`; an admin (`PATCH /admin/training-data/{id}`) moves them to
+    `APPROVED` (eligible for a fine-tune export) or `REJECTED`. `EXPORTED` is
+    stamped by `finetune.export` when a row is written into a training file,
+    so the same example isn't silently reused across successive fine-tunes
+    without an explicit re-approval."""
+
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    EXPORTED = "EXPORTED"
+
+
+class TrainingExample(SQLModel, table=True):
+    """One curated (prompt, completion) pair harvested from production
+    signal — the bridge between "feedback loops" and "fine-tuning" in the ML
+    lifecycle. The message text is *snapshotted* onto the row at harvest time
+    (`feedback.harvest`), not referenced by pointer: the source
+    conversation lives in LangGraph's checkpointer and could be edited or
+    deleted, but a training corpus must be immutable once curated.
+    `dedupe_key` is a deterministic, source-specific key
+    (`feedback:<thread>:<index>`, `eval:<run>:<case>`) with a unique index,
+    so re-running a harvest is idempotent — an already-captured example is
+    upserted, not duplicated. `rating` mirrors the source thumbs where one
+    exists. `tags`/`meta` are free-form JSON for slicing the corpus."""
+
+    __tablename__ = "training_examples"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    dedupe_key: str = Field(unique=True, index=True)
+    source: TrainingExampleSource = Field(sa_column=Column(String, nullable=False, index=True))
+    status: TrainingExampleStatus = Field(
+        default=TrainingExampleStatus.PENDING,
+        sa_column=Column(
+            String, nullable=False, index=True, server_default=TrainingExampleStatus.PENDING.value
+        ),
+    )
+    prompt: str
+    completion: str
+    rating: FeedbackRating | None = Field(default=None, sa_column=Column(String, nullable=True))
+    thread_id: str | None = Field(default=None, index=True)
+    message_index: int | None = Field(default=None)
+    session_id: str | None = Field(default=None)
+    tags: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    meta: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    reviewed_by: int | None = Field(default=None)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class FineTuneJobStatus(StrEnum):
+    """Lifecycle of a `FineTuneJob`. `PREPARING` = building/uploading the
+    training file; `RUNNING` = the (simulated) training loop; `SUCCEEDED`
+    stamps a `result_model_id` registered with the gateway
+    (`ai_gateway.registry`). Mirrors the state machine a real provider
+    fine-tune API (OpenAI/Together/etc.) exposes, so swapping the simulated
+    runner for a real one is a body change, not a schema change."""
+
+    PENDING = "PENDING"
+    PREPARING = "PREPARING"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class FineTuneJob(SQLModel, table=True):
+    """One fine-tuning run over the approved `TrainingExample` corpus. The
+    training itself is *simulated* in this repo (`finetune.jobs` produces a
+    plausible descending loss curve rather than calling a GPU) — but every
+    surrounding artefact is real: the JSONL training file is built from real
+    approved examples and stored in the object store (`training_file_key`),
+    the job lifecycle is durable and Celery-driven, and on success
+    `result_model_id` is registered with the gateway so it prices/traces like
+    any other model. `hyperparams`/`metrics` are JSON (`{epochs, learning_rate}`
+    / `{final_loss, loss_curve, dataset_size}`)."""
+
+    __tablename__ = "finetune_jobs"
+    model_config = {"protected_namespaces": ()}
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    base_model: str
+    suffix: str
+    status: FineTuneJobStatus = Field(
+        default=FineTuneJobStatus.PENDING,
+        sa_column=Column(
+            String, nullable=False, index=True, server_default=FineTuneJobStatus.PENDING.value
+        ),
+    )
+    dataset_size: int = Field(default=0)
+    training_file_key: str | None = Field(default=None)
+    result_model_id: str | None = Field(default=None)
+    hyperparams: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    metrics: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    error: str | None = Field(default=None)
+    created_by: int | None = Field(default=None)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+    started_at: datetime | None = Field(default=None)
+    ended_at: datetime | None = Field(default=None)
+
+
+class DriftReport(SQLModel, table=True):
+    """One denormalized drift snapshot per UTC day, computed by
+    `observability.drift` (same two-phase-claim self-scheduled shape as
+    `daily_stats`). Compares a recent window against a baseline window across
+    quality/cost/latency/feedback metrics; `metrics` is a JSON list of
+    `observability.drift.MetricDrift` dicts (`name`, `recent`, `baseline`,
+    `delta`, `drift_ratio`, `threshold`, `breached`). `any_breach` is the
+    top-line "should someone look" flag that drives the `drift_detected`
+    alert. `date` is `YYYYMMDD`, same encoding as `daily_stats` — always read
+    by exact day."""
+
+    __tablename__ = "drift_reports"
+
+    date: str = Field(primary_key=True)
+    recent_window_days: int = Field(default=7)
+    baseline_window_days: int = Field(default=21)
+    metrics: list[dict] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    any_breach: bool = Field(default=False, index=True)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)

@@ -19,8 +19,11 @@ from storages.interface import (
     ChunkStore,
     DailyStatStore,
     DocumentStore,
+    DriftReportStore,
     EntityStore,
+    ExperimentStore,
     FigureStore,
+    FineTuneJobStore,
     IngestionJobStore,
     JobCheckpointStore,
     CircuitBreakerStore,
@@ -35,6 +38,7 @@ from storages.interface import (
     ToolCatalogStore,
     ToolDomainCatalogStore,
     TraceStore,
+    TrainingExampleStore,
     UploadedFileStore,
     UserStore,
 )
@@ -44,8 +48,11 @@ from storages.postgres import (
     PostgresChunkStore,
     PostgresDailyStatStore,
     PostgresDocumentStore,
+    PostgresDriftReportStore,
     PostgresEntityStore,
+    PostgresExperimentStore,
     PostgresFigureStore,
+    PostgresFineTuneJobStore,
     PostgresIngestionJobStore,
     PostgresJobCheckpointStore,
     PostgresCriteriaCatalogStore,
@@ -59,6 +66,7 @@ from storages.postgres import (
     PostgresToolCatalogStore,
     PostgresToolDomainCatalogStore,
     PostgresTraceStore,
+    PostgresTrainingExampleStore,
     PostgresUploadedFileStore,
     PostgresUserStore,
     get_session,
@@ -92,6 +100,37 @@ async def get_refresh_token_store(
     session: AsyncSession = Depends(get_session),
 ) -> RefreshTokenStore:
     return PostgresRefreshTokenStore(session)
+
+
+async def get_experiment_store_dep(
+    session: AsyncSession = Depends(get_session),
+) -> ExperimentStore:
+    """Request-scoped `ExperimentStore` for `/admin/experiments` CRUD and the
+    per-turn chat-context seam (`api.service.build_chat_state_and_context`),
+    which reads running experiments + records the sticky assignment."""
+    return PostgresExperimentStore(session)
+
+
+async def get_training_example_store_dep(
+    session: AsyncSession = Depends(get_session),
+) -> TrainingExampleStore:
+    """Request-scoped `TrainingExampleStore` for the `/admin/training-data`
+    review queue."""
+    return PostgresTrainingExampleStore(session)
+
+
+async def get_finetune_job_store_dep(
+    session: AsyncSession = Depends(get_session),
+) -> FineTuneJobStore:
+    """Request-scoped `FineTuneJobStore` for `/admin/finetune`."""
+    return PostgresFineTuneJobStore(session)
+
+
+async def get_drift_report_store_dep(
+    session: AsyncSession = Depends(get_session),
+) -> DriftReportStore:
+    """Request-scoped `DriftReportStore` for `/admin/drift`."""
+    return PostgresDriftReportStore(session)
 
 
 async def get_uploaded_file_store(
@@ -395,3 +434,47 @@ async def invalidate_embedding_cache(source_ref: str) -> None:
     Best-effort, same as every other `PostgresEmbeddingCacheStore`
     operation."""
     await PostgresEmbeddingCacheStore().delete_by_ref(source_ref)
+
+
+@asynccontextmanager
+async def get_chat_feedback_store_bg() -> AsyncIterator[ChatFeedbackStore]:
+    """`ChatFeedbackStore` for `feedback.harvest` and `observability.drift` —
+    background jobs with no ambient request session, same own-session
+    reasoning as `get_session_store`."""
+    async with new_session_factory()() as session:
+        yield PostgresChatFeedbackStore(session)
+
+
+@asynccontextmanager
+async def get_experiment_store() -> AsyncIterator[ExperimentStore]:
+    """`ExperimentStore` for `experiments.canary`'s scheduled health check —
+    a background job with no ambient request session, same own-session
+    reasoning as `get_session_store`."""
+    async with new_session_factory()() as session:
+        yield PostgresExperimentStore(session)
+
+
+@asynccontextmanager
+async def get_training_example_store() -> AsyncIterator[TrainingExampleStore]:
+    """`TrainingExampleStore` for `feedback.harvest` (the scheduled harvest
+    job) and `finetune.export` (building a training file) — background paths
+    with no request session, same reasoning as `get_session_store`."""
+    async with new_session_factory()() as session:
+        yield PostgresTrainingExampleStore(session)
+
+
+@asynccontextmanager
+async def get_finetune_job_store() -> AsyncIterator[FineTuneJobStore]:
+    """`FineTuneJobStore` for the `finetune.tasks` Celery worker (the training
+    run outlives the POST that starts it) — own-session, same reasoning as
+    `get_eval_run_store`."""
+    async with new_session_factory()() as session:
+        yield PostgresFineTuneJobStore(session)
+
+
+@asynccontextmanager
+async def get_drift_report_store() -> AsyncIterator[DriftReportStore]:
+    """`DriftReportStore` for `observability.drift`'s scheduled job — own-session,
+    same reasoning as `get_daily_stat_store`."""
+    async with new_session_factory()() as session:
+        yield PostgresDriftReportStore(session)

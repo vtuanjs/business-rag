@@ -9,6 +9,7 @@ recognize.
 """
 
 from ai_gateway.models import Model, model_enum_or_none
+from ai_gateway.registry import get_finetuned_model
 
 # (input $ / 1M tokens, output $ / 1M tokens)
 MODEL_PRICING_USD_PER_MILLION: dict[Model, tuple[float, float]] = {
@@ -72,6 +73,21 @@ MODEL_PRICING_USD_PER_MILLION: dict[Model, tuple[float, float]] = {
 }
 
 
+def price_per_million(model_id: str) -> tuple[float, float] | None:
+    """`(input $/1M, output $/1M)` for a model id, consulting both the static
+    table and the runtime fine-tuned registry — or None if unknown. Lets a
+    caller (e.g. `finetune`, deriving a fine-tuned model's price from its base)
+    read a price without importing the `Model` enum, keeping model *names*
+    inside this package per the routing-is-config rule."""
+    model_enum = model_enum_or_none(model_id)
+    if model_enum is not None:
+        return MODEL_PRICING_USD_PER_MILLION.get(model_enum)
+    finetuned = get_finetuned_model(model_id)
+    if finetuned is None:
+        return None
+    return (finetuned.input_price_per_million, finetuned.output_price_per_million)
+
+
 def estimate_cost_usd(
     model_id: str, input_tokens: int | None, output_tokens: int | None
 ) -> float | None:
@@ -81,7 +97,17 @@ def estimate_cost_usd(
         return None
     model_enum = model_enum_or_none(model_id)
     if model_enum is None:
-        return None
+        # Not a statically-known model — it may be a fine-tuned model
+        # registered at runtime (`ai_gateway.registry`), which carries its own
+        # price so its traces show a real cost like any other model.
+        finetuned = get_finetuned_model(model_id)
+        if finetuned is None:
+            return None
+        input_price, output_price = (
+            finetuned.input_price_per_million,
+            finetuned.output_price_per_million,
+        )
+        return (input_tokens / 1_000_000) * input_price + (output_tokens / 1_000_000) * output_price
     prices = MODEL_PRICING_USD_PER_MILLION.get(model_enum)
     if prices is None:
         return None
