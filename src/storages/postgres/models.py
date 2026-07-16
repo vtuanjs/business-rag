@@ -557,6 +557,18 @@ class DocumentAclPrincipalType(StrEnum):
     ROLE = "role"
 
 
+AUTHENTICATED_ROLE_PRINCIPAL_ID = "authenticated"
+"""Sentinel `principal_id` for a `principal_type=ROLE` grant meaning "every
+authenticated user". `ingestion.jobs.ensure_document_placeholder` grants this
+role on every newly created `Document` by default, and every caller that
+scopes `principal_ids` (`tools.documents.search`) always includes this role
+tuple — so the shared-knowledge-base default (every document visible to every
+signed-in user) keeps working without requiring a per-user grant on every
+document. An admin revokes this one row (`DELETE /admin/documents/{id}/
+acl/{acl_id}`) and grants specific `USER` principals instead to actually
+restrict a document."""
+
+
 class DocumentAcl(SQLModel, table=True):
     """Grants one principal (a user or a role) access to a `Document`. A
     document with zero rows here is only reachable by callers that pass

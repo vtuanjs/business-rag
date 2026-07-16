@@ -40,6 +40,7 @@ from langchain_core.tools import BaseTool
 from tool_names import ToolDomain
 from tools import business_data as business_data_domain
 from tools.documents import DOMAIN_TOOL as search_documents_tool
+from tools.documents import principal_ids_var as search_principal_ids_var
 from tools.exemplars import ToolDomainExemplarSpec, all_domain_exemplars
 
 # The domains that own raw tools, keyed by their catalog `domain_id` — the
@@ -120,4 +121,5 @@ __all__ = [
     "TOOL_DOMAIN_OF",
     "TOOL_REGISTRY",
     "resolve_tools",
+    "search_principal_ids_var",
 ]

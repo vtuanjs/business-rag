@@ -326,6 +326,48 @@ async def test_tool_args_correct_fails_when_the_expected_tool_never_ran():
     assert "not called" in result.notes
 
 
+async def test_tool_args_correct_tolerates_query_paraphrasing():
+    """search_documents's `query` arg is explicitly rewritten/paraphrased by
+    design (query contextualization) — an exact-string match against the
+    case's expected phrasing must not fail a call that kept every keyword
+    but reworded the sentence."""
+    case = chat_case(
+        ["tool_args_correct"],
+        question="What is our vacation and PTO accrual policy?",
+        expected_tool="search_documents",
+        expected_tool_args={"query": "What is our vacation and PTO accrual policy?"},
+    )
+    gateway = ScriptedGateway(
+        [
+            tool_call_message(
+                name="search_documents", args={"query": "vacation policy PTO accrual policy"}
+            ),
+            AIMessage(content="Accrual details [1]."),
+        ]
+    )
+    result = await run_one(case, gateway, context=RagContext(chat_tool_names=["search_documents"]))
+    assert result.passed
+    assert result.scores == {"tool_args_correct": 1.0}
+
+
+async def test_tool_args_correct_still_fails_query_missing_a_keyword():
+    case = chat_case(
+        ["tool_args_correct"],
+        question="What is our vacation and PTO accrual policy?",
+        expected_tool="search_documents",
+        expected_tool_args={"query": "What is our vacation and PTO accrual policy?"},
+    )
+    gateway = ScriptedGateway(
+        [
+            tool_call_message(name="search_documents", args={"query": "expense reimbursement"}),
+            AIMessage(content="Reimbursement details [1]."),
+        ]
+    )
+    result = await run_one(case, gateway, context=RagContext(chat_tool_names=["search_documents"]))
+    assert not result.passed
+    assert "not found among" in result.notes
+
+
 async def test_tool_args_correct_requires_expected_tool_args_on_the_case():
     case = chat_case(
         ["tool_args_correct"], question="How many orders?", expected_tool="query_business_data"

@@ -454,7 +454,7 @@ def _chunk_store_provider(sparse_results):
     @asynccontextmanager
     async def cm():
         class _Store:
-            async def sparse_search(self, *, query, limit):
+            async def sparse_search(self, *, query, limit, principal_ids=None):
                 return sparse_results
 
         yield _Store()
@@ -548,5 +548,5 @@ class TestRetrievalConfidenceScore:
         assert confidence == []
 
 
-async def _empty_dense_search(query, *, chunk_store, limit):
+async def _empty_dense_search(query, *, chunk_store, limit, principal_ids=None):
     return []

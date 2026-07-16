@@ -28,7 +28,7 @@ from ai_gateway.guardrails import GUARDRAIL_REGISTRY, GuardrailName, resolve_gua
 from pkg.utils import short_hash
 from settings import get_settings
 from tool_names import DomainToolName
-from tools import TOOL_REGISTRY, resolve_tools
+from tools import TOOL_REGISTRY, resolve_tools, search_principal_ids_var
 from tools.router import ToolRouter, ToolSelection
 from storages.postgres.models import SpanKind
 
@@ -95,6 +95,12 @@ class RagFlow:
             value=short_hash(self.context.chat_system_prompt),
             data_type="CATEGORICAL",
         )
+        # `search_documents` is a module-level tool singleton with no
+        # per-call channel of its own for caller context — the contextvar is
+        # how this turn's ACL principals reach it (see `principal_ids_var`'s
+        # docstring). Set for the lifetime of this async task; a concurrent
+        # turn runs in its own task with its own contextvar copy.
+        search_principal_ids_var.set(self.context.principal_ids)
         history = list(self.state.messages)
         emit_status(StatusStage.ORCHESTRATING)
         blocked = await self._apply_input_guardrails(history)

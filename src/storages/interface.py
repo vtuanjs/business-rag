@@ -21,6 +21,8 @@ from storages.postgres.models import (
     Chunk,
     DailyStat,
     Document,
+    DocumentAcl,
+    DocumentAclPrincipalType,
     Entity,
     EntityRelation,
     EvalCaseResult,
@@ -542,6 +544,23 @@ class DocumentStore(Protocol):
         caller (`api.documents`) is responsible for deleting the document's
         blobs (original upload + any figure crops) from `ObjectStore` — this
         layer has no object-store handle."""
+        ...
+
+    async def grant_acl(
+        self, document_id: str, *, principal_type: DocumentAclPrincipalType, principal_id: str
+    ) -> DocumentAcl:
+        """Grant one principal access to a document (`POST /admin/documents/
+        {id}/acl`). Not deduped — granting the same principal twice creates
+        two rows, harmless since the filter is an `EXISTS` OR, not a count."""
+        ...
+
+    async def revoke_acl(self, acl_id: str) -> bool:
+        """Revoke one grant by its own id. Returns False if it didn't
+        exist."""
+        ...
+
+    async def list_acl(self, document_id: str) -> Sequence[DocumentAcl]:
+        """Every principal currently granted access to a document."""
         ...
 
 

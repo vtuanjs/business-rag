@@ -142,6 +142,7 @@ async def create_document(
         title=body.title,
         collection_id=body.collection_id,
         document_store=document_store,
+        owner_user_id=str(current_user.id),
     )
     job = await create_pending_job(document_id=document.id, ingestion_job_store=ingestion_job_store)
     background_tasks.add_task(

@@ -32,7 +32,12 @@ from middlewares import request_id_var, thread_id_var, user_id_var
 from pkg.utils import uuid7
 from api.platform import FILES_PATH_PREFIX
 from storages import ChatFeedbackStore, ChatThreadOwner, ChatThreadStore, ObjectStore, User
-from storages.postgres.models import FeedbackRating, TraceSessionKind
+from storages.postgres.models import (
+    AUTHENTICATED_ROLE_PRINCIPAL_ID,
+    DocumentAclPrincipalType,
+    FeedbackRating,
+    TraceSessionKind,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +175,7 @@ async def delete_chat_thread(
 
 
 async def build_chat_state_and_context(
-    body: ChatRequest, object_store: ObjectStore
+    body: ChatRequest, object_store: ObjectStore, current_user: User
 ) -> tuple[RagState, RagContext]:
     message_content = body.message
     if body.image_path:
@@ -182,6 +187,19 @@ async def build_chat_state_and_context(
         message_content = f"{body.message}\n\n![attached image]({body.image_path})"
     state = RagState(messages=[HumanMessage(content=message_content)])
     context = default_context(state)
+    # search_documents's ACL scope for this turn: the caller themselves plus
+    # the "every authenticated user" role every document is granted by
+    # default (`ingestion.jobs.ensure_document_placeholder`) — so retrieval
+    # stays open by default and only narrows for a document an admin has
+    # explicitly restricted.
+    context = context.model_copy(
+        update={
+            "principal_ids": [
+                (DocumentAclPrincipalType.USER, str(current_user.id)),
+                (DocumentAclPrincipalType.ROLE, AUTHENTICATED_ROLE_PRINCIPAL_ID),
+            ]
+        }
+    )
     if body.image_path:
         data, content_type = await object_store.get(object_key_from_path(body.image_path))
         context = context.model_copy(

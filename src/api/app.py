@@ -175,7 +175,7 @@ async def chat_stream(
     object_store: ObjectStore = Depends(get_object_store),
 ) -> EventSourceResponse:
     thread_id = await service.resolve_chat_thread_id(body, current_user, chat_thread_store)
-    state, context = await service.build_chat_state_and_context(body, object_store)
+    state, context = await service.build_chat_state_and_context(body, object_store, current_user)
     return EventSourceResponse(
         service.stream_chat_events(chat_graph, thread_id, state, context, current_user)
     )

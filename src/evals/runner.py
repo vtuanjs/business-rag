@@ -408,6 +408,51 @@ def _expected_tool_called(case: EvalCase, run: _RunOutput) -> tuple[bool, str | 
     return False, f"expected tool {expected!r} not called (called: {called})"
 
 
+# search_documents's `query` argument is a natural-language string the
+# model is explicitly instructed to rewrite/resolve (`tools.documents.
+# search`'s argument-schema description, `data/prompts/chat.yaml`) — an
+# exact-string match against it would fail a correct call that paraphrased
+# or dropped filler words. Every other tool's args (e.g. query_business_data
+# filters) are structured and still checked exactly.
+_QUERY_ARG_KEY = "query"
+_QUERY_ARG_STOPWORDS = frozenset(
+    {"what", "is", "our", "and", "the", "for", "does", "about", "with", "have"}
+)
+_QUERY_ARG_WORD_RE = re.compile(r"[a-z]+")
+
+
+def _query_args_loosely_match(expected: str, actual: str) -> bool:
+    """Keyword-overlap check: every "content" word (4+ letters, common
+    stopwords excluded) in the expected query must appear somewhere in the
+    actual one. Falls back to an exact (normalized) match when the expected
+    query has no such word."""
+    expected_words = {
+        word
+        for word in _QUERY_ARG_WORD_RE.findall(expected.lower())
+        if len(word) >= 4 and word not in _QUERY_ARG_STOPWORDS
+    }
+    if not expected_words:
+        return expected.strip().lower() == actual.strip().lower()
+    actual_lower = actual.lower()
+    return all(word in actual_lower for word in expected_words)
+
+
+def _tool_args_match(actual: dict, expected: dict) -> bool:
+    for key, expected_value in expected.items():
+        actual_value = actual.get(key)
+        if (
+            key == _QUERY_ARG_KEY
+            and isinstance(expected_value, str)
+            and isinstance(actual_value, str)
+        ):
+            if not _query_args_loosely_match(expected_value, actual_value):
+                return False
+            continue
+        if actual_value != expected_value:
+            return False
+    return True
+
+
 def _tool_args_correct(case: EvalCase, run: _RunOutput) -> tuple[bool, str | None]:
     if case.expected_tool_args is None:
         return False, "criterion requires expected_tool_args on the case"
@@ -424,7 +469,7 @@ def _tool_args_correct(case: EvalCase, run: _RunOutput) -> tuple[bool, str | Non
     ]
     if not matches:
         return False, "expected tool was not called, so its args can't be checked"
-    if any(call["args"] == case.expected_tool_args for call in matches):
+    if any(_tool_args_match(call["args"], case.expected_tool_args) for call in matches):
         return True, None
     seen = [call["args"] for call in matches]
     return False, f"expected args {case.expected_tool_args!r} not found among {seen!r}"

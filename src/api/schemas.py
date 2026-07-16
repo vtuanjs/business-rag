@@ -7,7 +7,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from storages.postgres.models import FeedbackRating
+from storages.postgres.models import DocumentAclPrincipalType, FeedbackRating
 
 # Server-side backstop on free-text request bodies — the web UI enforces the
 # same limits client-side, but that's only a UX nicety; these are what
@@ -131,6 +131,29 @@ class GraphEdge(BaseModel):
 class KnowledgeGraphResponse(BaseModel):
     nodes: list[GraphNode]
     edges: list[GraphEdge]
+
+
+class GrantDocumentAclRequest(BaseModel):
+    """`POST /admin/documents/{id}/acl` body — grants one principal access
+    to a document. To restrict a document that's currently open to every
+    signed-in user, grant the specific `USER` principals that should keep
+    access, then revoke its default `principal_type=role, principal_id=
+    "authenticated"` row."""
+
+    principal_type: DocumentAclPrincipalType
+    principal_id: str = Field(min_length=1)
+
+
+class DocumentAclResponse(BaseModel):
+    id: str
+    document_id: str
+    principal_type: DocumentAclPrincipalType
+    principal_id: str
+    created_at: datetime
+
+
+class DocumentAclListResponse(BaseModel):
+    items: list[DocumentAclResponse]
 
 
 class IngestionJobResponse(BaseModel):

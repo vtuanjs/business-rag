@@ -31,6 +31,8 @@ from api.schemas import (
     DashboardModelStat,
     DashboardStatsResponse,
     DatasetImportResponse,
+    DocumentAclListResponse,
+    DocumentAclResponse,
     EvalCaseHistoryEntry,
     EvalCaseHistoryResponse,
     EvalCaseResultSummary,
@@ -43,6 +45,7 @@ from api.schemas import (
     EvalRunPage,
     EvalRunSummary,
     EvalSuiteSummary,
+    GrantDocumentAclRequest,
     IngestionJobResponse,
     IngestionTraceResponse,
     KVCacheEntrySummary,
@@ -81,6 +84,7 @@ from storages import (
     ChatThreadStore,
     CriteriaCatalogStore,
     DailyStatStore,
+    DocumentStore,
     EmbeddingCacheStore,
     EvalCatalogStore,
     EvalRun,
@@ -102,6 +106,7 @@ from storages import (
     get_chat_thread_store,
     get_criteria_catalog_store_dep,
     get_daily_stat_store_dep,
+    get_document_store_dep,
     get_embedding_cache_store_dep,
     get_eval_catalog_store_dep,
     get_eval_run_store_dep,
@@ -137,6 +142,8 @@ _KV_ENTRY_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="KV cache 
 _SEMANTIC_ENTRY_NOT_FOUND = HTTPException(
     status.HTTP_404_NOT_FOUND, detail="Semantic cache entry not found"
 )
+_DOCUMENT_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Document not found")
+_ACL_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="ACL grant not found")
 
 DEFAULT_EVAL_RUN_LIST_LIMIT = 20
 DEFAULT_EVAL_CASE_LIST_LIMIT = 20
@@ -913,6 +920,67 @@ async def get_document_ingestion_trace(
         return IngestionTraceResponse(job=job_response, session=None)
     detail = await session_detail_for(session, trace_store, object_store)
     return IngestionTraceResponse(job=job_response, session=detail)
+
+
+def _acl_response(acl) -> DocumentAclResponse:
+    return DocumentAclResponse(
+        id=acl.id,
+        document_id=acl.document_id,
+        principal_type=acl.principal_type,
+        principal_id=acl.principal_id,
+        created_at=acl.created_at,
+    )
+
+
+@router.get("/documents/{document_id}/acl", response_model=DocumentAclListResponse)
+async def list_document_acl(
+    document_id: str,
+    document_store: DocumentStore = Depends(get_document_store_dep),
+) -> DocumentAclListResponse:
+    """Every principal currently granted access to a document — a document
+    with an empty list here is only reachable by internal/unscoped callers
+    (see `DocumentAcl`'s docstring)."""
+    if await document_store.get(document_id) is None:
+        raise _DOCUMENT_NOT_FOUND
+    rows = await document_store.list_acl(document_id)
+    return DocumentAclListResponse(items=[_acl_response(row) for row in rows])
+
+
+@router.post(
+    "/documents/{document_id}/acl",
+    response_model=DocumentAclResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def grant_document_acl(
+    document_id: str,
+    body: GrantDocumentAclRequest,
+    document_store: DocumentStore = Depends(get_document_store_dep),
+) -> DocumentAclResponse:
+    """Grants one principal access to a document. To actually restrict a
+    document that's currently open to every signed-in user (its default
+    `role:authenticated` grant, from `ingestion.jobs.
+    ensure_document_placeholder`), grant the specific users that should keep
+    access first, then revoke that default grant."""
+    if await document_store.get(document_id) is None:
+        raise _DOCUMENT_NOT_FOUND
+    acl = await document_store.grant_acl(
+        document_id, principal_type=body.principal_type, principal_id=body.principal_id
+    )
+    return _acl_response(acl)
+
+
+@router.delete("/documents/{document_id}/acl/{acl_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_document_acl(
+    document_id: str,
+    acl_id: str,
+    document_store: DocumentStore = Depends(get_document_store_dep),
+) -> None:
+    if await document_store.get(document_id) is None:
+        raise _DOCUMENT_NOT_FOUND
+    rows = await document_store.list_acl(document_id)
+    if not any(row.id == acl_id for row in rows):
+        raise _ACL_NOT_FOUND
+    await document_store.revoke_acl(acl_id)
 
 
 @router.get("/spans", response_model=SpanPage)

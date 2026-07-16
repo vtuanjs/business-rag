@@ -7,6 +7,7 @@ was built.
 
 import asyncio
 import json
+from contextvars import ContextVar
 
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
@@ -24,6 +25,18 @@ from retrieval.fuse import FusedResult, reciprocal_rank_fusion
 from retrieval.rerank import get_reranker
 from storages.postgres.models import SpanKind
 from storages.providers import get_chunk_store, get_document_store
+
+# The calling turn's ACL principals — `(principal_type, principal_id)` tuples
+# matching `ChunkStore.dense_search`/`sparse_search`'s `principal_ids` param.
+# Set by `agents.flows.rag_flow.RagFlow.chat_reply` before running the tool
+# loop (same contextvar-over-explicit-threading shape as `observability.otel`'s
+# `_current_session_id`, since this `StructuredTool` is a module-level
+# singleton whose `args_schema` the model controls — there's no per-call
+# channel for caller-supplied context to ride along on). `None` (the
+# default) means unscoped/internal — every document visible, no ACL join.
+principal_ids_var: ContextVar[list[tuple[str, str]] | None] = ContextVar(
+    "search_documents_principal_ids", default=None
+)
 
 _NAME = "search_documents"
 _DESCRIPTION = (
@@ -114,11 +127,16 @@ def _trace_metadata(
 @observe(name="search_documents", kind=SpanKind.RETRIEVAL)
 async def _search(query: str) -> str:
     update_current_observation(input=query)
+    principal_ids = principal_ids_var.get()
     try:
         async with get_chunk_store() as chunk_store:
             dense_results, sparse_results = await asyncio.gather(
-                dense_search(query, chunk_store=chunk_store, limit=_DENSE_LIMIT),
-                chunk_store.sparse_search(query=query, limit=_SPARSE_LIMIT),
+                dense_search(
+                    query, chunk_store=chunk_store, limit=_DENSE_LIMIT, principal_ids=principal_ids
+                ),
+                chunk_store.sparse_search(
+                    query=query, limit=_SPARSE_LIMIT, principal_ids=principal_ids
+                ),
                 return_exceptions=True,
             )
         if isinstance(dense_results, BaseException):

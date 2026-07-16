@@ -21,7 +21,9 @@ from storages.interface import (
     ObjectStore,
 )
 from storages.postgres.models import (
+    AUTHENTICATED_ROLE_PRINCIPAL_ID,
     Document,
+    DocumentAclPrincipalType,
     DocumentStatus,
     IngestionJob,
     IngestionJobState,
@@ -32,12 +34,24 @@ logger = logging.getLogger(__name__)
 
 
 async def ensure_document_placeholder(
-    *, source_uri: str, title: str | None, collection_id: str | None, document_store: DocumentStore
+    *,
+    source_uri: str,
+    title: str | None,
+    collection_id: str | None,
+    document_store: DocumentStore,
+    owner_user_id: str | None = None,
 ) -> Document:
+    """Creates the `Document` row (idempotent on `source_uri`) and, only on
+    first creation, grants default ACL rows: a `ROLE:authenticated` grant so
+    the document stays visible to every signed-in user under the current
+    shared-knowledge-base default, plus (when `owner_user_id` is given, i.e.
+    a real API upload rather than the auth-less `just ingest` CLI) a
+    `USER:<owner_user_id>` grant so the uploader keeps access even if an
+    admin later revokes the role grant to restrict this document."""
     existing = await document_store.get_by_source_uri(source_uri)
     if existing is not None:
         return existing
-    return await document_store.upsert(
+    document = await document_store.upsert(
         Document(
             id=uuid7(),
             collection_id=collection_id,
@@ -46,6 +60,16 @@ async def ensure_document_placeholder(
             status=DocumentStatus.PENDING,
         )
     )
+    await document_store.grant_acl(
+        document.id,
+        principal_type=DocumentAclPrincipalType.ROLE,
+        principal_id=AUTHENTICATED_ROLE_PRINCIPAL_ID,
+    )
+    if owner_user_id is not None:
+        await document_store.grant_acl(
+            document.id, principal_type=DocumentAclPrincipalType.USER, principal_id=owner_user_id
+        )
+    return document
 
 
 async def create_pending_job(

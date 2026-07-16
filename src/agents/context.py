@@ -49,6 +49,14 @@ class RagContext(BaseModel):
     # the newest message for the gateway call only.
     chat_image_block: dict | None = None
 
+    # ACL principals for this caller, as `(principal_type, principal_id)`
+    # tuples (`storages.postgres.models.DocumentAclPrincipalType` values) —
+    # scopes `search_documents`'s retrieval to documents this caller can
+    # see. Set per-invocation by `api.service` from the authenticated user
+    # (never persisted, like `chat_image_block`). `None` (the default) means
+    # unscoped/internal, e.g. an eval run with no real caller.
+    principal_ids: list[tuple[str, str]] | None = None
+
     chat_temperature: float = 0.3
     memory_temperature: float = 0.0
 

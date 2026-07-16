@@ -16,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from pkg.utils import cosine_similarity, naive_utcnow
+from pkg.utils import cosine_similarity, naive_utcnow, uuid7
 from storages.postgres.models import (
     AiTool,
     AiToolExemplar,
@@ -28,6 +28,7 @@ from storages.postgres.models import (
     DailyStat,
     Document,
     DocumentAcl,
+    DocumentAclPrincipalType,
     Entity,
     EntityRelation,
     FeedbackRating,
@@ -980,6 +981,34 @@ class PostgresDocumentStore:
         await self._session.delete(document)
         await self._session.commit()
         return True
+
+    async def grant_acl(
+        self, document_id: str, *, principal_type: DocumentAclPrincipalType, principal_id: str
+    ) -> DocumentAcl:
+        acl = DocumentAcl(
+            id=uuid7(),
+            document_id=document_id,
+            principal_type=principal_type,
+            principal_id=principal_id,
+        )
+        self._session.add(acl)
+        await self._session.commit()
+        await self._session.refresh(acl)
+        return acl
+
+    async def revoke_acl(self, acl_id: str) -> bool:
+        acl = await self._session.get(DocumentAcl, acl_id)
+        if acl is None:
+            return False
+        await self._session.delete(acl)
+        await self._session.commit()
+        return True
+
+    async def list_acl(self, document_id: str) -> Sequence[DocumentAcl]:
+        result = await self._session.exec(
+            select(DocumentAcl).where(DocumentAcl.document_id == document_id)
+        )
+        return result.all()
 
 
 class PostgresChunkStore:
