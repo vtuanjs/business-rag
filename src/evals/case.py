@@ -36,4 +36,14 @@ class EvalCase(BaseModel):
     # (compared against every matching tool call's args, so a multi-round
     # trajectory passes if any one of them matches).
     expected_tool_args: dict | None = None
+    # Optional conversation seeded before `question`, for cases that need
+    # prior context to be meaningful (e.g. coreference: a pronoun in
+    # `question` only resolves against an earlier turn). Alternates role
+    # starting with the human side — index 0 (and every even index) is a
+    # human turn, index 1 (and every odd index) is the assistant's reply to
+    # it — mirroring a real back-and-forth rather than a run of one-sided
+    # messages. `question` is always the next (human) turn after the last
+    # entry here. `None`/empty behaves exactly as before this field existed:
+    # `question` is the only message in the case's initial state.
+    prior_turns: list[str] | None = None
     criteria: list[str] = Field(min_length=1)

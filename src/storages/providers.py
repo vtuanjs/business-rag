@@ -14,6 +14,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from storages.interface import (
     ChatCacheStore,
+    ChatFeedbackStore,
     ChatThreadStore,
     ChunkStore,
     DailyStatStore,
@@ -38,6 +39,7 @@ from storages.interface import (
     UserStore,
 )
 from storages.postgres import (
+    PostgresChatFeedbackStore,
     PostgresChatThreadStore,
     PostgresChunkStore,
     PostgresDailyStatStore,
@@ -78,6 +80,12 @@ async def get_user_store(session: AsyncSession = Depends(get_session)) -> UserSt
 
 async def get_chat_thread_store(session: AsyncSession = Depends(get_session)) -> ChatThreadStore:
     return PostgresChatThreadStore(session)
+
+
+async def get_chat_feedback_store(
+    session: AsyncSession = Depends(get_session),
+) -> ChatFeedbackStore:
+    return PostgresChatFeedbackStore(session)
 
 
 async def get_refresh_token_store(

@@ -7,12 +7,15 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from storages.postgres.models import FeedbackRating
+
 # Server-side backstop on free-text request bodies — the web UI enforces the
 # same limits client-side, but that's only a UX nicety; these are what
 # actually prevent an oversized/abusive payload from reaching a model call.
 MAX_CHAT_MESSAGE_LENGTH = 8000
 MAX_THREAD_TITLE_LENGTH = 200
 MAX_DOCUMENT_TITLE_LENGTH = 200
+MAX_FEEDBACK_COMMENT_LENGTH = 2000
 
 
 class ChatRequest(BaseModel):
@@ -50,6 +53,20 @@ class ChatThreadDetail(BaseModel):
     # Pass back as `before` to fetch the next (older) page; `None` once
     # `has_more` is False.
     next_before: int | None = None
+
+
+class ChatMessageFeedbackRequest(BaseModel):
+    rating: FeedbackRating
+    comment: str | None = Field(default=None, max_length=MAX_FEEDBACK_COMMENT_LENGTH)
+
+
+class ChatMessageFeedbackResponse(BaseModel):
+    id: str
+    thread_id: str
+    message_index: int
+    rating: FeedbackRating
+    comment: str | None = None
+    created_at: datetime
 
 
 class DocumentRequest(BaseModel):

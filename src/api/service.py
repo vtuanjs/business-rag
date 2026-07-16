@@ -21,6 +21,7 @@ from agents.state import RagState
 from ai_gateway import GatewayError, image_content_block
 from api.schemas import (
     ChatMessage,
+    ChatMessageFeedbackResponse,
     ChatRequest,
     ChatThreadDetail,
     ChatThreadPage,
@@ -30,8 +31,8 @@ from observability.otel import open_session, trace_callbacks
 from middlewares import request_id_var, thread_id_var, user_id_var
 from pkg.utils import uuid7
 from api.platform import FILES_PATH_PREFIX
-from storages import ChatThreadOwner, ChatThreadStore, ObjectStore, User
-from storages.postgres.models import TraceSessionKind
+from storages import ChatFeedbackStore, ChatThreadOwner, ChatThreadStore, ObjectStore, User
+from storages.postgres.models import FeedbackRating, TraceSessionKind
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +116,42 @@ async def rename_chat_thread(
 ) -> None:
     await require_owned_thread(thread_id, current_user, chat_thread_store)
     await chat_thread_store.rename(thread_id, title)
+
+
+async def submit_chat_message_feedback(
+    thread_id: str,
+    message_index: int,
+    current_user: User,
+    chat_thread_store: ChatThreadStore,
+    chat_feedback_store: ChatFeedbackStore,
+    *,
+    rating: FeedbackRating,
+    comment: str | None,
+) -> ChatMessageFeedbackResponse:
+    """Thumbs feedback on one message of a thread, keyed on the same
+    `(thread_id, message_index)` a client already uses to address a message
+    from `GET /chat/threads/{id}`'s paginated history — there is no other
+    per-message id in this repo (messages live opaquely inside LangGraph's
+    checkpointer). 404s (not 403) for a thread the caller doesn't own, same
+    existence-hiding rule as every other per-thread route. A resubmission
+    for the same `(thread_id, message_index)` by the same user updates the
+    existing row in place rather than creating a duplicate."""
+    await require_owned_thread(thread_id, current_user, chat_thread_store)
+    feedback = await chat_feedback_store.upsert_feedback(
+        thread_id=thread_id,
+        message_index=message_index,
+        rating=rating,
+        comment=comment,
+        created_by=current_user.id,
+    )
+    return ChatMessageFeedbackResponse(
+        id=feedback.id,
+        thread_id=feedback.thread_id,
+        message_index=feedback.message_index,
+        rating=feedback.rating,
+        comment=feedback.comment,
+        created_at=feedback.created_at,
+    )
 
 
 async def delete_chat_thread(

@@ -1,7 +1,7 @@
 """Tests for the golden-set eval runner and the LLM-as-judge module."""
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool as lc_tool
 
 from ai_gateway import GatewayError
@@ -143,6 +143,45 @@ async def test_case_run_threads_trace_callbacks_into_gateway_call():
     gateway = ScriptedGateway([AIMessage(content="Sure, here you go.")])
     await run_one(chat_case(["answer_correct"], expected_answer="here"), gateway)
     assert "callbacks" in gateway.calls[-1]["config"]
+
+
+async def test_prior_turns_are_seeded_before_the_question_alternating_human_and_ai():
+    """`EvalCase.prior_turns` lets a case seed conversation history before
+    `question` — e.g. a coreference case where `question` only makes sense
+    given an earlier turn. Verifies the exact message shape `_state_for`
+    builds: prior turns alternate human/assistant starting with human, then
+    `question` is appended as the final human turn."""
+    case = chat_case(
+        ["tool_was_called"],
+        question="What about backup logs?",
+        prior_turns=[
+            "What does our data retention policy say about email records?",
+            "Email records are retained for 3 years before deletion.",
+        ],
+    )
+    gateway = ScriptedGateway([AIMessage(content="Backup logs are retained for 1 year.")])
+    await run_one(case, gateway)
+    sent_messages = gateway.calls[-1]["messages"]
+    contents = [
+        (type(m).__name__, m.content)
+        for m in sent_messages
+        if isinstance(m, HumanMessage | AIMessage)
+    ]
+    assert contents[:3] == [
+        ("HumanMessage", "What does our data retention policy say about email records?"),
+        ("AIMessage", "Email records are retained for 3 years before deletion."),
+        ("HumanMessage", "What about backup logs?"),
+    ]
+
+
+async def test_no_prior_turns_leaves_question_as_the_only_seeded_message():
+    case = chat_case(["answer_correct"], question="What is our return policy?", expected_answer="x")
+    gateway = ScriptedGateway([AIMessage(content="x")])
+    await run_one(case, gateway)
+    sent_messages = gateway.calls[-1]["messages"]
+    human_messages = [m for m in sent_messages if isinstance(m, HumanMessage)]
+    assert len(human_messages) == 1
+    assert human_messages[0].content == "What is our return policy?"
 
 
 async def test_chat_case_scores_tool_usage_and_answer():

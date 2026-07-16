@@ -10,6 +10,7 @@ from storages.postgres.models import (
     AiToolExemplar,
     AiToolDomain,
     AiToolDomainExemplar,
+    ChatMessageFeedback,
     ChatThreadOwner,
     Chunk,
     DailyStat,
@@ -19,6 +20,7 @@ from storages.postgres.models import (
     DocumentStatus,
     Entity,
     EntityRelation,
+    FeedbackRating,
     Figure,
     IngestionJob,
     IngestionJobState,
@@ -44,6 +46,7 @@ from storages.postgres.models import (
 from storages.postgres.session import get_engine, get_session, new_session_factory
 from storages.postgres.settings import StorageSettings, get_storage_settings
 from storages.postgres.store import (
+    PostgresChatFeedbackStore,
     PostgresChatThreadStore,
     PostgresChunkStore,
     PostgresDailyStatStore,
@@ -72,6 +75,7 @@ __all__ = [
     "AiToolExemplar",
     "AiToolDomain",
     "AiToolDomainExemplar",
+    "ChatMessageFeedback",
     "ChatThreadOwner",
     "Chunk",
     "DailyStat",
@@ -81,6 +85,7 @@ __all__ = [
     "DocumentStatus",
     "Entity",
     "EntityRelation",
+    "FeedbackRating",
     "Figure",
     "IngestionJob",
     "IngestionJobState",
@@ -89,6 +94,7 @@ __all__ = [
     "EvalCaseRow",
     "EvalRun",
     "EvalSuite",
+    "PostgresChatFeedbackStore",
     "PostgresChatThreadStore",
     "PostgresChunkStore",
     "PostgresDailyStatStore",

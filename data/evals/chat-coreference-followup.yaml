@@ -1,0 +1,9 @@
+id: chat-coreference-followup
+prior_turns:
+  - What does our data retention policy say about email records?
+  - According to policy, email records are retained for 3 years before deletion.
+question: What about backup logs?
+expected_tool: search_documents
+criteria:
+  - tool_was_called
+  - expected_tool_called

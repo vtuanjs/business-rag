@@ -519,7 +519,15 @@ def failure_taxonomy(results: list[EvalResult]) -> dict[str, int]:
 
 
 def _state_for(case: EvalCase) -> RagState:
-    return RagState(messages=[HumanMessage(content=case.question)])
+    """Builds the flow's initial message history: `case.prior_turns` (if
+    any), alternating human/assistant starting with human, followed by
+    `question` as the final human turn — see `EvalCase.prior_turns`."""
+    messages: list[HumanMessage | AIMessage] = [
+        HumanMessage(content=turn) if i % 2 == 0 else AIMessage(content=turn)
+        for i, turn in enumerate(case.prior_turns or [])
+    ]
+    messages.append(HumanMessage(content=case.question))
+    return RagState(messages=messages)
 
 
 async def _run_case(

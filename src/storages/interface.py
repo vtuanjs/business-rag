@@ -16,6 +16,7 @@ from storages.postgres.models import (
     AiToolDomain,
     AiToolDomainExemplar,
     AiToolExemplar,
+    ChatMessageFeedback,
     ChatThreadOwner,
     Chunk,
     DailyStat,
@@ -27,6 +28,7 @@ from storages.postgres.models import (
     EvalRun,
     EvalSuite,
     SuiteCaseStatuses,
+    FeedbackRating,
     Figure,
     IngestionJob,
     RefreshToken,
@@ -80,6 +82,26 @@ class ChatThreadStore(Protocol):
         """Count of `chat_thread_owners` rows with `created_at` in
         `[created_after, created_before)` — `observability.daily_stats`'s
         "threads created" figure for one UTC day."""
+        ...
+
+
+class ChatFeedbackStore(Protocol):
+    """Contract for thumbs feedback on a chat message (`chat_message_feedback`)
+    — the capture half of the "feedback loops (thumbs → eval set)" LLMOps
+    item; folding this into an eval set is a separate, not-yet-built step."""
+
+    async def upsert_feedback(
+        self,
+        *,
+        thread_id: str,
+        message_index: int,
+        rating: FeedbackRating,
+        comment: str | None,
+        created_by: int,
+    ) -> ChatMessageFeedback:
+        """Insert a new rating, or update the existing one in place if this
+        user already rated this exact `(thread_id, message_index)` —
+        one live row per user per message, not an accumulating history."""
         ...
 
 

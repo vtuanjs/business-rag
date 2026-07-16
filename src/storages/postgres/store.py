@@ -22,6 +22,7 @@ from storages.postgres.models import (
     AiToolExemplar,
     AiToolDomain,
     AiToolDomainExemplar,
+    ChatMessageFeedback,
     ChatThreadOwner,
     Chunk,
     DailyStat,
@@ -29,6 +30,7 @@ from storages.postgres.models import (
     DocumentAcl,
     Entity,
     EntityRelation,
+    FeedbackRating,
     Figure,
     IngestionJob,
     JobCheckpoint,
@@ -150,6 +152,48 @@ class PostgresChatThreadStore:
             )
         )
         return result.one()
+
+
+class PostgresChatFeedbackStore:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def upsert_feedback(
+        self,
+        *,
+        thread_id: str,
+        message_index: int,
+        rating: FeedbackRating,
+        comment: str | None,
+        created_by: int,
+    ) -> ChatMessageFeedback:
+        result = await self._session.exec(
+            select(ChatMessageFeedback).where(
+                ChatMessageFeedback.thread_id == thread_id,
+                ChatMessageFeedback.message_index == message_index,
+                ChatMessageFeedback.created_by == created_by,
+            )
+        )
+        existing = result.first()
+        if existing is not None:
+            existing.rating = rating
+            existing.comment = comment
+            existing.updated_at = naive_utcnow()
+            self._session.add(existing)
+            await self._session.commit()
+            await self._session.refresh(existing)
+            return existing
+        feedback = ChatMessageFeedback(
+            thread_id=thread_id,
+            message_index=message_index,
+            rating=rating,
+            comment=comment,
+            created_by=created_by,
+        )
+        self._session.add(feedback)
+        await self._session.commit()
+        await self._session.refresh(feedback)
+        return feedback
 
 
 class PostgresRefreshTokenStore:

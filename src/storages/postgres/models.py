@@ -106,6 +106,45 @@ class ChatThreadOwner(SQLModel, table=True):
     custom_title: str | None = Field(default=None)
 
 
+class FeedbackRating(StrEnum):
+    """Thumbs up/down on one assistant message — the capture side of the
+    "feedback loops (thumbs → eval set)" LLMOps item. Only the capture
+    mechanism lives here; folding captured feedback into an eval set is a
+    separate, not-yet-built step."""
+
+    UP = "UP"
+    DOWN = "DOWN"
+
+
+class ChatMessageFeedback(SQLModel, table=True):
+    """One user's thumbs rating on one message of one thread. There is no
+    per-message id anywhere in this repo — individual messages live opaquely
+    inside LangGraph's own Postgres checkpointer (the `checkpoints` table,
+    not owned by this file) — so a message is identified the same way a
+    client already does when paging `GET /chat/threads/{id}`: its 0-based
+    position (`message_index`) in that thread's chronological message list.
+    Unique on `(thread_id, message_index, created_by)` so a resubmitted
+    rating updates the existing row in place (`PostgresChatFeedbackStore.
+    upsert_feedback`) instead of accumulating duplicates per user per
+    message."""
+
+    __tablename__ = "chat_message_feedback"
+    __table_args__ = (
+        UniqueConstraint(
+            "thread_id", "message_index", "created_by", name="uq_chat_message_feedback_message_user"
+        ),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    thread_id: str = Field(foreign_key="chat_thread_owners.thread_id", index=True)
+    message_index: int
+    rating: FeedbackRating = Field(sa_column=Column(String, nullable=False))
+    comment: str | None = Field(default=None)
+    created_by: int = Field(foreign_key="users.id", index=True)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+
+
 class RefreshToken(SQLModel, table=True):
     """Tracks the currently-valid refresh token issued to a user. The token
     itself is a signed JWT (verified without a DB lookup); this row only

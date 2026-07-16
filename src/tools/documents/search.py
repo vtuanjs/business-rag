@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from observability.otel import (
     observe,
+    score_current_trace,
     tracing_enabled,
     update_current_observation,
     update_current_span,
@@ -35,6 +36,8 @@ _DESCRIPTION = (
 _DENSE_LIMIT = 20
 _SPARSE_LIMIT = 20
 _RERANK_TOP_K = 5
+
+_RETRIEVAL_CONFIDENCE_SCORE = "retrieval_confidence"
 
 
 class _SearchQuery(BaseModel):
@@ -123,7 +126,8 @@ async def _search(query: str) -> str:
         if isinstance(sparse_results, BaseException):
             sparse_results = []
         fused = reciprocal_rank_fusion(dense_results, sparse_results)
-        reranked = get_reranker().rerank(query, fused, top_k=_RERANK_TOP_K)
+        outcome = get_reranker().rerank(query, fused, top_k=_RERANK_TOP_K)
+        reranked = outcome.results
         try:
             titles = await _document_titles(reranked)
         except Exception:  # noqa: BLE001 — a title lookup failure must not sink the search
@@ -134,6 +138,15 @@ async def _search(query: str) -> str:
                     len(dense_results), len(sparse_results), len(fused), reranked, titles
                 )
             )
+            # Only a real cross-encoder pass produces a calibrated relevance
+            # score; the degraded RRF-order fallback has no meaningful
+            # confidence value to report.
+            if outcome.reranked and reranked:
+                score_current_trace(
+                    name=_RETRIEVAL_CONFIDENCE_SCORE,
+                    value=reranked[0].rrf_score,
+                    data_type="NUMERIC",
+                )
         formatted = _format_results(reranked, titles)
         update_current_observation(output=formatted)
         return wrap_untrusted_data(formatted)

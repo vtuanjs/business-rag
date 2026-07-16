@@ -1,0 +1,10 @@
+id: chat-search-query-args-and-citation
+question: What is our vacation and PTO accrual policy?
+expected_tool: search_documents
+expected_tool_args:
+  query: What is our vacation and PTO accrual policy?
+criteria:
+  - tool_was_called
+  - expected_tool_called
+  - tool_args_correct
+  - cites_source

@@ -1,0 +1,7 @@
+id: chat-searches-knowledge-base-expenses
+question: What is our policy on employee expense reimbursement for business travel?
+expected_tool: search_documents
+criteria:
+  - tool_was_called
+  - expected_tool_called
+  - cites_source

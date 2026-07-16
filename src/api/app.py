@@ -35,12 +35,27 @@ from api import service
 from api.admin import router as admin_router
 from api.documents import router as documents_router
 from api.platform import router as platform_router
-from api.schemas import ChatRequest, ChatThreadDetail, ChatThreadPage, RenameThreadRequest
+from api.schemas import (
+    ChatMessageFeedbackRequest,
+    ChatMessageFeedbackResponse,
+    ChatRequest,
+    ChatThreadDetail,
+    ChatThreadPage,
+    RenameThreadRequest,
+)
 from auth import get_current_user
 from auth.router import router as auth_router
 from middlewares import JWTAuthMiddleware, RequestContextFilter, RequestIDMiddleware
 from pkg.logging_utils import configure_app_logging
-from storages import ChatThreadStore, ObjectStore, User, get_chat_thread_store, get_object_store
+from storages import (
+    ChatFeedbackStore,
+    ChatThreadStore,
+    ObjectStore,
+    User,
+    get_chat_feedback_store,
+    get_chat_thread_store,
+    get_object_store,
+)
 from storages.rustfs import ensure_bucket
 
 # uvicorn configures the root logger (via its own log_config) before
@@ -217,6 +232,29 @@ async def rename_chat_thread(
     chat_thread_store: ChatThreadStore = Depends(get_chat_thread_store),
 ) -> None:
     await service.rename_chat_thread(thread_id, current_user, chat_thread_store, title=body.title)
+
+
+@app.post(
+    "/chat/threads/{thread_id}/messages/{message_index}/feedback",
+    response_model=ChatMessageFeedbackResponse,
+)
+async def submit_chat_message_feedback(
+    thread_id: str,
+    message_index: int,
+    body: ChatMessageFeedbackRequest,
+    current_user: User = Depends(get_current_user),
+    chat_thread_store: ChatThreadStore = Depends(get_chat_thread_store),
+    chat_feedback_store: ChatFeedbackStore = Depends(get_chat_feedback_store),
+) -> ChatMessageFeedbackResponse:
+    return await service.submit_chat_message_feedback(
+        thread_id,
+        message_index,
+        current_user,
+        chat_thread_store,
+        chat_feedback_store,
+        rating=body.rating,
+        comment=body.comment,
+    )
 
 
 @app.delete("/chat/threads/{thread_id}", status_code=204)

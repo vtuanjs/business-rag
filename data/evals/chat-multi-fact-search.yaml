@@ -1,0 +1,8 @@
+id: chat-multi-fact-search
+question: What does our IT security policy say about password requirements and multi-factor authentication?
+expected_tool: search_documents
+criteria:
+  - tool_was_called
+  - expected_tool_called
+  - cites_source
+  - helpfulness

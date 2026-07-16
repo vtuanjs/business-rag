@@ -20,6 +20,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
 
+from ai_gateway.circuit_breaker import BreakerDetail
 from ai_gateway.gateway import get_gateway
 from ai_gateway.settings import known_model_ids
 from api.schemas import (
@@ -73,6 +74,7 @@ from evals.dataset_io import DatasetFormat, DatasetParseError, export_dataset, p
 from evals.runner import select_cases
 from evals.tasks import reconcile_eval_run, run_eval_case_task
 from auth import get_current_admin
+from observability.alerts import send_alert
 from observability.archive_query import query_archived_scores, query_archived_spans
 from pkg.utils import naive_utcnow, uuid7
 from storages import (
@@ -935,8 +937,47 @@ async def list_spans(
     return SpanPage(items=items, has_more=has_more)
 
 
+CIRCUIT_BREAKER_ALERT_STATE = "open"
+"""`ai_gateway.circuit_breaker.CircuitState.OPEN.value` inlined rather than
+imported — `api.admin` already imports `ai_gateway.gateway`/`ai_gateway.
+settings` (see above), so importing the enum itself would be fine too, but
+`breaker_details()` already hands back `state` as this plain string, so
+there's no enum to import at this call site without reaching into a second
+module just for one comparison."""
+
+# Model ids this process has already alerted on for their *current* OPEN
+# spell, so a dashboard poll only pages once per trip rather than once per
+# `GET /admin/ai-gateway/circuit-breakers` request while a breaker sits
+# open. In-memory only (like the breaker state itself absent Redis-backed
+# persistence) — a process restart re-alerts on a still-open breaker once,
+# which is the safe direction to be wrong in for a paging signal.
+_alerted_open_breakers: set[str] = set()
+
+
+def _alert_on_breaker_transitions(details: list[BreakerDetail]) -> None:
+    """Fire `circuit_breaker_open` for any model newly seen OPEN since the
+    last poll, and clear the memory for any model that has recovered — so a
+    flapping breaker can page again on its next trip."""
+    currently_open = {d.model_id for d in details if d.state == CIRCUIT_BREAKER_ALERT_STATE}
+    newly_open = currently_open - _alerted_open_breakers
+    for detail in details:
+        if detail.model_id in newly_open:
+            send_alert(
+                "circuit_breaker_open",
+                {
+                    "model_id": detail.model_id,
+                    "failure_count": detail.failure_count,
+                    "recovery_seconds": detail.recovery_seconds,
+                },
+            )
+    _alerted_open_breakers.intersection_update(currently_open)
+    _alerted_open_breakers.update(newly_open)
+
+
 @router.get("/ai-gateway/circuit-breakers", response_model=CircuitBreakerListResponse)
 async def list_circuit_breakers() -> CircuitBreakerListResponse:
+    details = await get_gateway().breaker_details(known_model_ids())
+    _alert_on_breaker_transitions(details)
     items = [
         CircuitBreakerSummary(
             model_id=detail.model_id,
@@ -946,7 +987,7 @@ async def list_circuit_breakers() -> CircuitBreakerListResponse:
             recovery_seconds=detail.recovery_seconds,
             retry_after_seconds=detail.retry_after_seconds,
         )
-        for detail in await get_gateway().breaker_details(known_model_ids())
+        for detail in details
     ]
     return CircuitBreakerListResponse(items=items)
 

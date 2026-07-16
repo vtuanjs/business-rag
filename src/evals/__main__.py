@@ -27,6 +27,7 @@ from evals.runner import (
     steps_distribution,
     summarize,
 )
+from observability.alerts import send_alert
 
 
 def main() -> None:
@@ -138,6 +139,10 @@ def main() -> None:
         print("\nThreshold violations:")
         for violation in threshold_violations:
             print(f"  {violation}")
+        send_alert(
+            "eval_threshold_violation",
+            {"violations": threshold_violations, "model": model, "judge_model": judge_model},
+        )
 
     raise SystemExit(1 if failed or threshold_violations else 0)
 

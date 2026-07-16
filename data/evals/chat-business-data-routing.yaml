@@ -1,0 +1,6 @@
+id: chat-business-data-routing
+question: What were total sales last quarter?
+expected_tool_domain: business_data
+criteria:
+  - tool_was_called
+  - expected_tool_called

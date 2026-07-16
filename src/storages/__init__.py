@@ -1,5 +1,6 @@
 from storages.interface import (
     ChatCacheStore,
+    ChatFeedbackStore,
     ChatThreadStore,
     ChunkStore,
     DailyStatStore,
@@ -24,6 +25,7 @@ from storages.interface import (
     UserStore,
 )
 from storages.postgres import (
+    ChatMessageFeedback,
     ChatThreadOwner,
     Chunk,
     DailyStat,
@@ -33,6 +35,7 @@ from storages.postgres import (
     DocumentStatus,
     Entity,
     EntityRelation,
+    FeedbackRating,
     Figure,
     IngestionJob,
     IngestionJobState,
@@ -59,6 +62,7 @@ from storages.postgres import (
 )
 from storages.providers import (
     get_chat_cache_store,
+    get_chat_feedback_store,
     get_chat_thread_store,
     get_chat_thread_store_bg,
     get_chunk_store,
@@ -93,6 +97,8 @@ from storages.providers import (
 
 __all__ = [
     "ChatCacheStore",
+    "ChatFeedbackStore",
+    "ChatMessageFeedback",
     "ChatThreadOwner",
     "ChatThreadStore",
     "Chunk",
@@ -107,6 +113,7 @@ __all__ = [
     "Entity",
     "EntityRelation",
     "EntityStore",
+    "FeedbackRating",
     "Figure",
     "FigureStore",
     "IngestionJob",
@@ -146,6 +153,7 @@ __all__ = [
     "UserStore",
     "UserType",
     "get_chat_cache_store",
+    "get_chat_feedback_store",
     "get_chat_thread_store",
     "get_chat_thread_store_bg",
     "get_chunk_store",

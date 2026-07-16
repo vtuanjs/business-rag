@@ -9,10 +9,23 @@ from retrieval.fuse import FusedResult
 from settings import get_settings
 
 
+class RerankOutcome:
+    """`results` is the top-`k` list either way; `reranked` distinguishes an
+    actual cross-encoder pass (`results`' scores are calibrated relevance
+    scores) from the degraded RRF-order fallback (`results`' scores are
+    rank-fusion scores, not comparable to a reranked run's) — callers that
+    want to treat the top score as a confidence signal must check this
+    first."""
+
+    __slots__ = ("results", "reranked")
+
+    def __init__(self, results: list[FusedResult], reranked: bool):
+        self.results = results
+        self.reranked = reranked
+
+
 class Reranker(Protocol):
-    def rerank(
-        self, query: str, candidates: list[FusedResult], top_k: int
-    ) -> list[FusedResult]: ...
+    def rerank(self, query: str, candidates: list[FusedResult], top_k: int) -> RerankOutcome: ...
 
 
 class CrossEncoderReranker:
@@ -25,9 +38,9 @@ class CrossEncoderReranker:
     def __init__(self, model_name: str | None = None):
         self._model_name = model_name or get_settings().reranker_model
 
-    def rerank(self, query: str, candidates: list[FusedResult], top_k: int) -> list[FusedResult]:
+    def rerank(self, query: str, candidates: list[FusedResult], top_k: int) -> RerankOutcome:
         if not candidates:
-            return []
+            return RerankOutcome(results=[], reranked=False)
         pairs = [
             (
                 query,
@@ -39,12 +52,12 @@ class CrossEncoderReranker:
         ]
         scores = rerank_scores(self._model_name, pairs)
         if scores is None:
-            return candidates[:top_k]
+            return RerankOutcome(results=candidates[:top_k], reranked=False)
         rescored = [
             FusedResult(chunk=c.chunk, rrf_score=score) for c, score in zip(candidates, scores)
         ]
         rescored.sort(key=lambda r: r.rrf_score, reverse=True)
-        return rescored[:top_k]
+        return RerankOutcome(results=rescored[:top_k], reranked=True)
 
 
 _default_reranker: CrossEncoderReranker | None = None

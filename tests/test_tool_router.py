@@ -22,8 +22,12 @@ from modules.router import (
     ToolDomainChoice,
     default_router_config,
 )
+from retrieval.fuse import FusedResult
+from retrieval.rerank import RerankOutcome
 from settings import RagSettings
+from storages.postgres.models import Chunk
 from tool_names import DomainToolName, ToolDomain
+from tools.documents.search import _RETRIEVAL_CONFIDENCE_SCORE, _search
 from tools.router import (
     _ROUTER_DEGRADED_SCORE,
     CATEGORY_NOT_SUPPORTED_NOTICE,
@@ -440,3 +444,109 @@ class TestFlowIntegration:
             isinstance(m, SystemMessage) and m.content == CATEGORY_NOT_SUPPORTED_NOTICE
             for m in gw.calls[0]["messages"]
         )
+
+
+def _fake_chunk(chunk_id: str) -> Chunk:
+    return Chunk(id=chunk_id, document_id="doc-1", ordinal=0, text=f"text {chunk_id}")
+
+
+def _chunk_store_provider(sparse_results):
+    @asynccontextmanager
+    async def cm():
+        class _Store:
+            async def sparse_search(self, *, query, limit):
+                return sparse_results
+
+        yield _Store()
+
+    return cm
+
+
+def _document_store_provider():
+    @asynccontextmanager
+    async def cm():
+        class _Store:
+            async def get(self, document_id):
+                return None
+
+        yield _Store()
+
+    return cm
+
+
+class _StubReranker:
+    """Stands in for `get_reranker()` — returns a scripted `RerankOutcome`
+    so the test controls whether a real cross-encoder pass "happened"
+    without loading any model."""
+
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+    def rerank(self, query, candidates, top_k):
+        return self.outcome
+
+
+class TestRetrievalConfidenceScore:
+    """`search_documents` reports its top reranked result's score as a
+    `retrieval_confidence` trace score — observability plumbing only (see
+    `_RETRIEVAL_CONFIDENCE_SCORE`), no escalation/routing behavior depends
+    on it."""
+
+    def _stub_search_infra(self, monkeypatch, *, outcome):
+        monkeypatch.setattr("tools.documents.search.dense_search", _empty_dense_search)
+        monkeypatch.setattr(
+            "tools.documents.search.get_chunk_store", _chunk_store_provider(sparse_results=[])
+        )
+        monkeypatch.setattr("tools.documents.search.get_document_store", _document_store_provider())
+        monkeypatch.setattr("tools.documents.search.get_reranker", lambda: _StubReranker(outcome))
+        monkeypatch.setattr("tools.documents.search.tracing_enabled", lambda: True)
+
+    async def test_emits_top_score_when_reranking_ran(self, monkeypatch):
+        scores = []
+        monkeypatch.setattr(
+            "tools.documents.search.score_current_trace",
+            lambda **kwargs: scores.append(kwargs),
+        )
+        results = [
+            FusedResult(chunk=_fake_chunk("c1"), rrf_score=0.87),
+            FusedResult(chunk=_fake_chunk("c2"), rrf_score=0.12),
+        ]
+        self._stub_search_infra(monkeypatch, outcome=RerankOutcome(results=results, reranked=True))
+
+        await _search("q")
+
+        confidence = [s for s in scores if s["name"] == _RETRIEVAL_CONFIDENCE_SCORE]
+        assert len(confidence) == 1
+        assert confidence[0]["value"] == 0.87
+        assert confidence[0]["data_type"] == "NUMERIC"
+
+    async def test_no_score_on_degraded_rrf_fallback(self, monkeypatch):
+        scores = []
+        monkeypatch.setattr(
+            "tools.documents.search.score_current_trace",
+            lambda **kwargs: scores.append(kwargs),
+        )
+        results = [FusedResult(chunk=_fake_chunk("c1"), rrf_score=0.87)]
+        self._stub_search_infra(monkeypatch, outcome=RerankOutcome(results=results, reranked=False))
+
+        await _search("q")
+
+        confidence = [s for s in scores if s["name"] == _RETRIEVAL_CONFIDENCE_SCORE]
+        assert confidence == []
+
+    async def test_no_score_when_no_results(self, monkeypatch):
+        scores = []
+        monkeypatch.setattr(
+            "tools.documents.search.score_current_trace",
+            lambda **kwargs: scores.append(kwargs),
+        )
+        self._stub_search_infra(monkeypatch, outcome=RerankOutcome(results=[], reranked=False))
+
+        await _search("q")
+
+        confidence = [s for s in scores if s["name"] == _RETRIEVAL_CONFIDENCE_SCORE]
+        assert confidence == []
+
+
+async def _empty_dense_search(query, *, chunk_store, limit):
+    return []
