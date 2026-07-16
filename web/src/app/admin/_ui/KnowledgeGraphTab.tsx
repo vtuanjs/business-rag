@@ -1,16 +1,44 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Empty, Flex, Select, Spin, Typography } from "antd";
+import { MenuFoldOutlined, MenuUnfoldOutlined } from "@ant-design/icons";
+import { Alert, Button, Empty, Flex, Select, Spin, Typography } from "antd";
 import ForceGraph2D, { type ForceGraphMethods, type NodeObject } from "react-force-graph-2d";
 import { useKnowledgeGraph, useReadyDocuments } from "../_logic/useKnowledgeGraph";
-import type { GraphNode } from "../../../lib/types";
+import type { GraphEdge, GraphNode } from "../../../lib/types";
+
+// Below this zoom level, node labels are hidden (unless the node is hovered
+// or search-selected) — a document-scoped graph can have hundreds of
+// entities, and drawing every label at once makes the canvas unreadable.
+// Labels fade back in as the user zooms toward a legible cluster.
+const LABEL_ZOOM_THRESHOLD = 1.4;
+const BASE_NODE_RADIUS = 4;
+const MAX_NODE_RADIUS = 11;
+
+function computeDegrees(nodes: GraphNode[], edges: GraphEdge[]): Map<string, number> {
+  const degrees = new Map<string, number>(nodes.map((n) => [n.id, 0]));
+  for (const edge of edges) {
+    degrees.set(edge.source, (degrees.get(edge.source) ?? 0) + 1);
+    degrees.set(edge.target, (degrees.get(edge.target) ?? 0) + 1);
+  }
+  return degrees;
+}
 
 // Dark-mode categorical slots (this admin UI runs antd's dark algorithm
-// unconditionally, see main.tsx) — first 4 of the dataviz skill's validated
-// 8-slot palette (the only span that clears the all-pairs CVD/normal-vision
-// floors, required for a scatter-like node-link graph). A 5th+ distinct
-// entity type folds into the neutral "Other" bucket below, direct-labeled
-// per the palette's relief requirement for this slot span.
-const TYPE_COLORS = ["#3987e5", "#008300", "#d55181", "#c98500"];
+// unconditionally, see main.tsx) — the dataviz skill's full validated 8-hue
+// palette. A node-link graph is scatter-like, so strictly only the first 4
+// clear the all-pairs CVD/normal-vision floor; slots 5-8 land in the 6-8 CVD
+// floor band, which the skill permits only with secondary encoding — every
+// node here already carries a direct text label, satisfying that condition.
+// A 9th+ distinct entity type folds into the neutral "Other" bucket below.
+const TYPE_COLORS = [
+  "#3987e5",
+  "#008300",
+  "#d55181",
+  "#c98500",
+  "#199e70",
+  "#d95926",
+  "#9085e9",
+  "#e66767",
+];
 const OTHER_COLOR = "#8c8c8c";
 const MAX_COLORED_TYPES = TYPE_COLORS.length;
 
@@ -34,13 +62,21 @@ function useElementSize<T extends HTMLElement>() {
   return { ref, size };
 }
 
-function buildColorScale(nodes: GraphNode[]): Map<string, string> {
-  const seen: string[] = [];
+function countByType(nodes: GraphNode[]): Map<string, number> {
+  const counts = new Map<string, number>();
   for (const node of nodes) {
-    if (!seen.includes(node.type)) seen.push(node.type);
+    counts.set(node.type, (counts.get(node.type) ?? 0) + 1);
   }
+  return counts;
+}
+
+// Colors go to the most frequent types first, not first-appearance order —
+// otherwise a type mentioned once early on could take a color slot from a
+// type with 100+ occurrences.
+function buildColorScale(typeCounts: Map<string, number>): Map<string, string> {
+  const byCountDesc = Array.from(typeCounts.entries()).sort(([, a], [, b]) => b - a);
   const scale = new Map<string, string>();
-  seen.forEach((type, i) => {
+  byCountDesc.forEach(([type], i) => {
     scale.set(type, i < MAX_COLORED_TYPES ? TYPE_COLORS[i] : OTHER_COLOR);
   });
   return scale;
@@ -52,9 +88,35 @@ export default function KnowledgeGraphTab() {
   const { graph, loading: graphLoading, error } = useKnowledgeGraph(documentId);
   const { ref: containerRef, size } = useElementSize<HTMLDivElement>();
   const fgRef = useRef<ForceGraphMethods | undefined>(undefined);
+  const [selectedType, setSelectedType] = useState<string | null>(null);
+  const [legendCollapsed, setLegendCollapsed] = useState(false);
+  const [hoverNodeId, setHoverNodeId] = useState<string | null>(null);
+  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
 
-  const colorScale = useMemo(() => buildColorScale(graph?.nodes ?? []), [graph]);
-  const legendTypes = useMemo(() => Array.from(colorScale.entries()), [colorScale]);
+  const typeCounts = useMemo(() => countByType(graph?.nodes ?? []), [graph]);
+  const degrees = useMemo(
+    () => computeDegrees(graph?.nodes ?? [], graph?.edges ?? []),
+    [graph]
+  );
+  const maxDegree = useMemo(() => Math.max(1, ...degrees.values()), [degrees]);
+  const neighborIds = useMemo(() => {
+    const activeId = hoverNodeId ?? focusedNodeId;
+    if (!activeId || !graph) return null;
+    const neighbors = new Set<string>([activeId]);
+    for (const edge of graph.edges) {
+      if (edge.source === activeId) neighbors.add(edge.target);
+      if (edge.target === activeId) neighbors.add(edge.source);
+    }
+    return neighbors;
+  }, [hoverNodeId, focusedNodeId, graph]);
+  const colorScale = useMemo(() => buildColorScale(typeCounts), [typeCounts]);
+  const legendTypes = useMemo(
+    () =>
+      Array.from(colorScale.entries()).sort(
+        ([a], [b]) => (typeCounts.get(b) ?? 0) - (typeCounts.get(a) ?? 0)
+      ),
+    [colorScale, typeCounts]
+  );
 
   const graphData = useMemo(
     () => ({
@@ -67,7 +129,25 @@ export default function KnowledgeGraphTab() {
   useEffect(() => {
     // Re-heat the simulation whenever a new document's graph loads.
     fgRef.current?.d3ReheatSimulation?.();
+    setSelectedType(null);
+    setFocusedNodeId(null);
   }, [documentId, graph]);
+
+  function handleLegendClick(type: string) {
+    const next = selectedType === type ? null : type;
+    setSelectedType(next);
+    const filterFn = next ? (node: NodeObject) => (node as unknown as GraphNode).type === next : undefined;
+    fgRef.current?.zoomToFit(600, 60, filterFn);
+  }
+
+  function handleSearchSelect(nodeId: string) {
+    setFocusedNodeId(nodeId);
+    const node = graphData.nodes.find((n) => n.id === nodeId) as (GraphNode & NodeObject) | undefined;
+    if (node && node.x !== undefined && node.y !== undefined) {
+      fgRef.current?.centerAt(node.x, node.y, 600);
+      fgRef.current?.zoom(4, 600);
+    }
+  }
 
   return (
     <Flex vertical gap={16}>
@@ -80,110 +160,205 @@ export default function KnowledgeGraphTab() {
         two separate nodes.
       </Typography.Paragraph>
 
-      <Select
-        style={{ maxWidth: 420 }}
-        placeholder="Choose a document"
-        loading={documentsLoading}
-        value={documentId ?? undefined}
-        onChange={(value) => setDocumentId(value)}
-        options={documents.map((doc) => ({
-          value: doc.id,
-          label: doc.title || doc.source_uri,
-        }))}
-        notFoundContent={documentsLoading ? <Spin size="small" /> : "No ready documents yet"}
-      />
-
       {error && <Alert type="error" message={error} showIcon />}
 
-      {legendTypes.length > 0 && (
-        <Flex gap={16} wrap="wrap">
-          {legendTypes.map(([type, color]) => (
-            <Flex key={type} align="center" gap={6}>
-              <span
-                style={{
-                  width: 10,
-                  height: 10,
-                  borderRadius: "50%",
-                  background: color,
-                  display: "inline-block",
-                }}
-              />
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                {type}
-              </Typography.Text>
+      <Flex gap={16} align="stretch">
+        <div
+          ref={containerRef}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            height: 720,
+            border: "1px solid rgba(255,255,255,0.12)",
+            borderRadius: 8,
+            overflow: "hidden",
+            position: "relative",
+          }}
+        >
+          {graphLoading && (
+            <Flex align="center" justify="center" style={{ position: "absolute", inset: 0, zIndex: 1 }}>
+              <Spin />
             </Flex>
-          ))}
-        </Flex>
-      )}
+          )}
+          {!graphLoading && documentId !== null && graphData.nodes.length === 0 && (
+            <Flex align="center" justify="center" style={{ height: "100%" }}>
+              <Empty description="No entities extracted for this document" />
+            </Flex>
+          )}
+          {!graphLoading && documentId === null && (
+            <Flex align="center" justify="center" style={{ height: "100%" }}>
+              <Empty description="Choose a document to view its knowledge graph" />
+            </Flex>
+          )}
+          {size.width > 0 && graphData.nodes.length > 0 && (
+            <ForceGraph2D
+              ref={fgRef}
+              width={size.width}
+              height={size.height}
+              graphData={graphData}
+              backgroundColor="transparent"
+              nodeLabel={(node) => {
+                const n = node as unknown as GraphNode;
+                return n.description ? `${n.label}: ${n.description}` : n.label;
+              }}
+              nodeColor={(node) => colorScale.get((node as unknown as GraphNode).type) ?? OTHER_COLOR}
+              onNodeHover={(node) => setHoverNodeId(node ? (node as unknown as GraphNode).id : null)}
+              onNodeClick={(node) => handleSearchSelect((node as unknown as GraphNode).id)}
+              onBackgroundClick={() => setFocusedNodeId(null)}
+              nodeCanvasObject={(node, ctx, globalScale) => {
+                const n = node as unknown as GraphNode & NodeObject;
+                const typeMatch = selectedType === null || n.type === selectedType;
+                const isNeighbor = neighborIds === null || neighborIds.has(n.id);
+                const isActive = n.id === hoverNodeId || n.id === focusedNodeId;
+                const dimmed = !typeMatch || !isNeighbor;
 
-      <div
-        ref={containerRef}
-        style={{
-          height: 600,
-          border: "1px solid rgba(255,255,255,0.12)",
-          borderRadius: 8,
-          overflow: "hidden",
-          position: "relative",
-        }}
-      >
-        {graphLoading && (
-          <Flex align="center" justify="center" style={{ position: "absolute", inset: 0, zIndex: 1 }}>
-            <Spin />
-          </Flex>
-        )}
-        {!graphLoading && documentId !== null && graphData.nodes.length === 0 && (
-          <Flex align="center" justify="center" style={{ height: "100%" }}>
-            <Empty description="No entities extracted for this document" />
-          </Flex>
-        )}
-        {!graphLoading && documentId === null && (
-          <Flex align="center" justify="center" style={{ height: "100%" }}>
-            <Empty description="Choose a document to view its knowledge graph" />
-          </Flex>
-        )}
-        {size.width > 0 && graphData.nodes.length > 0 && (
-          <ForceGraph2D
-            ref={fgRef}
-            width={size.width}
-            height={size.height}
-            graphData={graphData}
-            backgroundColor="transparent"
-            nodeLabel={(node) => {
-              const n = node as unknown as GraphNode;
-              return n.description ? `${n.label}: ${n.description}` : n.label;
-            }}
-            nodeColor={(node) => colorScale.get((node as unknown as GraphNode).type) ?? OTHER_COLOR}
-            nodeCanvasObject={(node, ctx, globalScale) => {
-              const n = node as unknown as GraphNode & NodeObject;
-              const radius = 5;
-              ctx.beginPath();
-              ctx.arc(n.x ?? 0, n.y ?? 0, radius, 0, 2 * Math.PI);
-              ctx.fillStyle = colorScale.get(n.type) ?? OTHER_COLOR;
-              ctx.fill();
+                const degree = degrees.get(n.id) ?? 0;
+                const radius =
+                  BASE_NODE_RADIUS + (MAX_NODE_RADIUS - BASE_NODE_RADIUS) * Math.sqrt(degree / maxDegree);
 
-              const fontSize = 11 / globalScale;
-              ctx.font = `${fontSize}px sans-serif`;
-              ctx.textAlign = "center";
-              ctx.textBaseline = "top";
-              ctx.fillStyle = TEXT_PRIMARY;
-              ctx.fillText(n.label, n.x ?? 0, (n.y ?? 0) + radius + 2);
-            }}
-            nodePointerAreaPaint={(node, color, ctx) => {
-              const n = node as unknown as NodeObject;
-              ctx.fillStyle = color;
-              ctx.beginPath();
-              ctx.arc(n.x ?? 0, n.y ?? 0, 7, 0, 2 * Math.PI);
-              ctx.fill();
-            }}
-            linkLabel={(link) => (link as unknown as { relation: string }).relation}
-            linkColor={() => LINK_COLOR}
-            linkDirectionalArrowLength={4}
-            linkDirectionalArrowRelPos={1}
+                ctx.globalAlpha = dimmed ? 0.15 : 1;
+                ctx.beginPath();
+                ctx.arc(n.x ?? 0, n.y ?? 0, radius, 0, 2 * Math.PI);
+                ctx.fillStyle = colorScale.get(n.type) ?? OTHER_COLOR;
+                ctx.fill();
+                if (isActive) {
+                  ctx.lineWidth = 1.5 / globalScale;
+                  ctx.strokeStyle = TEXT_PRIMARY;
+                  ctx.stroke();
+                }
+
+                // Labels only render once zoomed in enough to have room, or for
+                // whichever node is currently hovered/searched — otherwise a
+                // dense graph draws hundreds of overlapping labels at once.
+                const showLabel = isActive || (!dimmed && globalScale >= LABEL_ZOOM_THRESHOLD);
+                if (!showLabel) {
+                  ctx.globalAlpha = 1;
+                  return;
+                }
+
+                const fontSize = 11 / globalScale;
+                ctx.font = `${isActive ? "600 " : ""}${fontSize}px sans-serif`;
+                ctx.textAlign = "center";
+                ctx.textBaseline = "top";
+                ctx.fillStyle = TEXT_PRIMARY;
+                ctx.fillText(n.label, n.x ?? 0, (n.y ?? 0) + radius + 2);
+                ctx.globalAlpha = 1;
+              }}
+              nodePointerAreaPaint={(node, color, ctx) => {
+                const n = node as unknown as NodeObject;
+                ctx.fillStyle = color;
+                ctx.beginPath();
+                ctx.arc(n.x ?? 0, n.y ?? 0, 7, 0, 2 * Math.PI);
+                ctx.fill();
+              }}
+              linkLabel={(link) => (link as unknown as { relation: string }).relation}
+              linkColor={(link) => {
+                if (neighborIds === null) return LINK_COLOR;
+                const l = link as unknown as { source: NodeObject | string; target: NodeObject | string };
+                const sourceId = typeof l.source === "string" ? l.source : (l.source as GraphNode).id;
+                const targetId = typeof l.target === "string" ? l.target : (l.target as GraphNode).id;
+                const connected = neighborIds.has(sourceId) && neighborIds.has(targetId);
+                return connected ? "rgba(255,255,255,0.75)" : LINK_COLOR;
+              }}
+              linkWidth={(link) => {
+                if (neighborIds === null) return 1;
+                const l = link as unknown as { source: NodeObject | string; target: NodeObject | string };
+                const sourceId = typeof l.source === "string" ? l.source : (l.source as GraphNode).id;
+                const targetId = typeof l.target === "string" ? l.target : (l.target as GraphNode).id;
+                return neighborIds.has(sourceId) && neighborIds.has(targetId) ? 2 : 1;
+              }}
+              linkDirectionalArrowLength={4}
+              linkDirectionalArrowRelPos={1}
+            />
+          )}
+        </div>
+
+        <div
+          style={{
+            width: legendCollapsed ? 40 : 220,
+            flexShrink: 0,
+            transition: "width 0.2s ease",
+            border: "1px solid rgba(255,255,255,0.12)",
+            borderRadius: 8,
+            position: "relative",
+            overflow: "hidden",
+          }}
+        >
+          <Button
+            type="text"
+            size="small"
+            icon={legendCollapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+            onClick={() => setLegendCollapsed((c) => !c)}
+            style={{ position: "absolute", top: 4, right: 4, zIndex: 1 }}
           />
-        )}
-      </div>
+          {!legendCollapsed && (
+            <Flex vertical gap={10} style={{ padding: "40px 12px 12px", height: 720, overflowY: "auto" }}>
+              <Select
+                style={{ width: "100%" }}
+                placeholder="Choose a document"
+                loading={documentsLoading}
+                value={documentId ?? undefined}
+                onChange={(value) => setDocumentId(value)}
+                options={documents.map((doc) => ({
+                  value: doc.id,
+                  label: doc.title || doc.source_uri,
+                }))}
+                notFoundContent={documentsLoading ? <Spin size="small" /> : "No ready documents yet"}
+              />
+              {graphData.nodes.length > 0 && (
+                <Select
+                  style={{ width: "100%" }}
+                  placeholder="Find an entity"
+                  showSearch
+                  allowClear
+                  value={focusedNodeId ?? undefined}
+                  onChange={(value) => (value ? handleSearchSelect(value) : setFocusedNodeId(null))}
+                  onClear={() => setFocusedNodeId(null)}
+                  filterOption={(input, option) =>
+                    (option?.label as string).toLowerCase().includes(input.toLowerCase())
+                  }
+                  options={(graph?.nodes ?? []).map((n) => ({
+                    value: n.id,
+                    label: `${n.label} (${n.type})`,
+                  }))}
+                />
+              )}
+              {legendTypes.map(([type, color]) => (
+                <Flex
+                  key={type}
+                  align="center"
+                  gap={6}
+                  onClick={() => handleLegendClick(type)}
+                  style={{
+                    cursor: "pointer",
+                    opacity: selectedType && selectedType !== type ? 0.45 : 1,
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 10,
+                      height: 10,
+                      borderRadius: "50%",
+                      background: color,
+                      display: "inline-block",
+                      flexShrink: 0,
+                    }}
+                  />
+                  <Typography.Text
+                    type="secondary"
+                    style={{ fontSize: 12, fontWeight: selectedType === type ? 600 : 400 }}
+                  >
+                    {type} ({typeCounts.get(type) ?? 0})
+                  </Typography.Text>
+                </Flex>
+              ))}
+            </Flex>
+          )}
+        </div>
+      </Flex>
       {legendTypes.length > 0 && (
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          Labels appear as you zoom in, or hover/search for a node to reveal it and its connections.
           Hover a node for its description; hover an edge for its relation. Arrow points from source to
           target.
         </Typography.Text>

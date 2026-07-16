@@ -6,6 +6,7 @@ import {
   Flex,
   Form,
   Input,
+  Modal,
   Popconfirm,
   Table,
   Tag,
@@ -40,7 +41,18 @@ export default function DocumentsTab() {
   const { documents, loading, uploading, error, upload, remove } = useDocumentUpload();
   const [fileList, setFileList] = useState<UploadFile[]>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [modalOpen, setModalOpen] = useState(false);
   const [form] = Form.useForm<UploadFormValues>();
+
+  function openModal() {
+    setModalOpen(true);
+  }
+
+  function closeModal() {
+    setModalOpen(false);
+    form.resetFields();
+    setFileList([]);
+  }
 
   async function handleUpload(values: UploadFormValues) {
     const file = fileList[0]?.originFileObj;
@@ -51,8 +63,7 @@ export default function DocumentsTab() {
     const document = await upload(file, values.title?.trim() || null);
     if (document) {
       message.success(`Queued "${document.title || document.source_uri}" for ingestion`);
-      form.resetFields();
-      setFileList([]);
+      closeModal();
     }
   }
 
@@ -118,27 +129,41 @@ export default function DocumentsTab() {
       </Typography.Paragraph>
       {error && <Alert type="error" message={error} showIcon />}
 
-      <Form<UploadFormValues> form={form} layout="inline" onFinish={handleUpload}>
-        <Form.Item name="title" style={{ minWidth: 260 }}>
-          <Input placeholder="Title (optional)" />
-        </Form.Item>
-        <Form.Item required style={{ marginBottom: 0 }}>
-          <Upload
-            fileList={fileList}
-            beforeUpload={() => false}
-            onChange={({ fileList: next }) => setFileList(next.slice(-1))}
-            maxCount={1}
-            accept={ACCEPTED_EXTENSIONS}
-          >
-            <Button icon={<UploadOutlined />}>Choose file</Button>
-          </Upload>
-        </Form.Item>
-        <Form.Item style={{ marginBottom: 0 }}>
-          <Button type="primary" htmlType="submit" loading={uploading}>
-            Upload &amp; ingest
-          </Button>
-        </Form.Item>
-      </Form>
+      <Flex>
+        <Button type="primary" icon={<UploadOutlined />} onClick={openModal}>
+          Upload &amp; ingest
+        </Button>
+      </Flex>
+
+      <Modal
+        title="Upload &amp; ingest document"
+        open={modalOpen}
+        onCancel={closeModal}
+        footer={null}
+        destroyOnClose
+      >
+        <Form<UploadFormValues> form={form} layout="vertical" onFinish={handleUpload}>
+          <Form.Item name="title" label="Title">
+            <Input placeholder="Title (optional)" />
+          </Form.Item>
+          <Form.Item required label="File">
+            <Upload
+              fileList={fileList}
+              beforeUpload={() => false}
+              onChange={({ fileList: next }) => setFileList(next.slice(-1))}
+              maxCount={1}
+              accept={ACCEPTED_EXTENSIONS}
+            >
+              <Button icon={<UploadOutlined />}>Select file</Button>
+            </Upload>
+          </Form.Item>
+          <Form.Item style={{ marginBottom: 0, textAlign: "right" }}>
+            <Button type="primary" htmlType="submit" loading={uploading}>
+              Process
+            </Button>
+          </Form.Item>
+        </Form>
+      </Modal>
 
       <Table<DocumentResponse>
         rowKey="id"
