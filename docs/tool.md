@@ -1,57 +1,58 @@
-# 2-layer Tool Routing — giải thích bằng ví dụ
+# 2-layer Tool Routing — explained by example
 
-> Cập nhật: **không còn allowlist theo task nữa.** Trước đây mỗi task
-> (chat/hint/solution) phải liệt kê domain nào được dùng trong
-> `TutorSettings.task_tools` (7 dòng `DomainToolName.MATH`, `TEXT`, ...).
-> Vì Layer 1a đã tự tìm domain bằng vector rồi, danh sách đó chỉ gây "loạn"
-> khi số domain tăng lên (100 domain thì phải liệt kê 100 dòng). Giờ mọi
-> task luôn tìm kiếm trên **toàn bộ** catalog `ai_tool_domains` — không giới
-> hạn. `task_tools` chỉ còn là 1 "cửa thoát" hẹp: nếu bạn set nó thành 1
-> danh sách raw tool name cụ thể, request đó **bỏ qua routing hoàn toàn**
-> và bind đúng những tool đó (dùng cho test offline, hoặc khi muốn ép cứng
-> tool mà không cần tốn 1 round trip routing).
+> There is no per-task allowlist. Every chat call searches the **entire**
+> `ToolDomain` taxonomy — currently just `BUSINESS_DATA` — rather than a
+> task first being granted a fixed set of domains. `task_tools` is a narrow
+> escape hatch: set it to an explicit list of raw tool names and that call
+> **skips routing entirely** and binds exactly those tools (used by the
+> offline test suite, or to pin a tool without paying for a routing round
+> trip). `search_documents` — the core RAG capability — is bound
+> unconditionally on every call and has no `ToolDomain` of its own; it never
+> goes through routing at all.
 
-## 0. Vấn đề cần giải quyết
+## 0. What this solves
 
-Có ~7 domain (`math`, `text`, `measurement`, `quant`, `datetime`, `physics`,
-`chemistry`), mỗi domain ~7-10 raw tool. Router cần đoán đúng domain trước
-khi bind raw tool cho LLM chính, để prompt không phải mang theo schema của
-tất cả tool.
+Beyond the always-bound `search_documents` (hybrid retrieval over ingested
+documents), the backend can expose curated, read-only lookups over
+business data (`tools/business_data/`, `query_business_data`) and future
+domains like it. The router's job is to decide, per query, whether one of
+those domains applies *before* binding its tools to the main LLM call — so
+the prompt doesn't have to carry every domain's tool schemas on every turn.
 
 ```
-Router (Layer 1a: vector, KHÔNG giới hạn domain nào) --> ứng viên
+Router (Layer 1a: vector, over the WHOLE ToolDomain taxonomy) --> candidates
                                                             │
                                                             ▼
-                                (Layer 1b: LLM xác nhận trong số ứng viên) --> domain đã chốt
+                                (Layer 1b: LLM confirms one of the candidates) --> confirmed domain
                                                                                     │
                                                                                     ▼
-                                                          Layer 2 (vector trong domain đó) --> raw tools
+                                                          Layer 2 (vector search within that domain) --> raw tools
                                                                                     │
                                                                                     ▼
-                                                          LLM chính bind thẳng raw tools + escalation
+                                                          Main LLM binds raw tools directly + search_documents
 ```
 
-## 1. Sơ đồ tổng quan
+## 1. Overview diagram
 
 ```mermaid
 flowchart TD
-    Q["User query: 'căn bậc hai của 144 là bao nhiêu?'"] --> B{task_tools có raw tool name\nnào được set cho task này không?}
-    B -- "có (override tường minh)" --> R0["resolve_tools(raw_tool_names) + escalation\n— BỎ QUA routing hoàn toàn"]
-    B -- "không (mặc định — mọi task)" --> C["LAYER 1a: embed(query) rồi\nquery SQL bảng ai_tool_domains\n(KHÔNG lọc theo domain nào cả)\nORDER BY cosine similarity\nLIMIT domain_retrieval_limit"]
+    Q["User query: 'what was Q3 revenue by region?'"] --> B{task_tools has raw tool names\nfor this call?}
+    B -- "yes (explicit override)" --> R0["resolve_tools(raw_tool_names) + search_documents\n— SKIPS routing entirely"]
+    B -- "no (default — every call)" --> C["LAYER 1a: embed(query), query\nai_tool_domains (no domain filter)\nORDER BY cosine similarity\nLIMIT domain_retrieval_limit"]
 
-    C --> D{Có ứng viên nào không?}
-    D -- "không (catalog rỗng/lỗi DB/embedding)" --> NOTFOUND["'Domain not found':\nbind CHỈ escalation_tools_agent\n+ tiêm CATEGORY_NOT_SUPPORTED_NOTICE\nvào context của model"]
-    D -- "có, vd ['math', 'physics']" --> E["LAYER 1b: RouterModule (LLM, structured output)\nchỉ chọn trong số ỨNG VIÊN đã thu hẹp"]
+    C --> D{Any candidates?}
+    D -- "no (empty/unsynced catalog, DB/embedding error)" --> NOTFOUND["'Domain not found':\nbind ONLY search_documents\n+ inject CATEGORY_NOT_SUPPORTED_NOTICE\ninto the model's context"]
+    D -- "yes, e.g. ['business_data']" --> E["LAYER 1b: RouterModule (LLM, structured output)\npicks only among the narrowed candidates"]
 
-    E --> F{"domain_id hợp lệ?\n+ confidence >= threshold?"}
-    F -- "null / hallucinate / confidence thấp / lỗi gateway" --> NOTFOUND
-    F -- "OK, vd domain = MATH" --> G["LAYER 2: embed(query) lại, rồi\nquery SQL bảng ai_tools\nWHERE domain_id='math'\nORDER BY cosine similarity\nLIMIT tool_retrieval_limit"]
+    E --> F{"domain_id valid?\n+ confidence >= threshold?"}
+    F -- "null / hallucinated / low confidence / gateway error" --> NOTFOUND
+    F -- "OK, e.g. domain = BUSINESS_DATA" --> G["LAYER 2: embed(query) again, query\nai_tools WHERE domain_id='business_data'\nORDER BY cosine similarity\nLIMIT tool_retrieval_limit"]
 
-    G --> H{Trả về tên tool nào không?}
-    H -- "không (lỗi DB/embedding, catalog rỗng)" --> ESCONLY["'Layer 2 miss':\nbind CHỈ escalation_tools_agent\n(không notice — escalation tự là tín hiệu)"]
-    H -- "có, vd ['calculate', 'solve_equation']" --> I[resolve_tools + escalation]
+    G --> H{Any tool names returned?}
+    H -- "no (DB/embedding error, empty catalog)" --> ESCONLY["'Layer 2 miss':\nbind ONLY search_documents\n(no notice — its presence is the signal)"]
+    H -- "yes, e.g. ['query_business_data']" --> I[resolve_tools + search_documents]
 
-    NOTFOUND --> Z["LLM chính bind trực tiếp, gọi tool ngay\n— KHÔNG có sub-agent nào ở bất kỳ nhánh nào"]
+    NOTFOUND --> Z["Main LLM binds directly, calls a tool if it wants\n— no sub-agent on any branch"]
     ESCONLY --> Z
     I --> Z
     R0 --> Z
@@ -65,115 +66,140 @@ flowchart TD
     style R0 fill:#345,stroke:#06a
 ```
 
-Điểm khác biệt lớn nhất so với trước: **bước "task này được cấp domain
-nào?" đã biến mất.** Chỉ còn 1 câu hỏi duy nhất ở đầu: "request này có bị
-ép cứng raw tool name không?" — nếu không, luôn tìm trên toàn bộ catalog.
+There's only one branch point at the top: "is this call pinned to explicit
+raw tool names?" If not, it always routes over the full catalog — there is
+no "which domains is this task allowed to use" step.
 
-## 2. Đi từng bước với ví dụ cụ thể
+## 2. Walking through a concrete example
 
-Câu hỏi: **"1 người đi 60km trong 2 giờ, vận tốc trung bình là bao nhiêu?"**
-Task: `chat` — với cấu hình mặc định (`task_tools` rỗng), nên **không có
-override nào cả**.
+Query: **"What was our Q3 revenue broken down by region?"**
+Task: `chat` — with the default config (`task_tools` empty), so **no
+override applies**.
 
-### Bước 1 — Có override raw tool name không?
+### Step 1 — Is there a raw-tool-name override?
 
 ```python
 # ToolRouter.select_tools(*, query, raw_tool_names=None)
-if raw_tool_names:  # task_tools[CHAT] mặc định là [] -> falsy
-    return ToolSelection(tools=[*resolve_tools(raw_tool_names), escalation])
-# -> rơi xuống, luôn routing full-catalog
+if raw_tool_names:  # RagSettings.task_tools[CHAT] defaults to [] -> falsy
+    return ToolSelection(tools=[*resolve_tools(raw_tool_names), search_documents])
+# -> falls through to full-catalog routing
 ```
 
-Override này chỉ dùng khi bạn tự set (vd trong test, hoặc
-`TASK_TOOLS='{"chat": ["calculate"]}'`) — không phải hành vi mặc định.
+This override only fires when explicitly set (tests, or a
+`TASK_TOOLS='{"chat": ["query_business_data"]}'`-style config) — not the
+default behavior.
 
-### Bước 2 — Layer 1a: vector search trên TOÀN BỘ `ai_tool_domains`
+### Step 2 — Layer 1a: vector search over the whole `ai_tool_domains` table
 
 ```python
-embedding = await embed_text("1 người đi 60km trong 2 giờ...")
+embedding = await embed_text("What was our Q3 revenue broken down by region?")
 # SELECT domain_id FROM ai_tool_domains
 # ORDER BY embedding <=> :query_embedding
-# LIMIT domain_retrieval_limit   -- mặc định 3, KHÔNG có WHERE domain_id IN (...)
+# LIMIT domain_retrieval_limit   -- default 3, no WHERE domain_id IN (...)
 ```
 
-Kết quả: `["math", "measurement"]` (ví dụ) — ứng viên, chưa phải quyết định
-cuối. Catalog rỗng/chưa sync/lỗi DB/embedding → trả về `[]` → nhảy thẳng
-tới nhánh "domain not found" (bước 4a), không gọi `RouterModule`.
+Result: `["business_data"]` — a candidate list, not yet a decision. An
+empty/unsynced/errored catalog returns `[]` and jumps straight to the
+"domain not found" branch (step 4a) without calling `RouterModule`.
 
-### Bước 3 — Layer 1b: `RouterModule` xác nhận (structured output)
+### Step 3 — Layer 1b: `RouterModule` confirms (structured output)
 
 ```json
-{"reasoning": "Đây là bài toán vận tốc...", "domain_id": "math", "confidence": 0.9}
+{"reasoning": "This asks for a revenue figure from business data...", "domain_id": "business_data", "confidence": 0.92}
 ```
 
-`confidence >= router_confidence_threshold` (mặc định 0.6) và `domain_id`
-nằm trong ứng viên đã gửi → domain được xác nhận. Nếu không → nhánh "domain
-not found".
+`confidence >= router_confidence_threshold` (default 0.6) and `domain_id`
+is one of the candidates sent → domain confirmed. Otherwise → "domain not
+found".
 
-### Bước 4a — "Domain not found" → escalation + notice
+### Step 4a — "Domain not found" → search_documents-only + notice
 
 ```python
-return ToolSelection(tools=[escalation_tools_agent], notice=CATEGORY_NOT_SUPPORTED_NOTICE)
+return ToolSelection(tools=[search_documents_tool], notice=CATEGORY_NOT_SUPPORTED_NOTICE)
 ```
 
-`notice` được tiêm làm 1 `SystemMessage` vào context của model — model tự
-quyết định dùng escalation hay trả lời trực tiếp.
+`notice` is injected as a `SystemMessage` into the model's context — the
+model decides whether to use `search_documents` or answer directly.
 
-### Bước 4b — Domain xác nhận → Layer 2
+### Step 4b — Domain confirmed → Layer 2
 
 ```python
-# SELECT name FROM ai_tools WHERE domain_id = 'math'
+# SELECT name FROM ai_tools WHERE domain_id = 'business_data'
 # ORDER BY embedding <=> :query_embedding LIMIT tool_retrieval_limit
 ```
 
-Có tool → `[calculate, solve_equation, escalation]`. Không có tool (catalog
-rỗng/lỗi) → chỉ `[escalation]`, không notice.
+Tools found → `[query_business_data, search_documents]`. None found
+(empty/errored catalog) → just `[search_documents]`, no notice.
 
-## 3. Vì sao cần đồng bộ 2 catalog (`just sync-tools`)
+## 3. Why two catalogs need syncing (`just sync-tools`)
 
 ```mermaid
 flowchart LR
-    CodeG["Code: TOOL_DOMAIN_DESCRIPTIONS\n(taxonomy — mô tả từng ToolDomain)"] -- "just sync-tools" --> SyncG["embed(description)\nupsert vào ai_tool_domains"]
-    CodeT["Code: RAW_TOOLS_BY_DOMAIN\n(các @tool trong tools.py)"] -- "just sync-tools" --> SyncT["embed(name+description)\nupsert vào ai_tools"]
-    SyncG --> DBG[("Postgres: ai_tool_domains\n(domain_id, description, embedding)")]
-    SyncT --> DBT[("Postgres: ai_tools\n(name, domain_id, description, embedding)")]
-    DBG -- "Layer 1a (không giới hạn)" --> RouterA["ToolRouter._retrieve_domain_candidates()"]
+    CodeG["Code: TOOL_DOMAIN_DESCRIPTIONS\n(taxonomy — description per ToolDomain)"] -- "just sync-tools" --> SyncG["embed(description)\nupsert into ai_tool_domains"]
+    CodeT["Code: RAW_TOOLS_BY_DOMAIN\n(the @tools in each domain's tools.py)"] -- "just sync-tools" --> SyncT["embed(name+description)\nupsert into ai_tools"]
+    SyncG --> DBG[("Postgres: ai_tool_domains\n(domain_id, description, embedding, enabled)")]
+    SyncT --> DBT[("Postgres: ai_tools\n(name, domain_id, description, embedding, enabled)")]
+    DBG -- "Layer 1a (no domain filter, enabled only)" --> RouterA["ToolRouter._retrieve_domain_candidates()"]
     DBT -- "Layer 2" --> RouterB["ToolRouter._retrieve()"]
-    RouterA --> RouterModule["RouterModule xác nhận (Layer 1b)"]
+    RouterA --> RouterModule["RouterModule confirms (Layer 1b)"]
     RouterModule --> RouterB
-    RouterB -- "tên tool" --> Registry["TOOL_REGISTRY\n(map tên -> callable Python)"]
-    Registry --> LLM["LLM chính gọi tool thật"]
+    RouterB -- "tool name" --> Registry["TOOL_REGISTRY\n(name -> callable Python tool)"]
+    Registry --> LLM["Main LLM calls the real tool"]
 ```
 
-Thêm domain mới giờ **không cần sửa `task_tools` của bất kỳ task nào** —
-chỉ cần: (1) thêm package + `ToolDomain` + `_CATALOG_DOMAINS` entry trong
-code, (2) chạy `just sync-tools`. Domain đó lập tức được mọi task (chat,
-hint, solution) tự động có thể route tới.
+Adding a new domain never requires editing any task's `task_tools` — just:
+(1) new package + `ToolDomain` member + `tools/__init__.py`'s
+`_CATALOG_DOMAINS` entry in code, (2) run `just sync-tools`. That domain is
+immediately routable by every call that uses the router (currently, chat is
+the only such call).
 
-## 4. Bảng tóm tắt kết quả ở mọi nhánh
+`AiTool`/`AiToolDomain` rows also carry an admin-owned `enabled` flag
+(`PATCH /admin/tools/{name}` / `/admin/tool-domains/{domain_id}`) — a
+production kill switch independent of code/deploy state. Both Layer 1a and
+Layer 2 filter disabled rows out at the SQL `WHERE` before ranking, and
+`sync_tool_catalog` never touches this field, so a re-sync can't silently
+re-enable something an admin turned off.
 
-| Điều kiện | Kết quả bind cho LLM chính | Notice? |
+## 4. Outcome summary across every branch
+
+| Condition | Tools bound to the main LLM | Notice? |
 |---|---|---|
-| `task_tools` của task này có set raw tool name (override) | Đúng raw tool đó + escalation, **bỏ qua routing** | Không |
-| Layer 1a: catalog rỗng/chưa sync/lỗi DB/embedding | Chỉ `escalation_tools_agent` | **Có** — "category not supported" |
-| Layer 1b: `domain_id = null` / id lạ / confidence thấp / lỗi gateway | Chỉ `escalation_tools_agent` | **Có** |
-| Layer 1b xác nhận 1 domain, Layer 2 trả về tên tool | Raw tools đã thu hẹp + escalation | Không |
-| Layer 1b xác nhận 1 domain, nhưng Layer 2 rỗng/lỗi | Chỉ `escalation_tools_agent` | Không |
+| `task_tools` for this call has explicit raw tool names (override) | Exactly those tools + `search_documents`, **routing skipped** | No |
+| Layer 1a: empty/unsynced catalog, DB/embedding error | Only `search_documents` | **Yes** — "category not supported" |
+| Layer 1b: `domain_id = null` / unknown id / low confidence / gateway error | Only `search_documents` | **Yes** |
+| Layer 1b confirms a domain, Layer 2 returns tool names | Narrowed raw tools + `search_documents` | No |
+| Layer 1b confirms a domain, but Layer 2 is empty/errored | Only `search_documents` | No |
 
-`escalation_tools_agent` **luôn có mặt** trong mọi hàng trên. Không còn khái
-niệm "domain nào task này được cấp" nữa — mọi task luôn tìm trên toàn bộ
-`ToolDomain` taxonomy, trừ khi override tường minh bằng raw tool name.
+`search_documents` is present in **every** row above — it is bound
+unconditionally, regardless of routing outcome. There's no "which domains
+is this task granted" concept anymore: every call routes over the whole
+`ToolDomain` taxonomy, unless explicitly overridden by raw tool names.
 
-## 5. Test suite: vì sao cần 1 fixture autouse
+On a confident domain match (`ToolSelection.domain_matched`), `chat_reply`
+additionally nudges the round-0 call with `tool_choice="required"` (honored
+by OpenAI-wire/Anthropic providers, silently ignored by Ollama) and emits a
+deterministic `tool_compliance` score — but doesn't force a tool call in
+code if the model still skips it; a query with no relevant tool/document
+match just gets an honest answer (or refusal).
 
-`tests/conftest.py` có 1 fixture `autouse=True` stub `embed_text` trả về
-`None` mặc định cho **mọi** test — nếu không, test nào không set override
-raw tool name sẽ kích hoạt Layer 1a/1b/2 thật, load model
-sentence-transformers thật và mở kết nối Postgres thật (vi phạm nguyên tắc
-test offline của dự án). Cả `ToolDomainCatalogStore.retrieve` lẫn
-`ToolCatalogStore.retrieve` đều return `[]` ngay khi `embedding is None`,
-trước khi chạm tới session/query — nên chỉ cần stub đúng 1 hàm này là đủ để
-mọi test rơi vào nhánh "domain not found" (escalation-only) một cách xác
-định, không cần I/O thật. Test nào muốn kiểm tra routing thật
-(`tests/test_tool_router.py`) tự monkeypatch `embed_text` lại với vector
-thật, đè lên fixture mặc định.
+The *infrastructure* half of the two degraded branches above (embedding/DB
+error, or Layer 1b's model chain exhausted) also emits a `router_degraded`
+OTel score (`CATEGORICAL`, the cause as its value) so a silent routing
+collapse shows up on a dashboard instead of only appearing as a missing
+`tool_compliance` score. A correct "no domain fits" verdict does not emit
+it.
+
+## 5. Test suite: why one autouse fixture is enough
+
+`tests/conftest.py` has an `autouse=True` fixture that stubs `embed_text` to
+return `None` by default for **every** test — otherwise any test that
+doesn't set a raw-tool-name override would trigger real Layer 1a/1b/2
+routing: loading a real sentence-transformers model and opening a real
+Postgres connection (violating this project's offline-test rule). Both
+`ToolDomainCatalogStore.retrieve` and `ToolCatalogStore.retrieve` return
+`[]` as soon as `embedding is None`, before touching the session/query — so
+stubbing this one function is enough to put every test deterministically on
+the "domain not found" (search_documents-only) branch, no real I/O needed.
+Tests that want real routing behavior (`tests/test_tool_router.py`)
+monkeypatch `embed_text` back to a real vector, overriding the default
+fixture.
