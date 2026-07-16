@@ -21,6 +21,7 @@ from api.schemas import (
     GraphNode,
     IngestionJobResponse,
     KnowledgeGraphResponse,
+    RenameDocumentRequest,
 )
 from api.service import object_key_from_path
 from auth import get_current_admin, get_current_user
@@ -168,6 +169,20 @@ async def list_documents(
     return DocumentPage(
         items=[_document_response(row) for row in rows], has_more=has_more, total=total
     )
+
+
+@router.patch("/documents/{document_id}", status_code=204)
+async def rename_document(
+    document_id: str,
+    body: RenameDocumentRequest,
+    current_user: User = Depends(get_current_admin),
+    document_store: DocumentStore = Depends(get_document_store_dep),
+) -> None:
+    """Admin-only, same reasoning as `delete_document` — `Document` carries
+    no owner to check against."""
+    document = await document_store.rename(document_id, body.title)
+    if document is None:
+        raise HTTPException(status_code=404, detail=f"Document {document_id!r} not found")
 
 
 @router.delete("/documents/{document_id}", status_code=204)

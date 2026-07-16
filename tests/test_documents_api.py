@@ -101,3 +101,34 @@ async def test_delete_document_requires_admin(
 async def test_delete_document_404_for_unknown_id(client, admin_headers):
     response = await client.delete("/documents/does-not-exist", headers=admin_headers)
     assert response.status_code == 404
+
+
+async def test_rename_document(client, admin_headers, db_session_factory, fake_object_store):
+    document_id = await _seed_document_with_children(db_session_factory, fake_object_store)
+
+    response = await client.patch(
+        f"/documents/{document_id}", json={"title": "Updated title"}, headers=admin_headers
+    )
+    assert response.status_code == 204
+
+    async with db_session_factory() as session:
+        document = await session.get(Document, document_id)
+        assert document.title == "Updated title"
+
+
+async def test_rename_document_requires_admin(
+    client, auth_headers, db_session_factory, fake_object_store
+):
+    document_id = await _seed_document_with_children(db_session_factory, fake_object_store)
+
+    response = await client.patch(
+        f"/documents/{document_id}", json={"title": "Updated title"}, headers=auth_headers
+    )
+    assert response.status_code == 403
+
+
+async def test_rename_document_404_for_unknown_id(client, admin_headers):
+    response = await client.patch(
+        "/documents/does-not-exist", json={"title": "New title"}, headers=admin_headers
+    )
+    assert response.status_code == 404

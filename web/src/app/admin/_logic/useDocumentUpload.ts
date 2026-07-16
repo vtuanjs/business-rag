@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getJSON, postJSON, sendNoContent, uploadFile } from "../../../lib/api";
+import { getJSON, patchNoContent, postJSON, sendNoContent, uploadFile } from "../../../lib/api";
 import type { DocumentPage, DocumentResponse } from "../../../lib/types";
 
 const DOCUMENT_LIST_LIMIT = 20;
@@ -79,5 +79,10 @@ export function useDocumentUpload() {
     await refresh();
   }
 
-  return { documents, loading, uploading, error, upload, remove, refresh };
+  async function rename(documentId: string, title: string) {
+    await patchNoContent(`/documents/${encodeURIComponent(documentId)}`, { title });
+    await refresh();
+  }
+
+  return { documents, loading, uploading, error, upload, remove, rename, refresh };
 }

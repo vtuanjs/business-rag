@@ -503,6 +503,8 @@ class DocumentStore(Protocol):
         self, document_id: str, *, status: str, page_count: int | None = None
     ) -> Document | None: ...
 
+    async def rename(self, document_id: str, title: str) -> Document | None: ...
+
     async def prune_missing(self, keep_source_uris: Sequence[str]) -> int:
         """Delete document rows (and their chunks/figures, cascade) whose
         `source_uri` is not in `keep_source_uris`. Returns the number of

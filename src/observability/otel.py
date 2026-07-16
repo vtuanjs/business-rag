@@ -77,6 +77,14 @@ def _enabled() -> bool:
     return bool(os.environ.get(_ENV_FLAG))
 
 
+def tracing_enabled() -> bool:
+    """Public keyless-is-free check for callers that would otherwise do
+    non-trivial work (e.g. an extra DB lookup) purely to build trace
+    metadata — skip that work entirely rather than build it and have
+    `update_current_span`/`update_current_observation` silently drop it."""
+    return _enabled()
+
+
 def _sample_rate() -> float:
     """Fraction of sessions to capture, in `[0.0, 1.0]`. Unset or unparsable
     defaults to `1.0` (capture everything) — same fail-open stance as every

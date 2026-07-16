@@ -253,6 +253,16 @@ async def get_chunk_store() -> AsyncIterator[ChunkStore]:
 
 
 @asynccontextmanager
+async def get_document_store() -> AsyncIterator[DocumentStore]:
+    """`DocumentStore` for the `search_documents` tool's retrieval tracing —
+    same own-session reasoning as `get_chunk_store`: it looks up the
+    documents behind a search's retrieved chunks (for trace metadata) from
+    deep in a tool-execution path with no ambient request-scoped session."""
+    async with new_session_factory()() as session:
+        yield PostgresDocumentStore(session)
+
+
+@asynccontextmanager
 async def get_session_store() -> AsyncIterator[SessionStore]:
     """`SessionStore` for the OTel Postgres exporter — same own-session
     reasoning as `get_chunk_store`: the exporter writes spans from a

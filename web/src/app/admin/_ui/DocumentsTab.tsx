@@ -38,9 +38,10 @@ interface UploadFormValues {
 // The table lists every document via `GET /documents` and polls while any
 // row is still PENDING/PROCESSING — see useDocumentUpload.
 export default function DocumentsTab() {
-  const { documents, loading, uploading, error, upload, remove } = useDocumentUpload();
+  const { documents, loading, uploading, error, upload, remove, rename } = useDocumentUpload();
   const [fileList, setFileList] = useState<UploadFile[]>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [form] = Form.useForm<UploadFormValues>();
 
@@ -67,6 +68,19 @@ export default function DocumentsTab() {
     }
   }
 
+  async function handleRename(document: DocumentResponse, title: string) {
+    const trimmed = title.trim();
+    if (!trimmed || trimmed === document.title) return;
+    setRenamingId(document.id);
+    try {
+      await rename(document.id, trimmed);
+    } catch (err) {
+      message.error(String((err as Error).message || err));
+    } finally {
+      setRenamingId(null);
+    }
+  }
+
   async function handleDelete(document: DocumentResponse) {
     setDeletingId(document.id);
     try {
@@ -80,7 +94,20 @@ export default function DocumentsTab() {
   }
 
   const columns: ColumnsType<DocumentResponse> = [
-    { title: "Title", dataIndex: "title", render: (value: string | null) => value || "—" },
+    {
+      title: "Title",
+      dataIndex: "title",
+      render: (value: string | null, document) => (
+        <Typography.Text
+          editable={{
+            onChange: (next) => handleRename(document, next),
+            triggerType: renamingId === document.id ? [] : ["text", "icon"],
+          }}
+        >
+          {value || document.source_uri}
+        </Typography.Text>
+      ),
+    },
     { title: "Source", dataIndex: "source_uri", ellipsis: true },
     { title: "Mime", dataIndex: "mime", width: 220, render: (value: string | null) => value || "—" },
     {

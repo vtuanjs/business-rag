@@ -890,6 +890,17 @@ class PostgresDocumentStore:
         await self._session.refresh(document)
         return document
 
+    async def rename(self, document_id: str, title: str) -> Document | None:
+        document = await self._session.get(Document, document_id)
+        if document is None:
+            return None
+        document.title = title
+        document.updated_at = naive_utcnow()
+        self._session.add(document)
+        await self._session.commit()
+        await self._session.refresh(document)
+        return document
+
     async def prune_missing(self, keep_source_uris: Sequence[str]) -> int:
         keep = set(keep_source_uris)
         result = await self._session.exec(select(Document))

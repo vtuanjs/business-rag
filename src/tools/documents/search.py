@@ -6,17 +6,23 @@ was built.
 """
 
 import asyncio
+import json
 
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
-from observability.otel import observe
+from observability.otel import (
+    observe,
+    tracing_enabled,
+    update_current_observation,
+    update_current_span,
+)
 from pkg.utils import wrap_untrusted_data
 from retrieval.dense import dense_search
-from retrieval.fuse import reciprocal_rank_fusion
+from retrieval.fuse import FusedResult, reciprocal_rank_fusion
 from retrieval.rerank import get_reranker
 from storages.postgres.models import SpanKind
-from storages.providers import get_chunk_store
+from storages.providers import get_chunk_store, get_document_store
 
 _NAME = "search_documents"
 _DESCRIPTION = (
@@ -34,22 +40,68 @@ class _SearchQuery(BaseModel):
     query: str = Field(description="A natural-language search query over the knowledge base.")
 
 
-def _format_results(results) -> str:
+async def _document_titles(reranked: list[FusedResult]) -> dict[str, str]:
+    """Titles for the documents behind `reranked`'s chunks — looked up once
+    so both the model-facing citation text and the trace metadata can name
+    the source document, not just its page/section."""
+    document_ids = {r.chunk.document_id for r in reranked}
+    if not document_ids:
+        return {}
+    async with get_document_store() as document_store:
+        documents = await asyncio.gather(*(document_store.get(doc_id) for doc_id in document_ids))
+    return {doc.id: doc.title for doc in documents if doc is not None and doc.title}
+
+
+def _format_results(results: list[FusedResult], titles: dict[str, str]) -> str:
     if not results:
         return "No relevant documents found."
     lines = []
     for i, fused in enumerate(results, start=1):
         chunk = fused.chunk
+        title = titles.get(chunk.document_id, "")
         location = f"p.{chunk.page_no}" if chunk.page_no is not None else ""
         section = chunk.section_path or ""
         figure = f" (figure: {chunk.figure_key})" if chunk.figure_key else ""
-        header = ", ".join(part for part in (location, section) if part)
+        header = ", ".join(part for part in (title, location, section) if part)
         lines.append(f"[{i}] {header}{figure}\n{chunk.text}")
     return "\n\n".join(lines)
 
 
+def _trace_metadata(
+    dense_count: int,
+    sparse_count: int,
+    fused_count: int,
+    reranked: list[FusedResult],
+    titles: dict[str, str],
+) -> dict[str, str]:
+    """Per-result document/chunk provenance for the retrieval span
+    (`update_current_span`) — this is what makes a retrieval trace
+    answerable ("which document/chunk did this reply ground on?") instead of
+    just showing that a search happened."""
+    results = [
+        {
+            "document_id": r.chunk.document_id,
+            "document_title": titles.get(r.chunk.document_id),
+            "chunk_id": r.chunk.id,
+            "page_no": r.chunk.page_no,
+            "section_path": r.chunk.section_path,
+            "figure_key": r.chunk.figure_key,
+            "score": round(r.rrf_score, 4),
+        }
+        for r in reranked
+    ]
+    return {
+        "dense_count": str(dense_count),
+        "sparse_count": str(sparse_count),
+        "fused_count": str(fused_count),
+        "result_count": str(len(results)),
+        "results": json.dumps(results),
+    }
+
+
 @observe(name="search_documents", kind=SpanKind.RETRIEVAL)
 async def _search(query: str) -> str:
+    update_current_observation(input=query)
     try:
         async with get_chunk_store() as chunk_store:
             dense_results, sparse_results = await asyncio.gather(
@@ -63,7 +115,19 @@ async def _search(query: str) -> str:
             sparse_results = []
         fused = reciprocal_rank_fusion(dense_results, sparse_results)
         reranked = get_reranker().rerank(query, fused, top_k=_RERANK_TOP_K)
-        return wrap_untrusted_data(_format_results(reranked))
+        try:
+            titles = await _document_titles(reranked)
+        except Exception:  # noqa: BLE001 — a title lookup failure must not sink the search
+            titles = {}
+        if tracing_enabled():
+            update_current_span(
+                metadata=_trace_metadata(
+                    len(dense_results), len(sparse_results), len(fused), reranked, titles
+                )
+            )
+        formatted = _format_results(reranked, titles)
+        update_current_observation(output=formatted)
+        return wrap_untrusted_data(formatted)
     except Exception:  # noqa: BLE001 — the tool must never raise into the model loop
         return "Search is temporarily unavailable."
 

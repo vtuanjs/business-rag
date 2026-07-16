@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 # actually prevent an oversized/abusive payload from reaching a model call.
 MAX_CHAT_MESSAGE_LENGTH = 8000
 MAX_THREAD_TITLE_LENGTH = 200
+MAX_DOCUMENT_TITLE_LENGTH = 200
 
 
 class ChatRequest(BaseModel):
@@ -60,6 +61,10 @@ class DocumentRequest(BaseModel):
     source_uri: str = Field(min_length=1)
     title: str | None = None
     collection_id: str | None = None
+
+
+class RenameDocumentRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=MAX_DOCUMENT_TITLE_LENGTH)
 
 
 class DocumentResponse(BaseModel):
