@@ -167,11 +167,12 @@
         },
         {
           "topic": "query rewriting & HyDE",
-          "status": "missing",
-          "action": "implement_now",
-          "evidence": "tools/documents/search.py passes the raw user query string directly into both dense_search and sparse_search with no rewrite/contextualization/HyDE step anywhere in the codebase.",
-          "gap": "Chat is already conversational (multi-turn, with rolling-summary memory) — per this checklist's own decision framework, query contextualization 'is mandatory the day conversational RAG ships,' and it has. A follow-up question like 'what about last year?' embeds/searches with no reference to what 'that' refers to, degrading retrieval on any multi-turn thread.",
-          "reason": "Not implemented this session — it's a genuine new capability (new Module + TaskType, a tool-loop wiring change to search_documents's single-string signature) that deserves the add-capability workflow and its own tests/review, not a same-session bolt-on alongside three other unrelated fixes. Flagged here as the top implement_now candidate for the next work session."
+          "status": "partial",
+          "action": "delay",
+          "completed": "2026-07-16",
+          "evidence": "No dedicated rewrite module/pipeline stage — instead, the model itself resolves conversational references when it authors the search_documents tool call, since it already sees full history (recent turns + rolling summary) at call time. tools/documents/search.py's _SearchQuery.query field description and data/prompts/chat.yaml now explicitly instruct this ('resolve pronouns and references... the tool only ever sees the query string you pass, not the rest of the conversation'), plus an explicit instruction to skip the tool entirely for chit-chat/greetings unrelated to the knowledge base — previously neither was stated, leaving both to chance.",
+          "gap": "This is a prompt-engineering fix, not a deterministic one — a weak fallback model (e.g. the free last-resort chain link) may still not resolve a reference correctly, unlike a dedicated rewrite module that would guarantee it via a separate structured-output call. No live eval run against real models has confirmed the prompt change actually improves multi-turn retrieval (EvalCase has no multi-turn/prior-history field to author a regression case against — `_state_for` builds RagState from a single `question` string only), and this repo's sandbox has no provider keys/DB to run one. A true HyDE-style pipeline stage (a dedicated Module + TaskType producing a rewritten query the tool call is seeded with, rather than trusting the model's own tool-call authoring) remains a further, heavier option if this proves insufficient.",
+          "reason": "Chosen over a new Module + TaskType because a tool-calling model already has the conversation in context when it writes the tool's arguments — the missing piece was instruction, not machinery. Cheaper and more consistent with this codebase's existing pattern (search_documents's tool-call decision is already entirely model-judgment-driven, with no separate classifier). Verify with `just eval` against a real model (or manual multi-turn testing) and promote to a dedicated rewrite module if a weak-model failure mode shows up in practice; extending EvalCase with multi-turn support would be the natural way to pin a regression test to this behavior."
         },
         {
           "topic": "metadata filtering (tenant/ACL)",
@@ -565,17 +566,17 @@
       "total_items": 73,
       "by_status": {
         "have": 40,
-        "partial": 15,
-        "missing": 13,
+        "partial": 16,
+        "missing": 12,
         "knowledge": 5
       },
       "by_action": {
         "done": 41,
-        "implement_now": 2,
-        "delay": 22,
+        "implement_now": 1,
+        "delay": 23,
         "not_applicable": 8
       },
-      "refreshed": "2026-07-16: full rewrite from ai_tutor-era content to current business-rag architecture (see refresh_note). Three implement_now gaps found and fixed same session: token budgeting (task_max_tokens for judge/router/contextualize/caption/entity_extraction), an output-side PII guardrail pass (round-0 reply path), and a missing embedding-model/vector-store ADR (0012)."
+      "refreshed": "2026-07-16: full rewrite from ai_tutor-era content to current business-rag architecture (see refresh_note). Four gaps found and fixed same session: token budgeting (task_max_tokens for judge/router/contextualize/caption/entity_extraction), an output-side PII guardrail pass (round-0 reply path), a missing embedding-model/vector-store ADR (0012), and query contextualization (prompt/tool-description fix instructing the model to resolve conversational references and skip search_documents for chit-chat, rather than a new rewrite module)."
     },
     "strengths": [
       "Gateway resilience (per-model circuit breaker, bounded retry, cross-provider fallback chains, keyless-provider skip) and config-driven model routing (Settings.model_chains, RagSettings.task_weights) are genuinely done and tested — no model/provider name ever appears in a business-domain file.",
@@ -584,17 +585,19 @@
       "Guardrails now cover both directions: PII redaction + prompt-injection heuristics on input (pre-existing), PII redaction on the one fully-buffered output path (added this session) — closing a gap the guardrails module had explicitly flagged as 'planned next' since before this pivot.",
       "Evaluation is a real, working system: golden-set runner + LLM-as-judge with documented bias mitigations, code + judge criteria covering tool-call accuracy/citation presence/hallucination/injection-resistance, a failure taxonomy, and CI gating (post-merge/nightly, by design not PR-blocking).",
       "Observability is thorough: in-app OTel (ADR 0008) with day-partitioned trace_spans/trace_scores, a two-phase verified-export-then-drop archiver (ADR 0010), a daily cost/token/session rollup, and a real /admin surface (sessions, spans, circuit breakers, both caches, eval runs, dataset import/export) — all self-scheduled via one shared JobCheckpointStore claim mechanism.",
-      "Token budgeting is now complete across every task: chat/memory were already tuned from live eval runs; this session closed the remaining gap (judge/router/contextualize/caption/entity_extraction were uncapped) with reasoned, env-overridable defaults."
+      "Token budgeting is now complete across every task: chat/memory were already tuned from live eval runs; this session closed the remaining gap (judge/router/contextualize/caption/entity_extraction were uncapped) with reasoned, env-overridable defaults.",
+      "Query contextualization is now instructed explicitly: the model is told (both in the tool's argument schema and the chat system prompt) to resolve conversational references into a self-contained search query, and to skip search_documents entirely for chit-chat — closing a gap where both behaviors were previously left to chance rather than stated."
     ],
-    "biggest_gap": "Query rewriting / conversational contextualization before retrieval (RAG section) — chat is already multi-turn with rolling-summary memory, so a follow-up question that only makes sense given prior turns ('what about last year?') gets embedded and searched as-is, with no rewrite step. Per this checklist's own decision framework this became mandatory the day conversational RAG shipped, and it has. Not implemented this session (scoped as a genuine new capability deserving its own design/tests, not a same-session bolt-on) — the top recommended next step.",
+    "biggest_gap": "No live-model verification exists for the query-contextualization prompt fix (see 'query rewriting & HyDE') — this sandbox has no provider keys/DB to run `just eval`, and EvalCase has no multi-turn/prior-history field to author a regression case against even if it did. Second: golden dataset breadth (5 cases, skewed toward guardrail/injection scenarios) — no case exercises multi-chunk retrieval ranking or citation-accuracy-against-actual-source-content, and now also no case for multi-turn query resolution.",
     "recommended_order": [
-      "1. NEXT — query rewriting/contextualization before search_documents embeds a query, so multi-turn follow-ups retrieve correctly. Needs a new Module + TaskType and a signature change to search_documents (currently a single raw query string with no history access) — scope with the add-capability skill.",
-      "2. Grow the golden eval set (data/evals/*.yaml) past its current 5 cases, especially retrieval-quality cases (multi-chunk ranking, citation-accuracy-against-actual-source-content) rather than only guardrail/injection scenarios.",
-      "3. DONE 2026-07-16 — per-task max_tokens tuning closed for judge/router/contextualize/caption/entity_extraction (RagSettings.task_max_tokens); chat/memory were already tuned. Tests in tests/test_task_max_tokens.py.",
-      "4. DONE 2026-07-16 — output-side PII guardrail pass added for the round-0 fully-buffered reply (RagFlow._redact_output_pii); the two streamed reply paths remain a known, documented gap pending a deliberate streaming-vs-safety design call.",
-      "5. DONE 2026-07-16 — ADR 0012 documents the RAG embedding-model (nomic-embed-text-v1.5) and vector-store (pgvector HALFVEC+HNSW) choices, previously undocumented outside code comments.",
-      "6. Decide the DocumentAcl/principal_ids question deliberately: either build the missing product surface (an ingestion-time or admin grant step) to make per-user document scoping real, or remove the unused plumbing if a shared knowledge base is the permanent intended design — leaving it half-wired is the confusing middle state.",
-      "7. Wire alerting on top of the now-real /admin Dashboard/CircuitBreakers data once there's an on-call channel to page — no new data collection needed, only the notification step.",
+      "1. Run `just eval` (or manual multi-turn testing) against a real provider to confirm the query-contextualization prompt fix actually resolves references correctly, especially on the free-tier fallback model at the end of the chain — a prompt instruction has no guarantee like a dedicated rewrite module would. Extending EvalCase with an optional prior-turns field would let this be pinned as a permanent regression case rather than a one-off manual check.",
+      "2. Grow the golden eval set (data/evals/*.yaml) past its current 5 cases: retrieval-quality cases (multi-chunk ranking, citation-accuracy-against-actual-source-content) and a multi-turn coreference case (once EvalCase supports it), not just guardrail/injection scenarios.",
+      "3. DONE 2026-07-16 — query contextualization: tools/documents/search.py's tool description + argument schema and data/prompts/chat.yaml now explicitly instruct resolving conversational references into a self-contained query, and skipping the tool for chit-chat. Chosen over a new Module + TaskType since a tool-calling model already has full conversation context when authoring the tool call — the gap was missing instruction, not missing machinery.",
+      "4. DONE 2026-07-16 — per-task max_tokens tuning closed for judge/router/contextualize/caption/entity_extraction (RagSettings.task_max_tokens); chat/memory were already tuned. Tests in tests/test_task_max_tokens.py.",
+      "5. DONE 2026-07-16 — output-side PII guardrail pass added for the round-0 fully-buffered reply (RagFlow._redact_output_pii); the two streamed reply paths remain a known, documented gap pending a deliberate streaming-vs-safety design call.",
+      "6. DONE 2026-07-16 — ADR 0012 documents the RAG embedding-model (nomic-embed-text-v1.5) and vector-store (pgvector HALFVEC+HNSW) choices, previously undocumented outside code comments.",
+      "7. Decide the DocumentAcl/principal_ids question deliberately: either build the missing product surface (an ingestion-time or admin grant step) to make per-user document scoping real, or remove the unused plumbing if a shared knowledge base is the permanent intended design — leaving it half-wired is the confusing middle state.",
+      "8. Wire alerting on top of the now-real /admin Dashboard/CircuitBreakers data once there's an on-call channel to page — no new data collection needed, only the notification step.",
       "Defer as a block: all of section 9 (fine-tuning) until real volume + a narrow stable task exist; A/B testing, canary releases, drift detection, and feedback loops until there is real production traffic; incident-response playbook until there's an on-call rotation to write it for."
     ]
   }

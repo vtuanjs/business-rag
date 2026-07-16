@@ -28,7 +28,8 @@ _NAME = "search_documents"
 _DESCRIPTION = (
     "Search the ingested business knowledge base (documents, reports, policies) for "
     "passages relevant to a question. Always call this before answering a question that "
-    "could be grounded in the knowledge base. Returns numbered, citable passages."
+    "could be grounded in the knowledge base. Never call it for greetings, thanks, or "
+    "chit-chat unrelated to the knowledge base. Returns numbered, citable passages."
 )
 
 _DENSE_LIMIT = 20
@@ -37,7 +38,15 @@ _RERANK_TOP_K = 5
 
 
 class _SearchQuery(BaseModel):
-    query: str = Field(description="A natural-language search query over the knowledge base.")
+    query: str = Field(
+        description=(
+            "A natural-language search query over the knowledge base. Must be "
+            "self-contained: resolve any pronoun or reference back to the conversation "
+            "(e.g. rewrite 'what about last year?' following a question about 2024 revenue "
+            "into 'revenue in 2023'), since this query is embedded and searched on its own, "
+            "with no other conversation context attached."
+        )
+    )
 
 
 async def _document_titles(reranked: list[FusedResult]) -> dict[str, str]:
