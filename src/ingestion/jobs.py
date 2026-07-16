@@ -82,6 +82,12 @@ async def run_tracked_sync(
         )
     except Exception as exc:  # noqa: BLE001 — recorded on the job row, not swallowed
         logger.exception("run_tracked_sync: ingestion failed for %s", document.source_uri)
+        # sync_document already marks the document FAILED for an
+        # EmbeddingFailure; anything raised before that (parse/chunk/enrich)
+        # otherwise leaves it stranded at PENDING/PROCESSING with no visible
+        # failure state on GET /documents.
+        if document.status != DocumentStatus.READY:
+            await document_store.set_status(document.id, status=DocumentStatus.FAILED)
         return await ingestion_job_store.finish(
             job.id, state=IngestionJobState.FAILED, error=str(exc)
         )

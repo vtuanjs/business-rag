@@ -44,3 +44,22 @@ class UploadSettings(BaseSettings):
 @lru_cache
 def get_upload_settings() -> UploadSettings:
     return UploadSettings()
+
+
+# Maps each allowed content type to the file extension `POST /files` stores
+# it under. Deriving this from `content_type.split("/")[-1]` breaks for any
+# subtype with dots/pluses (the OOXML docx/pptx types) or whose subtype name
+# isn't itself a real extension (`text/markdown` -> `.markdown`, which
+# Docling's format sniffing doesn't recognize; `text/plain` -> `.plain`).
+CONTENT_TYPE_EXTENSIONS: dict[str, str] = {
+    "application/pdf": "pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "text/html": "html",
+    "text/markdown": "md",
+    "text/plain": "txt",
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}

@@ -667,6 +667,42 @@ async def test_upload_file_accepts_a_document_content_type(client, auth_headers)
     assert response.json()["path"].startswith("/files/")
 
 
+async def test_upload_file_derives_extension_from_content_type_map(client, auth_headers):
+    """`extension = content_type.split("/")[-1]` used to produce a bogus
+    extension for markdown/plain/docx uploads (e.g. `text/markdown` ->
+    `.markdown`, which Docling's format sniffing doesn't recognize) -
+    `CONTENT_TYPE_EXTENSIONS` fixes this."""
+    response = await client.post(
+        "/files",
+        files={"file": ("policy.md", b"# hello", "text/markdown")},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["path"].endswith(".md")
+
+    response = await client.post(
+        "/files",
+        files={"file": ("notes.txt", b"hello", "text/plain")},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["path"].endswith(".txt")
+
+    response = await client.post(
+        "/files",
+        files={
+            "file": (
+                "report.docx",
+                b"fake docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["path"].endswith(".docx")
+
+
 async def test_upload_file_rejects_unsupported_content_type(client, auth_headers):
     response = await client.post(
         "/files",

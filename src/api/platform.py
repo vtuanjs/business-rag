@@ -9,7 +9,7 @@ from fastapi.responses import Response
 
 from ai_gateway import get_gateway
 from api.platform_schemas import UploadedFileResponse
-from api.platform_settings import get_upload_settings
+from api.platform_settings import CONTENT_TYPE_EXTENSIONS, get_upload_settings
 from auth import get_current_user
 from middlewares import user_id_var
 from pkg.utils import uuid7
@@ -56,7 +56,7 @@ async def upload_file(
     if len(data) > upload_settings.max_upload_bytes:
         max_mb = upload_settings.max_upload_bytes / (1024 * 1024)
         raise HTTPException(status_code=413, detail=f"Image exceeds the {max_mb:g} MB upload limit")
-    extension = file.content_type.split("/")[-1]
+    extension = CONTENT_TYPE_EXTENSIONS[file.content_type]
     key = f"{uuid7()}.{extension}"
     await object_store.put(key, data, content_type=file.content_type)
     await uploaded_file_store.create(
