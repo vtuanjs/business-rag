@@ -21,6 +21,8 @@ from pydantic import BaseModel, Field
 
 from modules.base import BaseModule, ModuleConfig
 from prompts.loader import load_prompt
+from settings import get_settings
+from task_type import TaskType
 
 DEFAULT_ROUTER_PROMPT = load_prompt("router").prompt
 
@@ -61,10 +63,13 @@ class RouterModule(BaseModule[RouterInput, RouterOutput]):
     def render_input(self, data: RouterInput) -> str:
         lines = [f"- {choice.domain_id}: {choice.description}" for choice in data.domains]
         taxonomy = "\n".join(lines)
-        return f"Tool domains:\n{taxonomy}\n\nStudent message:\n{data.query}"
+        return f"Tool domains:\n{taxonomy}\n\nUser message:\n{data.query}"
 
 
 def default_router_config(model_chain: list[str] | None) -> ModuleConfig:
     return ModuleConfig(
-        model_chain=model_chain, system_prompt=DEFAULT_ROUTER_PROMPT, temperature=0.0
+        model_chain=model_chain,
+        system_prompt=DEFAULT_ROUTER_PROMPT,
+        temperature=0.0,
+        max_tokens=get_settings().task_max_tokens.get(TaskType.ROUTER),
     )

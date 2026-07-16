@@ -153,6 +153,20 @@ async def test_flow_redacts_pii_before_model_call():
     assert gateway.calls[0]["messages"][-1].content == "Email me at <EMAIL_1> please"
 
 
+async def test_flow_redacts_pii_from_buffered_reply_before_returning():
+    gateway = ScriptedGateway([AIMessage(content="Sure, email me back at kid@school.edu")])
+    flow = make_flow(gateway, ["pii_redactor"])
+    replies = await flow.chat_reply()
+    assert replies[-1].content == "Sure, email me back at <EMAIL_1>"
+
+
+async def test_flow_leaves_reply_alone_when_pii_redactor_not_configured():
+    gateway = ScriptedGateway([AIMessage(content="Sure, email me back at kid@school.edu")])
+    flow = make_flow(gateway, ["prompt_injection_filter"])
+    replies = await flow.chat_reply()
+    assert replies[-1].content == "Sure, email me back at kid@school.edu"
+
+
 async def test_flow_blocks_injection_without_model_call():
     gateway = ScriptedGateway([])
     flow = make_flow(

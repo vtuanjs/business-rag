@@ -59,6 +59,25 @@ class RagSettings(BaseSettings):
         }
     )
 
+    # Output-length cap per task, forwarded to ModuleConfig.max_tokens ->
+    # AIGateway.chat(max_tokens=...). None/absent -> provider default
+    # (uncapped). CHAT/MEMORY are tuned separately in agents.context.RagContext
+    # (per-invocation overridable there); the tasks here are infra-only, so a
+    # flat settings default is enough. Sized to the task's real output shape,
+    # not the chat/memory numbers: JUDGE/ROUTER/CONTEXTUALIZE are short,
+    # structured, single-field-ish outputs; ENTITY_EXTRACTION emits a list of
+    # entities+relations per chunk, so it gets more room. Configurable via
+    # env, e.g. TASK_MAX_TOKENS='{"judge": 1024}'.
+    task_max_tokens: dict[TaskType, int] = Field(
+        default_factory=lambda: {
+            TaskType.JUDGE: 512,
+            TaskType.ROUTER: 256,
+            TaskType.CONTEXTUALIZE: 200,
+            TaskType.CAPTION: 300,
+            TaskType.ENTITY_EXTRACTION: 1024,
+        }
+    )
+
     # Per-task model chain overrides, take precedence over the tier
     # resolution above for a task that needs something bespoke. Configurable
     # via env, e.g. TASK_MODEL_CHAINS='{"chat": ["ollama:qwen3:4b"]}'.

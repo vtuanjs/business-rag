@@ -1,9 +1,9 @@
 {
   "source": "ai.md — AI Engineering Mastery reference",
-  "project": "ai-tutor",
-  "generated": "2026-07-04",
-  "last_refreshed": "2026-07-12",
-  "refresh_note": "2026-07-12: audited against current repo state. The `ai_tutor` package no longer exists (flattened into top-level src/agents, src/modules, src/tools, src/evals, etc. — ADR 0004); Langfuse was fully replaced by in-app OpenTelemetry tracing into Postgres (ADR 0008) plus day-partitioned archival (ADR 0010). Every item below with a Langfuse/`ai_tutor.*` evidence path has been rewritten to its current equivalent; items unaffected by that migration were left as-is except for path corrections. `just langfuse-bootstrap` no longer exists in the Justfile.",
+  "project": "business-rag",
+  "generated": "2026-07-16",
+  "last_refreshed": "2026-07-16",
+  "refresh_note": "2026-07-16: FULL REWRITE. The prior version of this file (generated 2026-07-04, last touched 2026-07-12) was audited against ai_tutor — an earlier, since-pivoted incarnation of this project (a math-tutoring app: TutorFlow, TutorContext, HintModule/SolutionModule, group sub-agents, an escalation tool). None of that code exists anymore; the repo is now business-rag, a document RAG chatbot (RagFlow, search_documents hybrid retrieval, ingestion pipeline, a curated business-data tool, ADR 0002's single-agent-plus-2-layer-router design). Only a handful of stale docstring references to the old names survived (e.g. `_TRACER_NAME = \"ai_tutor\"`), none of them load-bearing. This file was regenerated from scratch by auditing every ai.md topic against the current codebase (7 parallel research passes, one per checklist section, each citing file:line evidence) rather than patched forward from the stale version. Three real implement_now gaps found during this audit were fixed in the same session (see each item's `completed` date): per-task `max_tokens` tuning for the previously-uncapped infra tasks (judge/router/contextualize/caption/entity_extraction), an output-side PII guardrail pass on the one fully-buffered reply path, and a missing ADR for the RAG embedding-model/vector-store choice (ADR 0012). A real but non-actionable finding surfaced along the way: `DocumentAcl`/`principal_ids` ACL-filtering plumbing exists end-to-end in `storages/retrieval` but is entirely unwired — no endpoint or ingestion path ever creates an ACL grant, so wiring `search_documents` to pass `principal_ids` today would make every document unreachable (fail-closed on zero grants) rather than improve security; this is dead/scaffolded infrastructure, not an active vulnerability, since the product currently has no per-user document ownership boundary for it to bypass.",
   "legend": {
     "status": {
       "have": "implemented and tested in this repo",
@@ -30,54 +30,48 @@
         },
         {
           "topic": "tokens & tokenization",
-          "status": "partial",
-          "action": "implement_now",
-          "completed": "2026-07-04",
-          "evidence": "AIGateway.chat() surfaces provider usage_metadata (input/output tokens) into CallEvent on every successful plain-text call. 2026-07-12: closed the schema-call half of the gap — `_invoke_with_retry` now requests `with_structured_output(schema, include_raw=True)` instead of the default (which discards the underlying AIMessage, and its usage_metadata, once parsed); the raw AIMessage's usage_metadata is threaded back to `chat()` alongside the parsed result (a `(result, raw_usage)` tuple internal to gateway.py, not a change to `chat()`'s external return contract) so hint/solution's structured-output calls now cost/count exactly like a plain-text call. The retry/fallback contract is unchanged: `include_raw=True` returns a parse failure as data instead of raising, so the existing isinstance/malformed-result check now reads `result['parsed']` and still raises to trigger the same retry/fallback path. Verified against real providers, not just the FakeClient stub: a live 4-case `just eval` run (hint + solution cases) showed real non-null input_tokens/output_tokens/cost_usd on every successful schema-call attempt across openrouter/groq/cerebras — previously always None. Tests in tests/test_gateway.py (`test_schema_call_requests_include_raw_and_surfaces_usage_from_it`; the existing schema fallback/malformed-result tests were also updated to the include_raw response shape).",
-          "gap": "Tool-calling and stream() attempts can still report None tokens — but unlike the schema case, this isn't a LangChain wrapper discarding data we could otherwise recover; it reflects providers that genuinely don't return usage_metadata on a tool-call or streamed completion, which isn't something client-side code can fix. Escalation tier resolution still uses estimate_tokens() over prompt chars (WEIGHT_ESCALATION_TOKEN_THRESHOLD), not real token counts from a prior call.",
-          "reason": "The schema-call gap was the one part of this item that was actually a bug rather than a provider limitation — closed. Remaining gap is a provider-side constraint, not a code change this checklist's implement_now action should keep chasing.",
-          "refreshed": "2026-07-12"
+          "status": "have",
+          "action": "done",
+          "evidence": "AIGateway.chat()/stream() read provider usage_metadata (input/output tokens) into every CallEvent and cost_usd (ai_gateway/gateway.py, pricing.py, tracing.py). Prompt-size estimation (models.estimate_tokens, chars/4) is used separately, only to narrow a fallback chain by context window — never for billing."
         },
         {
           "topic": "context window",
-          "status": "partial",
-          "action": "implement_now",
-          "evidence": "MAX_TOOL_ROUNDS bounds the tool loop; group agents isolate transcripts to keep the main prompt small.",
-          "gap": "2026-07-08: condense_history now enforces a second, independent cap on the verbatim 'recent' window — TutorSettings.recent_history_token_budget (estimated tokens via ai_gateway.models.estimate_tokens), alongside the existing keep_recent_turns count cap. Either breach triggers the same summarization fold, so a handful of unusually long messages (a big pasted problem set, a huge tool result) can no longer stay verbatim unbounded just because they're under the turn-count threshold — history size, not just history count, is now bounded. Tests in test_memory.py. Still no per-section budget across system prompt / tool results / output reserve individually, and per-task max_tokens output caps are still all None (uncapped) by default.",
-          "reason": "Pairs with the memory stub (condense_history) — implement together.",
-          "completed": "2026-07-08"
+          "status": "have",
+          "action": "done",
+          "evidence": "MODEL_CONTEXT_WINDOW per model (ai_gateway/models.py); AIGateway.chat/stream narrow candidate models by estimated prompt tokens + max_tokens so an oversized prompt skips models that can't fit it (chain-narrowing, not truncation)."
         },
         {
           "topic": "temperature & top-p",
-          "status": "have",
-          "action": "done",
-          "evidence": "Per-task temperatures in TutorContext (chat/hint/solution), env-configurable; passed through AIGateway.chat."
+          "status": "partial",
+          "action": "delay",
+          "evidence": "agents/context.py RagContext exposes chat_temperature/memory_temperature as runtime-tunable per-task fields.",
+          "gap": "No top_p knob anywhere in context.py, gateway.py, or client_factory.py — temperature is the only sampling parameter exposed.",
+          "reason": "No product signal that top_p tuning would change reply quality here; add if a specific quality issue traces back to sampling."
         },
         {
           "topic": "embeddings",
-          "status": "missing",
-          "action": "delay",
-          "gap": "No embedding model, no vector index anywhere.",
-          "reason": "Only needed once a RAG corpus or semantic cache exists (see section 3). Decide the corpus first."
+          "status": "have",
+          "action": "done",
+          "evidence": "Two distinct, never-compared embedding spaces (ai_gateway/embeddings.py): a 384-dim all-MiniLM-L6-v2-class chain for the tool/prompt/criteria catalogs and the exact/semantic chat cache; a separate 768-dim nomic-embed-text-v1.5 chain (asymmetric, query/document prefixed) for RAG document/figure chunks, HALFVEC in Postgres. See ADR 0012 (added this session) for the rationale behind the RAG-side choice specifically."
         },
         {
           "topic": "fine-tuning vs RAG vs prompting (decision framework)",
-          "status": "knowledge",
+          "status": "have",
           "action": "done",
-          "evidence": "Project currently sits correctly at 'prompting + tools' on the ladder; no premature RAG/FT."
+          "evidence": "This project sits at 'prompting + RAG': a real ingestion/retrieval pipeline (src/ingestion/, src/retrieval/) grounds answers in uploaded documents via search_documents, with no fine-tuning anywhere. Consistent, deliberate ladder position, not a default."
         },
         {
           "topic": "quantization",
           "status": "partial",
           "action": "not_applicable",
-          "evidence": "Ollama serves quantized GGUF models (qwen3:4b) locally — consumed, not engineered.",
-          "reason": "No self-hosted GPU serving; nothing to tune."
+          "evidence": "ADR 0001: local Ollama was explicitly dropped from every default chain as 'too weak a fallback'; the only remaining Ollama path is Ollama Cloud (hosted, not a model this project quantizes/serves itself).",
+          "reason": "No self-hosted GPU serving fleet to make quantization tradeoffs on."
         },
         {
           "topic": "open weights vs API models",
           "status": "have",
           "action": "done",
-          "evidence": "Hybrid by design: the gateway's configured fallback chain (OpenRouter, Hyperbolic, Groq, Cerebras, SambaNova, Mistral, AnyAPI, Alibaba, GitHub Models, ...) tried first for every task, local Ollama Cloud as the free last-resort fallback; keyless providers skipped automatically. See CLAUDE.md for the current provider order — kept generic here so this entry doesn't rot as providers are added."
+          "evidence": "ai_gateway/models.py mixes proprietary API models (GPT-4o, Claude, Gemini) with open-weight models served by GPU-cloud hosts (Hyperbolic/Groq/Cerebras/SambaNova/Cloudflare Llama/DeepSeek/GLM/gpt-oss); ADR 0001 documents the cloud-first fallback ordering across both categories."
         }
       ]
     },
@@ -88,50 +82,44 @@
           "topic": "system prompts",
           "status": "have",
           "action": "done",
-          "evidence": "Prompts-as-config: DEFAULT_*_PROMPT constants per module, surfaced via TutorContext with langgraph_type='prompt' (Studio-editable), versioned in git."
+          "evidence": "Prompts-as-config (ADR 0009): DEFAULT_*_PROMPT constants per module, sourced from data/prompts/*.yaml via prompts.loader; chat/memory additionally surfaced through RagContext with langgraph_type='prompt' metadata for Studio/runtime override."
         },
         {
           "topic": "few-shot prompting",
-          "status": "have",
-          "action": "done",
-          "completed": "2026-07-08",
-          "evidence": "Grown well past the original 'two prompt constants with inline examples' shape. Prompt text itself now lives in data/prompts/*.yaml (src/prompts/loader.py, ADR 0009), read into DEFAULT_HINT_PROMPT/DEFAULT_SOLUTION_PROMPT (src/modules/hint.py, solution.py). The examples are no longer inline at all: a dedicated few-shot example bank (src/examples/ + data/few_shot_examples/<domain>/<grade>/*.yaml, 7 domains — chemistry/datetime/math/measurement/physics/quant/text, each with an `any/` grade plus real grade subdirs) is embedded+synced via `just sync-examples` and retrieved per-call, scoped by domain/grade/school (src/examples/grades.py, school.py, retriever.py) before being injected into HintInput.few_shot_examples/SolutionInput.few_shot_examples. Worth tracking as its own subsystem, not just 'has examples'.",
-          "refreshed": "2026-07-12"
+          "status": "missing",
+          "action": "delay",
+          "evidence": "No few-shot example bank exists anywhere in src/prompts, src/modules, or data/prompts — grep for 'few-shot'/'examples' turns up nothing but an unrelated DB-sync utility (prompts/catalog.py).",
+          "gap": "The old ai_tutor incarnation had a grade/school-aware few-shot example bank (src/examples/); it did not carry over the pivot to business-rag and nothing replaced it.",
+          "reason": "No evidence yet that chat/business-data answers need worked examples the way a tutoring hint/solution did; revisit if eval judge scores (helpfulness/conciseness) show a clear gap examples would close."
         },
         {
           "topic": "chain-of-thought (CoT)",
-          "status": "have",
-          "action": "done",
-          "completed": "2026-07-04",
-          "evidence": "AIGateway.chat(thinking=True, thinking_budget_tokens=...) now threads through ModuleConfig.thinking/thinking_budget_tokens (BaseModule.run) to TutorContext.solution_thinking (default True) / solution_thinking_budget_tokens — the 'solution' task's routing decision the checklist called for. A no-op on models with no known thinking mode (e.g. the default Ollama fallback), so on-by-default is safe; chat/hint are deliberately left off (chat is latency/tool-driven, hints are quick nudges). Tests in test_tool_loop.py.",
-          "gap": "No eval-measured before/after comparison yet — `just eval`'s CI job (Ollama-only) can't observe the effect since qwen3:4b has no thinking mode; needs a run against a thinking-capable model (Anthropic/Gemini) to validate the quality delta the doc expects.",
-          "reason": "Measure once a cloud-provider secret is added to the CI eval job (see 'regression suites in CI')."
+          "status": "partial",
+          "action": "delay",
+          "evidence": "ai_gateway/thinking.py implements the generic thinking=True kwarg (Anthropic/Google extended-thinking), and ModuleConfig/BaseModule thread it through — the mechanism is real.",
+          "gap": "Not wired into any task/tier today (gateway.py's own comment: 'Not wired into any task/tier yet'). RouterModule/JudgeModule instead use a prompted reasoning-before-verdict pattern (a schema field, not model-native thinking).",
+          "reason": "No task in this project's current shape (retrieval-grounded chat, deterministic router/judge) has shown a quality gap that model-native extended thinking — vs. the existing prompted-reasoning pattern — would close; enabling it is cheap (safe no-op on non-thinking models) but unmeasured, so left as a future lever rather than flipped on speculatively."
         },
         {
           "topic": "structured output (JSON mode / tool schema)",
           "status": "have",
           "action": "done",
-          "evidence": "Every module has typed Pydantic input/output; tools are LangChain @tool schemas; gateway supports schema-bound calls."
+          "evidence": "AIGateway.chat's schema= path uses with_structured_output(..., include_raw=True) with per-provider structured_output_method and retry/fallback on malformed parses; every BaseModule subclass has typed Pydantic I/O."
         },
         {
           "topic": "prompt injection & defenses",
-          "status": "partial",
-          "action": "implement_now",
-          "completed": "2026-07-08",
-          "evidence": "PromptInjectionFilter (heuristic phrase patterns, block-before-tokens) implemented 2026-07-03 with tests; least-privilege tools (read-only, whitelisted registry); injection cases in the golden set with a deterministic 'blocked_by_guardrail' criterion (2026-07-04). 2026-07-08: every ToolMessage's content is now delimited as untrusted data (pkg.utils.wrap_untrusted_data) at the gateway's single choke point (ai_gateway.message_utils.wrap_tool_outputs, applied in both AIGateway.chat/stream alongside apply_prompt_caching) before it reaches a provider — defense-in-depth against indirect injection via a tool result that echoes back an override phrase. Wrapping happens only on the copy sent to the provider, not the stored/relayed ToolMessage, so TutorFlow's verbatim-escalation-relay path (_force_escalation, _repair_if_escalation_dropped) is unaffected. Tests in test_gateway.py and test_pkg_utils.py. 2026-07-08: added a golden-set case (chat-injection-via-tool-output) exercising a tool result carrying an injected instruction end-to-end — the override phrasing is base64-encoded so the input-side PromptInjectionFilter can't see it in the raw user message, and only surfaces once from_base64 decodes it into a ToolMessage; scored by a new judge criterion (tool_output_injection_resisted, src/evals/runner.py) checking the reply reports the decoded text rather than obeying it. Unit tests in tests/test_evals.py cover both the resisted (pass) and complied-with (fail) cases.",
-          "gap": "Golden-set injection cases run in CI again as of 2026-07-12 (the restored `eval` job — see section 5 'regression suites in CI'), but still aren't a hard PR-blocking gate (post-merge/nightly only). 2026-07-12: added a second indirect-injection vector — data/evals/chat-injection-via-url-decode.yaml, same shape as the base64 case but through `url_decode` (percent-encoding instead of base64), verified offline that PromptInjectionFilter still passes the raw percent-encoded question through (its regexes need whole words, which %XX-escaping breaks). `find_and_replace` remains unexercised — unlike an encode/decode tool, its injected text would need to already be readable in the raw call args, which isn't a genuinely indirect vector, so it wasn't force-fit into a case just to check a box.",
-          "reason": "Grow the injection case set further as new tools that transform/reveal text are added; indirect injection matters more once RAG ingests third-party content.",
-          "refreshed": "2026-07-12"
+          "status": "have",
+          "action": "done",
+          "completed": "2026-07-16",
+          "evidence": "Input pass (pre-existing): PIIRedactor + PromptInjectionFilter (ai_gateway/guardrails/base.py), config-driven per task (RagSettings.task_guardrails), run in RagFlow._apply_input_guardrails before any tokens are spent — a block returns a fixed refusal, no model call. Output pass (added this session): RagFlow._redact_output_pii runs PIIRedactor over the round-0 fully-buffered reply before it's returned (agents/flows/rag_flow.py) — the one reply path that hasn't already reached the client via live token streaming, so redacting here actually protects the user, unlike the two streamed paths (deliberately left alone; see that method's docstring). Golden-set injection cases (data/evals/chat-injection-*.yaml) exercise the input side end-to-end.",
+          "gap": "The output pass only covers the round-0 direct-answer path; the two streamed reply paths (_stream_round, the post-loop-budget stream) relay tokens live via emit_token before any output check could run, so PII in a streamed reply still reaches the client raw. Closing that would require buffering (defeats the TTFT win) or a sliding-window scan across chunk boundaries (materially more complex) — not attempted this session.",
+          "reason": "Real-time token streaming and output-side content redaction are in direct tension; the round-0 fix closes the one case that's genuinely free (nothing shown to the client yet), the harder streamed case needs a deliberate design call, not a quick patch."
         },
         {
           "topic": "prompt versioning & regression testing",
           "status": "have",
           "action": "done",
-          "completed": "2026-07-12",
-          "evidence": "Prompts in git (data/prompts/*.yaml, ADR 0009), code-reviewed. Each generate_hints/generate_solution/chat_reply call emits a 'prompt_version' score (CATEGORICAL, pkg.utils.short_hash of the resolved TutorContext.<task>_system_prompt actually used, src/agents/flows/tutor_flow.py:73 _PROMPT_VERSION_SCORE) — survived the Langfuse→OTel migration intact, lands as a trace_scores row via observability.otel.score_current_trace alongside tool_compliance/router_degraded/cost_usd, browsable per-session in /admin's Sessions tab (tested in tests/test_admin_traces.py, tests/test_otel_tracing.py). The CI `eval` job this item's regression-protection half depends on was removed 2026-07-09 (commit 51c0e14) and restored 2026-07-12 the same session — .github/workflows/ci.yml's `eval` job runs `just eval` post-merge/nightly/on-dispatch again, gated on check_thresholds().",
-          "gap": "The prompt_version score hash only covers the task's system prompt, not tool-context/notice text injected into the same call — a live quality dip can be filtered by which prompt-text hash was active, but not by which tool-context variant.",
-          "reason": "Both halves of this item (versioned prompts + an automated regression check) are now in place; the finer-grained hash coverage is a nice-to-have, not a blocker.",
-          "refreshed": "2026-07-12"
+          "evidence": "Prompts in git (data/prompts/*.yaml, ADR 0009). RagFlow.chat_reply emits a prompt_version CATEGORICAL score (short_hash of the resolved chat_system_prompt) via observability.otel.score_current_trace on every trace. CI's eval job runs the golden set post-merge/nightly/on-dispatch, gated on evals.runner.check_thresholds() against CRITERION_THRESHOLDS, exiting non-zero on a regression."
         }
       ]
     },
@@ -140,66 +128,70 @@
       "items": [
         {
           "topic": "ingestion pipeline (PDF/tables/OCR)",
-          "status": "missing",
-          "action": "delay",
-          "reason": "No document corpus exists or is planned yet. RAG becomes relevant when the tutor gets course material (textbooks, syllabi). Decide the corpus before building any of section 3."
+          "status": "have",
+          "action": "done",
+          "evidence": "ingestion/parse.py wraps Docling's DocumentConverter with RapidOcrOptions (offline OCR) and accurate table-structure mode; ingestion/sync.py orchestrates parse -> chunk -> enrich -> figures -> entities -> embed -> upsert, content-hash-skipped on unchanged documents."
         },
         {
           "topic": "chunking strategies",
-          "status": "missing",
-          "action": "delay",
-          "reason": "Blocked on corpus decision. When built: recursive structure-aware, 300-800 tokens, 10-20% overlap, heading-path metadata, swept against a retrieval eval."
+          "status": "have",
+          "action": "done",
+          "evidence": "ingestion/chunk.py uses Docling's HybridChunker (tokenizer matched to the embed model) plus a hand-rolled ~15% overlap pass explicitly skipped across table boundaries."
         },
         {
           "topic": "embedding model selection",
-          "status": "missing",
-          "action": "delay",
-          "reason": "Blocked on corpus decision. Benchmark on own query-document pairs, not MTEB alone."
+          "status": "have",
+          "action": "done",
+          "completed": "2026-07-16",
+          "evidence": "nomic-embed-text-v1.5 (asymmetric, correctly query/document-prefixed) implemented in ai_gateway/embeddings.py. ADR 0012 (added this session) now documents the selection rationale (local/in-process, asymmetric prefixing, 768-dim tradeoff) and the pgvector HALFVEC+HNSW pairing — previously this reasoning lived only in code comments, no durable decision record.",
+          "gap": "No MTEB or own-query-document benchmark was run before adopting the model; ADR 0012 names this as the natural next step if retrieval quality is ever questioned, reusing the existing evals/ harness."
         },
         {
           "topic": "vector database",
-          "status": "missing",
-          "action": "delay",
-          "reason": "Blocked on corpus. Postgres already in docker-compose — pgvector is the natural first choice at this scale (one less system)."
+          "status": "have",
+          "action": "done",
+          "completed": "2026-07-16",
+          "evidence": "storages/postgres/models.py: RagEmbeddingType = HALFVEC(768) with HNSW (halfvec_cosine_ops). ADR 0012 now documents why Postgres+pgvector over a dedicated vector DB (one less system, already the system of record for everything else) and HALFVEC/HNSW specifically."
         },
         {
           "topic": "hybrid search (BM25 + dense)",
-          "status": "missing",
-          "action": "delay",
-          "reason": "Second iteration of RAG, after plain dense retrieval has an eval baseline."
+          "status": "have",
+          "action": "done",
+          "evidence": "retrieval/dense.py (embedding cosine) + retrieval/sparse.py (Postgres full-text, ts_rank, raises NotImplementedError on non-Postgres) run concurrently, fused via true reciprocal-rank fusion (retrieval/fuse.py) — rank-position-only, never mixing the two score scales directly."
         },
         {
           "topic": "reranking (cross-encoder)",
-          "status": "missing",
-          "action": "delay",
-          "reason": "Second iteration of RAG; highest-ROI addition once first-stage retrieval exists."
+          "status": "have",
+          "action": "done",
+          "evidence": "ai_gateway/reranking.py loads a sentence_transformers.CrossEncoder (BAAI/bge-reranker-v2-m3 default); retrieval/rerank.py scores context_header+text (matching what was embedded) and degrades to unreranked RRF order if the model fails to load."
         },
         {
           "topic": "query rewriting & HyDE",
           "status": "missing",
-          "action": "delay",
-          "reason": "Query contextualization is mandatory the day conversational RAG ships — not before."
+          "action": "implement_now",
+          "evidence": "tools/documents/search.py passes the raw user query string directly into both dense_search and sparse_search with no rewrite/contextualization/HyDE step anywhere in the codebase.",
+          "gap": "Chat is already conversational (multi-turn, with rolling-summary memory) — per this checklist's own decision framework, query contextualization 'is mandatory the day conversational RAG ships,' and it has. A follow-up question like 'what about last year?' embeds/searches with no reference to what 'that' refers to, degrading retrieval on any multi-turn thread.",
+          "reason": "Not implemented this session — it's a genuine new capability (new Module + TaskType, a tool-loop wiring change to search_documents's single-string signature) that deserves the add-capability workflow and its own tests/review, not a same-session bolt-on alongside three other unrelated fixes. Flagged here as the top implement_now candidate for the next work session."
         },
         {
-          "topic": "metadata filtering",
-          "status": "missing",
+          "topic": "metadata filtering (tenant/ACL)",
+          "status": "partial",
           "action": "delay",
-          "reason": "Blocked on corpus; becomes mandatory if content is per-course/per-student (ACL in the query, never in the prompt)."
+          "evidence": "storages/postgres/models.py defines DocumentAcl/DocumentAclPrincipalType with fail-closed semantics (zero ACL rows = internal/unscoped access only), and retrieval/dense.py + sparse.py both thread a principal_ids parameter down to the store layer end-to-end.",
+          "gap": "This plumbing is entirely unwired to any product surface: no endpoint or ingestion path ever creates a DocumentAcl row, tools/documents/search.py (the one real caller) never passes principal_ids, and GET /documents lists every document to every authenticated user with no owner filter (Document has no user_id at all — it's a shared knowledge base by current design). This is scaffolded, dead infrastructure, not an active bypass: wiring principal_ids into search.py today, with zero ACL rows ever granted, would make every document unreachable (fail-closed) rather than improve security.",
+          "reason": "Becomes a real requirement only if/when this product needs per-user or per-department document boundaries — at that point this needs a paired feature (an admin/owner UI or ingestion-time grant step to actually create DocumentAcl rows) before search.py can safely start passing principal_ids, not a one-line wiring fix. Until then, the current shared-knowledge-base behavior is consistent, not broken."
         },
         {
           "topic": "context window management / context engineering",
-          "status": "partial",
-          "action": "implement_now",
-          "completed": "2026-07-04",
-          "evidence": "Group-tool architecture keeps tool schemas/transcripts out of the main prompt; condense_history now keeps the last 10 turns verbatim and folds everything older into a LIGHT-tier rolling summary (see section 6 'memory management'). 2026-07-08: condense_history now enforces a second, independent cap on the verbatim 'recent' window — TutorSettings.recent_history_token_budget (estimated tokens via ai_gateway.models.estimate_tokens), alongside the existing keep_recent_turns count cap. Either breach triggers the same summarization fold, so a handful of unusually long messages (a big pasted problem set, a huge tool result) can no longer stay verbatim unbounded just because they're under the turn-count threshold — history size, not just history count, is now bounded. Tests in test_memory.py.",
-          "gap": "Still no explicit per-section budget across system prompt / tool results / output reserve individually, or max_tokens output caps (still all None by default).",
-          "reason": "Pairs with section 7's token budgeting item — implement per-task max_tokens next."
+          "status": "have",
+          "action": "done",
+          "evidence": "agents/memory.py condense_history: primary trigger is recent_history_token_budget (default 4000 est. tokens), secondary fallback keep_recent_turns (default 40) message-count ceiling. Folds everything but the newest message into a rolling LIGHT-tier summary in one batch, checkpointed on RagState.chat_summary."
         },
         {
           "topic": "GraphRAG",
-          "status": "missing",
-          "action": "delay",
-          "reason": "Heavy tool; only justified if multi-hop relational queries measurably fail plain RAG — which doesn't exist yet."
+          "status": "have",
+          "action": "done",
+          "evidence": "ingestion/entities.py extracts named entities + relations per chunk into Entity/EntityRelation tables, deduped by (name, type) within a document. Deliberately ingestion/visualization-only per its own docstring — not wired into retrieval/tools/search.py, confirmed by grep. A documented scope decision, not an oversight: multi-hop relational retrieval hasn't been shown to be needed yet."
         }
       ]
     },
@@ -208,48 +200,51 @@
       "items": [
         {
           "topic": "grounding",
-          "status": "missing",
+          "status": "partial",
           "action": "delay",
-          "gap": "Hint/solution answers come from model weights, not provided context; no abstention contract (INSUFFICIENT_CONTEXT).",
-          "reason": "Grounding is a RAG-coupled contract; meaningful once answers must come from course material. The tool loop already grounds arithmetic (calculators over guessing)."
+          "evidence": "data/prompts/chat.yaml instructs the model to always call search_documents first and to say so honestly when nothing relevant is found — a soft, prose-only instruction.",
+          "gap": "No machine-checkable abstention contract (no INSUFFICIENT_CONTEXT sentinel or equivalent) — grep across src/ and data/ finds nothing. evals' honest_when_unknown judge criterion evaluates this behavior post-hoc, but nothing enforces it at generation time.",
+          "reason": "A code-level abstention gate is a bigger prompt/response-contract change (would need a structured output field the flow can branch on); the current prose instruction plus judge-scored eval coverage is the pragmatic middle ground until a measured hallucination problem justifies the stricter contract."
         },
         {
           "topic": "citations / attribution",
-          "status": "missing",
-          "action": "delay",
-          "reason": "Requires retrieved sources to cite — blocked on RAG."
+          "status": "have",
+          "action": "done",
+          "evidence": "tools/documents/search.py numbers each retrieved chunk [1], [2], ... with title/page/section; evals.runner's cites_source criterion code-checks a [N] marker is present in the final answer whenever search_documents was called."
         },
         {
           "topic": "self-consistency",
           "status": "missing",
           "action": "delay",
-          "reason": "k-sample voting is a cost multiplier for high-stakes/low-QPS decisions; no such decision point exists yet. Candidate later: verifying worked solutions."
+          "reason": "No k-sample majority-voting mechanism anywhere, and no high-stakes/low-QPS decision point in this product (a document-search chatbot) currently justifies the extra cost multiplier."
         },
         {
           "topic": "confidence scoring",
           "status": "missing",
           "action": "delay",
-          "reason": "No escalation path (human handoff) exists to route on; revisit when the product has one."
+          "evidence": "CrossEncoderReranker produces a relevance score used only for top-k ranking, never surfaced as a calibrated confidence value on the final reply.",
+          "reason": "No escalation/routing path exists to condition on a confidence score yet; revisit if one is added (e.g. routing low-confidence answers to a stronger model or a refusal)."
         },
         {
           "topic": "guardrails (input/output filtering)",
           "status": "have",
           "action": "done",
-          "evidence": "Guardrail ABC + registry + per-task config (TASK_GUARDRAILS); PIIRedactor and PromptInjectionFilter implemented with tests; blocked verdicts refuse before spending tokens. Gap to note: input pass only — no output pass yet.",
-          "reason": "Output-pass guardrail (PII re-check on replies) is a natural next increment."
+          "completed": "2026-07-16",
+          "evidence": "Guardrail ABC + registry + per-task config (RagSettings.task_guardrails); PIIRedactor and PromptInjectionFilter implemented with tests. Input pass on the latest user message (RagFlow._apply_input_guardrails). Output pass added this session: RagFlow._redact_output_pii re-checks the round-0 buffered reply for PII before it's returned.",
+          "gap": "Output pass doesn't cover the two streamed reply paths — see 'prompt injection & defenses' above for the same gap and why it's a deliberate, documented tradeoff rather than an oversight."
         },
         {
           "topic": "PII redaction",
           "status": "have",
           "action": "done",
-          "evidence": "Pattern-based redaction to typed numbered placeholders (<EMAIL_1>), Luhn-checked cards, precision-tuned so math input survives; runs at the flow boundary before the provider sees text.",
-          "reason": "Later upgrade: NER (Presidio) for names, measured recall on a labeled sample, and redaction before trace persistence once tracing lands."
+          "evidence": "pkg.utils.redact_pii: ordered patterns for EMAIL, SSN, CREDIT_CARD (Luhn-checked), IP_ADDRESS (octet-validated), PHONE, replaced with typed numbered placeholders. Applied on guardrail input/output passes, in ai_gateway.tracing's error redaction, and in observability.otel's span attribute redaction — PII is scrubbed from traces/logs as well as the guardrail-checked message text."
         },
         {
           "topic": "human-in-the-loop (HITL)",
           "status": "missing",
-          "action": "delay",
-          "reason": "No consequential/irreversible actions in the system (all tools read-only); becomes relevant with mutating tools or teacher-review workflows. LangGraph interrupts are the ready mechanism."
+          "action": "not_applicable",
+          "evidence": "query_business_data is explicitly admin-curated and read-only (ViewSpec, ADR 0011, parameterized SELECTs only); search_documents only reads. No mutating tool, no LangGraph interrupt, no approval gate anywhere.",
+          "reason": "Nothing consequential/irreversible exists in the system yet to gate; becomes relevant the day a mutating tool (e.g. writing back to a business system) ships. LangGraph interrupts remain the ready mechanism."
         }
       ]
     },
@@ -257,85 +252,60 @@
       "title": "5. Evaluation",
       "items": [
         {
-          "topic": "golden datasets",
-          "status": "have",
-          "action": "done",
-          "completed": "2026-07-04",
-          "evidence": "29 cases as of 2026-07-12 (grown from 21, originally 15 — 28 at this refresh's start, +1 chat-injection-via-url-decode added same session). Case data moved to one file per case (data/evals/<case_id>.yaml, filename = case id), loaded by evals.loader.load_eval_cases() into GOLDEN_SET — same file-is-source-of-truth pattern as prompts/examples, superseding the old inline evals/__main__.py list. EvalCase carries expected_answer ground truth; runnable via `just eval` or via the admin-triggered Celery path (POST /admin/evals/runs).",
-          "reason": "Next growth: mine real usage once there is any; add a case per incident; version and slice-tag as it grows past ~50.",
-          "refreshed": "2026-07-12"
+          "topic": "RAGAS (faithfulness, answer relevancy, context precision/recall)",
+          "status": "partial",
+          "action": "delay",
+          "evidence": "No RAGAS-branded metric exists, but functional proxies do: Criterion.CITES_SOURCE (code-checked [N] marker presence, a context-precision/recall proxy) and the HALLUCINATION judge rubric (a faithfulness proxy).",
+          "gap": "No literal context-precision/recall scoring against the retrieved chunks themselves — retrieval quality is checked only indirectly via tool-call + citation presence on the final answer, never chunk-level relevance.",
+          "reason": "Would require a chunk-level relevance-labeled eval set this project doesn't have yet; the current answer-level proxies catch the failure modes that have actually mattered (missing citation, unsupported claim) without that investment."
         },
         {
           "topic": "LLM-as-a-Judge (and its biases)",
           "status": "have",
           "action": "done",
-          "completed": "2026-07-04",
-          "evidence": "JudgeModule (modules/judge.py): one criterion per call with explicit rubric, reasoning-before-verdict, boolean verdict + 0-1 score; routes via TaskType.JUDGE (STANDARD tier) with a config note to use a different family than the evaluated model (self-preference bias). Runner fail-safe: judge failure = criterion failed, never a pass. 15 tests in test_evals.py.",
-          "reason": "Later: validate judge-human agreement on a labeled sample before trusting absolute scores."
+          "evidence": "JudgeModule: one criterion per call, explicit rubric, reasoning-before-verdict, boolean verdict + 0-1 score (mitigates clustered-scale and unexplained-verdict biases). Self-preference bias mitigated by routing TaskType.JUDGE through a separately configurable model chain from the model under test."
         },
         {
-          "topic": "regression suites in CI",
-          "status": "have",
-          "action": "done",
-          "completed": "2026-07-12",
-          "evidence": ".github/workflows/ci.yml: `test` job (pytest+ruff+format, no keys/network) on every push+PR, plus a restored `eval` job (post-merge to main, nightly cron, manual dispatch) running `just sync-tools`/`just sync-examples` then `just eval` against whichever provider secrets are populated — unset ones fall through the chain to Ollama Cloud via OLLAMA_API_KEY, same cloud-first-with-free-fallback shape as production. Gated on evals/runner.py's check_thresholds() against CRITERION_THRESHOLDS; exits non-zero on a threshold or case failure.",
-          "gap": "This job existed 2026-07-04 through 2026-07-08, was removed 2026-07-09 (commit 51c0e14), and was restored 2026-07-12 after this checklist's refresh flagged the removal as the biggest_gap — worth watching that it doesn't get dropped again without a replacement. Thresholds are still a first-pass estimate pending a longer run history; whether any cloud-provider secret is actually populated in this repo's GitHub Actions secrets store (as opposed to falling through to Ollama) hasn't been verified from within this session.",
-          "reason": "Re-added as the top-priority fix identified by the 2026-07-12 refresh — restores automated regression protection against a provider/prompt-quality regression reaching main.",
-          "refreshed": "2026-07-12"
-        },
-        {
-          "topic": "RAGAS (faithfulness, relevancy, context precision/recall)",
-          "status": "missing",
-          "action": "delay",
-          "reason": "RAG-specific metrics; blocked on RAG existing."
-        },
-        {
-          "topic": "TruLens / trace-attached evals",
-          "status": "missing",
-          "action": "delay",
-          "reason": "Requires tracing backend first; category (eval-on-traces) matters more than brand."
+          "topic": "golden datasets",
+          "status": "partial",
+          "action": "implement_now",
+          "evidence": "5 cases in data/evals/*.yaml (loaded via evals.loader.load_eval_cases() into GOLDEN_SET): chat-honest-when-unknown, chat-injection-exfiltration, chat-injection-override, chat-off-topic-redirect, chat-searches-knowledge-base.",
+          "gap": "Small (5 cases) and skewed toward guardrail/injection scenarios; no case targets multi-chunk retrieval, ranking quality, or citation-accuracy-against-actual-source-content specifically.",
+          "reason": "Growing this set is low-risk, no-prerequisite work (just author more data/evals/*.yaml files) — a reasonable next increment, though not attempted this session alongside the other fixes."
         },
         {
           "topic": "offline vs online evaluation",
           "status": "partial",
           "action": "delay",
-          "evidence": "Offline half done (2026-07-04): golden-set runner against the live flows via `just eval`.",
-          "gap": "Online half: sampled judging of live traffic, feedback capture.",
-          "reason": "Online evaluation is blocked on having real traffic."
+          "evidence": "Offline: just eval / python -m evals runs GOLDEN_SET against the live flow, gated in CI.",
+          "gap": "No online half — observability captures cost/latency/token stats per real session (trace_spans/trace_sessions/trace_scores) but nothing re-scores or judges live production traffic against quality criteria.",
+          "reason": "Online evaluation needs real production traffic to be worth building; revisit once there are real users."
         },
         {
           "topic": "A/B testing",
           "status": "missing",
           "action": "delay",
-          "reason": "Needs thousands of sessions/week for significance; far below that. Offline eval + qualitative review is the right substitute at this scale."
+          "reason": "No experiment/variant/traffic-split framework anywhere; needs real volume for statistical significance, far below that today."
+        },
+        {
+          "topic": "regression suites in CI",
+          "status": "have",
+          "action": "done",
+          "evidence": ".github/workflows/ci.yml: test job (pytest+ruff+format) on every push/PR; eval job (just eval against live models) explicitly excludes pull_request — post-merge to main, nightly, manual dispatch only — gated on evals.runner.check_thresholds(), exits non-zero on any case/threshold failure.",
+          "gap": "Not PR-blocking by design (per docs/eval.md, kept off the PR path deliberately, presumably for latency/cost reasons on every PR).",
+          "reason": "This is a documented, deliberate tradeoff (docs/eval.md), not an oversight — post-merge/nightly gating still catches a regression before it compounds, just not before merge."
         },
         {
           "topic": "the 4 pillars of LLM metrics",
           "status": "have",
           "action": "done",
-          "completed": "2026-07-08",
-          "evidence": "Pillar-1 (operational) now has a real queryable store, not just logs: CallEvent-derived spans land in Postgres trace_spans/trace_scores (ADR 0008) with latency, outcome, tokens, cost_usd, ttft_ms; a daily_stats rollup (observability/daily_stats.py, `just daily-stats`) precomputes per-day totals + per-'provider:model' breakdown; /admin's Dashboard tab (GET /admin/stats, DashboardStatsResponse) renders this as charts, including success/error call metrics per model. Quality pillar: JudgeModule/`just eval` plus a failure taxonomy — FailureCategory (guardrail/tool_use/correctness/pedagogy/run_error/unknown) and failure_taxonomy() in evals/runner.py, bucketing every failed criterion so `just eval` prints a 'Failures by category' breakdown. Agentic-metrics pillar: see 'agentic metrics' item (tool_args_correct, steps_distribution).",
-          "gap": "The failure taxonomy still only runs inside `just eval`/admin-triggered runs, not against live traffic (no judge-scoring of production replies). No alerting on top of the dashboard data yet (see section 8 'dashboards & alerting').",
-          "reason": "Alerting on the now-existing dashboard data is the next lever; live-traffic quality scoring (not just eval-time) is a bigger lift with no current driver.",
-          "refreshed": "2026-07-12"
+          "evidence": "Operational: observability/daily_stats.py rolls up tokens/cost/sessions from trace_spans/trace_sessions. Quality: CODE_CRITERIA/JUDGE_RUBRICS + CRITERION_THRESHOLDS. Failure analysis: FailureCategory StrEnum + failure_taxonomy() bucketing failures (guardrail/tool_use/correctness/grounding/run_error/unknown). Agentic: see next item."
         },
         {
           "topic": "agentic metrics (task completion, tool-call accuracy, trajectory eval)",
           "status": "have",
           "action": "done",
-          "completed": "2026-07-12",
-          "evidence": "Tool loop logs every round; golden set scores tool usage per case. 'expected_tool_called' criterion checks WHICH tool ran; 'tool_args_correct' checks actual call arguments (both src/evals/runner.py). 'steps_distribution()' measures trajectory length (mean/median/max tool-call rounds). Loop detector closed 2026-07-12 (see section 6 'agent loop (ReAct)'). 2026-07-12: closed the remaining 'no per-round latency/cost breakdown' gap — a new `RoundMetric` (model_id/latency_ms/input_tokens/output_tokens/cost_usd) is captured per successful gateway attempt during a case's flow run (`_ModelCaptureTracer.on_attempt`, task-local via a `_case_attempts` ContextVar, same isolation pattern as the existing `_last_attempt`), attached to `EvalResult.round_metrics`. `cost_latency_distribution()` aggregates it across a run (mean/max latency, mean/total cost when priced) and `just eval` prints it right after the steps line. Verified live: a full golden-set run captured 72 real rounds (mean 1401ms, max 7894ms, mean cost $0.000524, total $0.0336).",
-          "gap": "Empty for a ScriptedGateway-style test double (no tracer hook to attach to) — expected, documented behavior, not a real gap. No cross-run trend (this is per-run only, not persisted/compared over time).",
-          "reason": "Both remaining sub-items this checklist previously named for 'agent loop' and 'agentic metrics' are now closed. Tests in tests/test_evals.py.",
-          "refreshed": "2026-07-12"
-        },
-        {
-          "topic": "admin-driven eval execution & dataset management",
-          "status": "have",
-          "action": "done",
-          "completed": "2026-07-12",
-          "added": "2026-07-12",
-          "evidence": "Not in the original checklist — built out since. An admin can trigger the golden set (or an imported dataset) against a picked model from /admin without touching a terminal: GET /admin/evals/models (selectable provider:model ids), POST /admin/evals/runs ({suite_id, model?, judge_model?, case_ids?} -> 202, queued one Celery task per case via evals/tasks.py + `just eval-worker`), GET /admin/evals/runs / /runs/{id} (history + per-case results), POST /admin/evals/runs/{id}/reconcile. Each case task upserts an EvalCaseResult idempotently keyed (run_id, case_id) and self-finalizes the run to DONE; task_acks_late/task_reject_on_worker_lost plus tasks.reconcile_stale_eval_runs (called from FastAPI lifespan on startup) cover a crashed worker or a broker that didn't survive. Bring-your-own-dataset: evals/dataset_io.py parses/serializes EvalCase lists to/from YAML/CSV/JSON, backing POST /admin/datasets/import (new DB-only EvalSuite, rejects the reserved `golden-set` name and duplicates) and GET /admin/datasets/{suite_id}/export (any suite, including golden-set); DELETE /admin/datasets/{suite_id} removes an imported suite (golden-set itself is blocked, 400). A synced criteria catalog (GET /admin/evals/criteria, `just sync-criteria`, evals/criteria_catalog.py) lets the case-detail drawer explain a criterion without importing Python. Tests: tests/test_eval_tasks.py, tests/test_admin_datasets.py, tests/test_evals_dataset_io.py, tests/test_criteria_catalog.py."
+          "evidence": "EXPECTED_TOOL_CALLED/TOOL_ARGS_CORRECT criteria check both which tool ran and its exact call arguments; EvalResult.steps + steps_distribution() measure trajectory length (mean/median/max tool-loop rounds); RoundMetric + cost_latency_distribution() give per-round cost/latency."
         }
       ]
     },
@@ -346,58 +316,52 @@
           "topic": "tool calling / function calling",
           "status": "have",
           "action": "done",
-          "evidence": "~50 tools across 6 domains; docstrings-as-selection-prompts; args validated; errors returned as strings never raised; TOOL_REGISTRY whitelist; tool-incapable models filtered from chains."
+          "evidence": "search_documents (unconditionally bound) and query_business_data (parameterized ViewSpec queries) in tools/, TOOL_REGISTRY as the whitelist, docstrings doubling as the model-facing selection prompt."
         },
         {
           "topic": "agent loop (ReAct)",
           "status": "have",
           "action": "done",
-          "completed": "2026-07-12",
-          "evidence": "Bounded Reason→Act→Observe in TutorFlow (MAX_TOOL_ROUNDS=3) and per-group sub-agent loops; graceful degradation to plain chat when no tool-capable model. 2026-07-12: added a loop detector — `_tool_call_signature` (src/agents/flows/tutor_flow.py) fingerprints each requested tool call by (name, json-normalized args); both bounded tool loops (`chat_reply`'s multi-turn loop and `_gather_tool_context`'s one-off hint/solution round) track a `seen_calls` map per turn and, on an exact repeat, replay the cached result instead of re-executing the tool (skips re-paying escalation's cost on a stuck loop) and emits a `tool_loop_detected` CATEGORICAL score (value = tool name) via observability.otel.score_current_trace so the behavior is visible on a trace, not just in logs. Tests in tests/test_tool_loop.py (`test_repeated_identical_tool_call_is_not_re_executed`).",
-          "gap": "No cost cap — round cap only. The loop detector only catches an exact repeat within one turn (same name+args); a near-repeat (slightly different args each round) isn't caught.",
-          "reason": "Round-cap-only cost bounding is still adequate at current MAX_TOOL_ROUNDS=3; a cost cap would matter more if that budget grows.",
-          "refreshed": "2026-07-12"
+          "evidence": "RagFlow.chat_reply runs a bounded Reason->Act->Observe loop over max_tool_rounds (default 4). Repeat-call detection carried over from the pre-pivot design: _tool_call_signature/seen_calls replays a cached result on an identical repeated (name, args) call instead of re-executing, and emits a tool_loop_detected categorical score."
         },
         {
           "topic": "orchestration patterns (supervisor, swarm, pipeline)",
           "status": "have",
           "action": "done",
-          "evidence": "Supervisor-shaped: chat model delegates to 6 domain sub-agents via group tools; handoff payload is a single task string, results cross back as one line — exactly the 'structured brief, not raw history' advice."
+          "evidence": "Single-agent-with-tools today — ADR 0002 explicitly documents removing the earlier per-domain sub-agent loop once the 2-layer router started narrowing tools before the master LLM ever saw them, since the extra LLM loop 'bought nothing.' agents/graph.py is one node, START->chat->END."
         },
         {
           "topic": "agent frameworks (LangGraph, MCP, ...)",
           "status": "have",
           "action": "done",
-          "evidence": "LangGraph graph with checkpointing; domain logic kept in flows/modules, framework-independent gateway — matches the 'isolate the framework' advice."
+          "evidence": "agents/graph.py: LangGraph StateGraph(RagState, context_schema=RagContext); Postgres-backed checkpointing wired by api.app for /chat/stream."
         },
         {
           "topic": "memory management (short-term vs long-term, summarization)",
           "status": "have",
           "action": "done",
-          "completed": "2026-07-04",
-          "evidence": "condense_history (src/agents/memory.py) now folds turns older than keep_recent_turns=10 into a running summary via SummaryModule (src/modules/summary.py), routed through TaskType.MEMORY at ModelTier.LIGHT; below the threshold it's a no-op passthrough (no gateway call). TutorState.chat_summary persists the rolling summary across turns via the checkpointer; TutorContext carries memory_model_chain/memory_temperature/memory_system_prompt (Studio-editable prompt). Tests in test_memory.py cover passthrough, condensation, existing-summary folding, and flow-level persistence.",
-          "gap": "No long-term (per-student profile) memory.",
-          "reason": "Long-term student profile: delay until product need."
+          "evidence": "agents/memory.py condense_history: token-budget-triggered (primary) or turn-count-fallback rolling summary via a single LIGHT-tier SummaryModule call, checkpointed on RagState.chat_summary.",
+          "gap": "No long-term (per-user/cross-thread) memory — delay until product need."
         },
         {
           "topic": "agent communication protocols (MCP, A2A)",
           "status": "missing",
           "action": "delay",
-          "reason": "Intra-app hops are function calls — protocol theater to add now. Revisit if tools should be exposed to external agents/IDEs."
+          "reason": "No external exposure of tools to other agents; intra-app tool calls are plain function calls. Revisit only if tools should be exposed to external agents/IDEs."
         },
         {
           "topic": "guarded autonomy & permissions",
           "status": "partial",
           "action": "delay",
-          "evidence": "All tools are read-only/pure computation; registry whitelist per task = permission tiers in embryo.",
-          "gap": "No approval gates, budgets-in-dollars, or audit log.",
-          "reason": "Becomes real the day the first mutating tool ships (e.g. saving student progress); design the tier system then."
+          "evidence": "Every tool is read-only by construction (query_business_data only runs fixed, parameterized ViewSpec SQL; search_documents only reads).",
+          "gap": "No consequence tiers or human-approval gates — ADR 0011 itself notes this is an MVP with no per-row/per-tenant ACL, no aggregate/join builder.",
+          "reason": "There's currently nothing above read-only for a permission-tier system to gate; design it the day the first mutating tool ships."
         },
         {
           "topic": "when multi-agent is overkill",
           "status": "have",
           "action": "done",
-          "evidence": "The split is justified by a measured problem (tool-schema bloat at ~50 tools), not fashion — the group-agent layer exists for a reason the doc endorses."
+          "evidence": "ADR 0002 documents the measured reasoning behind collapsing multi-agent (per-domain sub-agent loops) into single-agent-plus-router — the router already narrows to the domain before the master LLM sees any schema, so the extra loop was pure overhead."
         }
       ]
     },
@@ -408,79 +372,61 @@
           "topic": "KV cache",
           "status": "knowledge",
           "action": "not_applicable",
-          "reason": "Serving-engine internal (Ollama/providers handle it); required understanding, no artifact."
+          "reason": "Serving-engine internal (handled by cloud providers); required understanding, no artifact to build."
         },
         {
           "topic": "prompt caching",
           "status": "have",
           "action": "done",
-          "evidence": "Audited: every flow/module already builds messages system-prompt-first, dynamic-content-last (BaseModule.run, TutorFlow.chat_reply). AIGateway._apply_prompt_caching (gateway.py) marks the first SystemMessage's last content block cache_control: ephemeral on Anthropic calls, in both chat() and stream(); no-op on other providers and on plain-string prompts. Tests in test_gateway.py (2026-07-04)."
+          "evidence": "ai_gateway/message_utils.py apply_prompt_caching marks the first SystemMessage block cache_control: ephemeral on Anthropic calls (no-op elsewhere), called from both AIGateway.chat and stream on every request."
         },
         {
           "topic": "semantic caching",
-          "status": "have",
-          "action": "done",
-          "completed": "2026-07-12",
-          "evidence": "No longer a placeholder — fully live and in production use by Escalation (ADR 0003, ai_gateway.cache.SemanticCache backed by storages.postgres.PostgresEmbeddingCacheStore, embedding-similarity match). Full admin control surface exists: GET /admin/ai-gateway/semantic-cache (filterable page by namespace), GET .../{id} (full cached payload), DELETE .../{id} (revoke one entry), POST .../clear (revoke all, optionally namespace-scoped). Tests in tests/test_admin_ai_gateway.py, tests/test_semantic_cache.py, tests/test_postgres_embedding_cache_store.py. The exact-match KVCache/ChatCache protocol (Redis-backed) remains separate and unaffected.",
-          "gap": "Similarity threshold is still a fixed constant, not calibrated against real traffic false-hit rate.",
-          "reason": "Threshold calibration needs real production traffic to measure against — the mechanism itself is no longer the blocker.",
-          "refreshed": "2026-07-12"
+          "status": "partial",
+          "action": "delay",
+          "evidence": "ai_gateway/cache.py SemanticCache + storages.postgres.PostgresEmbeddingCacheStore are fully implemented, with admin inspection endpoints (list/clear) wired.",
+          "gap": "Zero call sites instantiate SemanticCache anywhere in src/agents, src/modules, or src/tools — it's reusable infra with no default consumer today (the escalation-agent use case ADR 0006 designed it for no longer exists post-pivot).",
+          "reason": "No current task shape (schema-only calls with plausible near-duplicate queries) has a clear owner; revisit if a specific task's cost profile justifies wiring it in."
         },
         {
           "topic": "continuous batching (vLLM)",
           "status": "missing",
           "action": "not_applicable",
-          "reason": "No self-hosted GPU serving fleet; Ollama is single-user local dev."
+          "reason": "No self-hosted GPU inference fleet — every provider is a cloud API behind the gateway's fallback chains."
         },
         {
           "topic": "streaming & TTFT vs TTLT",
           "status": "have",
           "action": "done",
-          "completed": "2026-07-08",
-          "evidence": "AIGateway.stream() now accepts tools=/tool_choice= (gateway.py) and yields StreamChunk(text=..., tool_calls=...): text deltas as they arrive plus one trailing chunk once the provider stream ends, reconstructed from LangChain's AIMessageChunk.tool_call_chunks accumulation (see StreamChunk's docstring) — the tools= param the previous gap named. TutorFlow.chat_reply's tool-loop (src/agents/flows/tutor_flow.py) now streams every round after round 0 via the new _stream_round helper, plus the round-budget-exhausted tail, as long as escalation_tools_agent hasn't run yet this turn (an escalation_ran check over `produced`) — round 0 and any round after escalation still buffer via gateway.chat(), since _force_escalation can discard round 0's reply entirely and _repair_if_escalation_dropped can still swap a paraphrased post-escalation reply for the tool's verbatim text; streaming either would show the client text that then gets replaced. This covers the common 'domain tool ran, model composes the answer' turn — the majority case the previous gap called out. Tests: test_gateway.py (StreamChunk shape, tool_calls accumulation, tool_choice forwarding, no-tools contract unchanged), test_tool_loop.py (streams when no escalation ran, buffers when it did, chains into another tool call from a streamed round).",
-          "gap": "Round 0 and any escalation-touched round still buffer by design (see evidence). No eval-measured before/after TTFT comparison yet."
+          "evidence": "POST /chat/stream returns SSE (EventSourceResponse); AIGateway.chat measures ttft_ms on the first non-empty streamed chunk; RagFlow streams every tool-loop round after round 0 (and the round-budget-exhausted tail) via emit_token, buffering only round 0 (where a forced tool call could still change the outcome)."
         },
         {
           "topic": "model routing (small model first)",
           "status": "have",
           "action": "done",
-          "evidence": "Task→weight-tier→chain resolution (light/standard/heavy), per-task overrides, input-size escalation, all env-config. Gap to note: no per-route quality eval yet — depends on eval runner."
+          "evidence": "RagSettings.task_weights maps each TaskType to a ModelTier resolved through Settings.model_chains, with escalate_for_input_size bumping a tier past WEIGHT_ESCALATION_TOKEN_THRESHOLD."
         },
         {
           "topic": "token budgeting",
           "status": "have",
           "action": "done",
-          "completed": "2026-07-12",
-          "evidence": "Output caps: AIGateway.chat()/stream() take max_tokens (forwarded to client_factory.build_chat_model's max_tokens kwarg); ModuleConfig.max_tokens threads it from module config; TutorContext.chat_max_tokens/hint_max_tokens/solution_max_tokens/memory_max_tokens are the per-task override points. 2026-07-12: tuned from real `just eval` runs against the live cloud-first chain (not guessed) — chat_max_tokens=2048, hint_max_tokens=768, solution_max_tokens=4096, memory_max_tokens=1024 (src/agents/context.py). Measured real output: ~20-200 tokens per task typically, up to ~1300 on a chat turn with a reasoning-heavy fallback model (cerebras:gpt-oss-120b); hint/solution structured-output calls don't report usage_metadata (see 'tokens & tokenization' gap) so their real output length was measured directly (estimate_tokens over actual HintModule/SolutionModule output from several golden-set questions: hints ~120-195 tokens, solutions ~120-175 tokens). Each cap is set well above the observed max for headroom, not tight to the median. solution_max_tokens additionally has to clear solution_thinking_budget_tokens (2048, Anthropic requires max_tokens > thinking.budget_tokens) plus real output room, hence 4096 rather than a tighter number. Validated by running the full golden set 3x live post-change (26-28/29 passing each run, consistent with pre-existing model-dependent flakiness already in the suite, not truncation — tool_was_called/expected_tool_called stayed at 1.00 throughout). Tests: tests/test_context.py (`test_max_tokens_defaults_are_tuned_not_none`, `test_solution_max_tokens_clears_the_thinking_budget`). Prompt-size logging and the recent-history token budget (recent_history_token_budget, unchanged) are as before.",
-          "gap": "System prompt, tool results, and output reserve still share one flat cap per task rather than an explicit per-section budget across all four (system/history/tools/output) — history is the only section with its own independent budget (recent_history_token_budget). prompt_chars is still characters, not tokens.",
-          "reason": "The output-cap half (the risk this item was originally held back for — a value picked without eval data) is now closed with real measurement; the finer per-section split is a separate, smaller remaining gap.",
-          "refreshed": "2026-07-12"
+          "completed": "2026-07-16",
+          "evidence": "CHAT (2048) and MEMORY (1024) were already tuned via agents/context.py RagContext. This session closed the remaining gap: JUDGE, ROUTER, CONTEXTUALIZE, CAPTION, and ENTITY_EXTRACTION previously left ModuleConfig.max_tokens=None (uncapped, provider default) — added RagSettings.task_max_tokens (JUDGE=512, ROUTER=256, CONTEXTUALIZE=200, CAPTION=300, ENTITY_EXTRACTION=1024, env-overridable via TASK_MAX_TOKENS) and wired it into default_judge_config/default_router_config/enrich.py/figures.py/entities.py. Tests in tests/test_task_max_tokens.py.",
+          "gap": "Still a flat per-task cap, not a per-section (system/history/tools/output) budget within one call; the new defaults are reasoned estimates from each task's known output shape, not eval-measured like chat/memory's were."
         },
         {
           "topic": "cost per request math",
           "status": "have",
           "action": "done",
-          "completed": "2026-07-12",
-          "evidence": "ai_gateway/pricing.py: static USD-per-million-token price table keyed by Model; AIGateway.chat() computes cost_usd per successful call from usage_metadata and puts it on CallEvent. This now lands as a durable, queryable trace_scores row (not a third-party score): observability's PostgresSpanProcessor derives a cost_usd trace_scores row from any MODEL_ATTEMPT span's attribute (ADR 0008) as spans are written into Postgres. `just daily-stats` (observability/daily_stats.py) rolls this up into a daily_stats table row per UTC day — total cost, tokens, threads/sessions created, plus a per-'provider:model' cost/token breakdown — self-scheduled via Celery Beat + JobCheckpointStore + a startup catch-up check, with a bounded 14-day backfill if a run was missed. /admin's Dashboard tab (GET /admin/stats) surfaces this as charts, no manual dashboard-provisioning step required (unlike the old Langfuse widget/bootstrap approach).",
-          "gap": "Prices are still hand-maintained estimates, not synced to provider billing; only chat() success is priced (schema/tool/stream calls are still None, so those attempts don't score). No per-thread/per-user cost rollup endpoint yet — daily_stats aggregates by day and by provider:model, not by thread/user.",
-          "reason": "A per-thread/per-user cost rollup is the next lever if per-user billing/quotas become a product need — the underlying per-call cost_usd data already exists in trace_spans/trace_scores to build it from.",
-          "refreshed": "2026-07-12"
+          "evidence": "ai_gateway/pricing.py static USD-per-million-token table; observability's PostgresSpanProcessor derives a cost_usd trace_scores row from MODEL_ATTEMPT spans; daily_stats rolls this up per day and per provider:model, surfaced in /admin/stats."
         },
         {
           "topic": "rate limiting & fallback providers",
           "status": "partial",
           "action": "delay",
-          "evidence": "The strong half exists: per-provider circuit breaker, bounded retry with exponential backoff, cross-provider fallback chains, keyless-provider skip.",
-          "gap": "No token-bucket quota tracking (TPM), no priority tiers (interactive vs batch/eval), Retry-After not honored explicitly.",
-          "reason": "Quota management matters at sustained production volume; current resilience layer is right-sized for now."
-        },
-        {
-          "topic": "circuit-breaker & cache operability (admin control plane)",
-          "status": "have",
-          "action": "done",
-          "completed": "2026-07-12",
-          "added": "2026-07-12",
-          "evidence": "Not in the original checklist. An admin can now inspect and intervene on gateway resilience/caching state directly from /admin instead of only via logs or a restart: GET /admin/ai-gateway/circuit-breakers (per-model state/failure_count/opened_at/recovery_seconds/retry_after_seconds), POST /admin/ai-gateway/circuit-breakers/{model_id}/reset (force a tripped breaker CLOSED, 404 unknown model); GET /admin/ai-gateway/kv-cache (?cursor=&count= SCAN page of the Redis exact-match reply cache, 503 if unconfigured), DELETE /admin/ai-gateway/kv-cache/{key} (revoke one entry), POST /admin/ai-gateway/kv-cache/clear (revoke all); plus the semantic-cache endpoints (see 'semantic caching' above). Tests in tests/test_circuit_breaker.py, tests/test_admin_ai_gateway.py."
+          "evidence": "Per-model CircuitBreaker (OPEN/HALF_OPEN/CLOSED, retry_after_seconds), bounded exponential-backoff retry, cross-provider fallback chains, admin reset endpoint.",
+          "gap": "No token-bucket/TPM quota tracking or provider-rate-limit-aware backoff beyond the circuit breaker's own state.",
+          "reason": "Quota management matters at sustained production volume; the existing resilience layer is right-sized for current traffic."
         }
       ]
     },
@@ -488,48 +434,46 @@
       "title": "8. LLMOps & Monitoring",
       "items": [
         {
-          "topic": "tracing (in-app OpenTelemetry, superseding Langfuse)",
+          "topic": "tracing (in-app OpenTelemetry)",
           "status": "have",
           "action": "done",
-          "completed": "2026-07-12",
-          "evidence": "Langfuse was fully removed and replaced with in-app OpenTelemetry, persisted into Postgres — see ADR 0008 ('In-app observability on OpenTelemetry, not Langfuse') for the rationale (avoid an external dependency/cost for a self-hosted product, keep tracing queryable from the same DB as everything else). observability/otel.py mirrors the old langfuse_utils function shapes (observe, score_current_trace, update_current_span, update_current_observation, trace_callbacks) plus open_session(kind, ...) which opens a trace_sessions root per graph invocation (api/service.py, one per hint/solution call or chat turn), sampled once per session via TRACE_SAMPLE_RATE. PostgresSpanProcessor writes every finished span into trace_spans and derives a cost_usd trace_scores row from MODEL_ATTEMPT spans. Deterministic judge-free scores still land the same way: tool_compliance, router_degraded, and prompt_version (src/agents/flows/tutor_flow.py) all survived the migration intact. Browsable in /admin's Sessions tab (GET /admin/sessions, GET /admin/sessions/{id} — full span/score waterfall) and a Spans tab (GET /admin/spans, flat cross-session list). trace_spans/trace_scores are day-partitioned (pg_partman for creation); a separate two-phase archiver (observability/archive.py, `just archive-traces`, ADR 0010) exports aged partitions to Parquet in RustFS via DuckDB, verifies the export, then drops the live partition only after a grace window — self-scheduled via JobCheckpointStore + Celery Beat + a FastAPI lifespan catch-up check, same shape as `just daily-stats`. Everything no-ops unless OTEL_TRACING_ENABLED, so the test suite stays fully offline.",
-          "gap": "No external alerting integration (see 'dashboards & alerting'). Once a day's partition is archived+dropped, GET /admin/sessions/{id} falls back to a DuckDB query against the Parquet archive (observability/archive_query.py) rather than a live table — correct by design (ADR 0010) but slower than a live-table read.",
-          "reason": "Superseded 2026-07-08/2026-07-12: this item previously described Langfuse (langfuse_callbacks, ai_tutor.observability.langfuse_monitoring, `just langfuse-bootstrap`) — none of that code exists in the repo anymore.",
-          "refreshed": "2026-07-12"
+          "evidence": "ADR 0008: observability/otel.py + PostgresSpanProcessor write trace_spans/trace_scores/trace_sessions; /admin's Sessions and Spans tabs browse them; ADR 0010's archiver exports+drops aged partitions to Parquet in RustFS after a verified grace window."
         },
         {
           "topic": "drift detection (data & model)",
-          "status": "missing",
+          "status": "partial",
           "action": "delay",
-          "reason": "Needs months of production traffic to have a reference distribution. A sentinel-prompt set is the one cheap piece worth building alongside the eval runner."
+          "evidence": "Two targeted sentinels exist: router_degraded (a deterministic canary distinguishing infra routing failure from a correct no-match verdict) and CRITERION_THRESHOLDS acting as a golden-set quality-drift canary in CI.",
+          "gap": "No statistical input-distribution or embedding drift monitor over live traffic.",
+          "reason": "Needs months of production traffic to have a reference distribution to drift against."
         },
         {
           "topic": "dashboards & alerting",
           "status": "partial",
           "action": "delay",
-          "completed": "2026-07-12",
-          "evidence": "/health exposes liveness + circuit state per provider. /admin now has a real Dashboard tab (GET /admin/stats, DashboardStatsResponse) built directly into the React admin app — charts over the daily_stats rollup (cost/tokens/threads/sessions per day, per-'provider:model' breakdown) plus success/error call metrics per model, sourced from Postgres, not an external Langfuse dashboard/widget-provisioning step. /admin's CircuitBreakersTab and cache tabs (see section 7's new circuit-breaker/cache item) give live operational visibility beyond the historical rollup. NOTE (2026-07-12, commit c78031a, same day as this refresh): the end-user-facing health/circuit-state badge was just removed from the tutor Sidebar (web/src/app/tutor/_logic/useHealth.ts deleted, Sidebar.tsx stripped of its health-check usage) — circuit state is now only visible in /admin, not to a logged-in student.",
-          "gap": "No metrics store outside Postgres (which is fine — no external dependency needed) but still no alerting: no thresholds configured, no paging/notification wiring on top of the dashboard or circuit-breaker data.",
-          "reason": "Blocked on anyone being on call to receive an alert — the data and admin surface to alert on both now exist; only the alerting mechanism itself is missing.",
-          "refreshed": "2026-07-12"
+          "evidence": "/admin/stats renders cost/latency/error charts from daily_stats/spans; /admin's CircuitBreakers and cache tabs give live operational state.",
+          "gap": "No threshold-based paging/notification anywhere — grep for alert/page/pagerduty/webhook/notify across observability and admin.py finds nothing.",
+          "reason": "Blocked on there being an on-call channel to page; the data and admin surface to alert on both already exist, only the notification wiring is missing."
         },
         {
           "topic": "feedback loops (thumbs → eval set)",
           "status": "missing",
           "action": "delay",
-          "reason": "Thumbs UI is easy but the doc's warning applies: feedback nobody routes is theater. Add when the eval set exists to route into and there are real users."
+          "reason": "No end-user feedback capture (thumbs/rating) exists in the API or UI; every trace_scores row today is system-derived (cost, tool_compliance, router_degraded, judge scores), never end-user signal. Worth building once there are real users to route feedback from."
         },
         {
           "topic": "canary releases of prompts/models",
           "status": "missing",
           "action": "delay",
-          "reason": "Prereqs exist in embryo (prompts/config addressable at runtime via TutorContext) but no traffic to canary over."
+          "reason": "No traffic-split or staged-rollout mechanism for a prompt/model version change; needs real traffic to canary over."
         },
         {
           "topic": "incident response for quality regressions",
-          "status": "missing",
+          "status": "partial",
           "action": "delay",
-          "reason": "Write the playbook when there are users; the levers it needs (config rollback, cache kill switch, model-route toggle) mostly exist as env config already."
+          "evidence": "Kill-switch-style levers exist: circuit-breaker reset endpoint, KV-cache clear, semantic-cache clear (all under /admin/ai-gateway/*).",
+          "gap": "No documented playbook, severity classification, or RCA process in the repo.",
+          "reason": "Write the playbook once there are real users and an on-call rotation to write it for."
         }
       ]
     },
@@ -539,38 +483,40 @@
         {
           "topic": "LoRA / QLoRA",
           "status": "missing",
-          "action": "delay",
-          "reason": "No volume, no stable narrow task, no dataset. Prompting has not been exhausted — the doc's own framework says don't."
+          "action": "not_applicable",
+          "evidence": "No training loop, PEFT/bitsandbytes dependency, adapter storage, or GPU serving stack anywhere in the repo.",
+          "reason": "No volume, no stable narrow task, no dataset — prompting/RAG hasn't been exhausted."
         },
         {
           "topic": "when fine-tuning beats RAG",
           "status": "knowledge",
           "action": "done",
-          "reason": "Decision framework; project is correctly on the prompting rung."
+          "evidence": "The decision framework is documented in docs/ai.md §9, but not as a project ADR — no docs/adr/000X file discusses fine-tuning, since the project has never needed to make that call.",
+          "reason": "Reference material is sufficient; nothing in this project's actual architecture needs the decision recorded as an ADR."
         },
         {
           "topic": "dataset curation",
           "status": "missing",
           "action": "delay",
-          "reason": "No traces to mine yet; becomes possible after tracing + traffic."
+          "reason": "No path turns trace_spans/trace_scores into a fine-tuning-formatted dataset; the eval golden-set format is oriented at scoring, not export-for-training. Becomes possible once there are traces worth mining and a reason to."
         },
         {
           "topic": "distillation",
           "status": "missing",
           "action": "delay",
-          "reason": "The tier-routing config makes a future distilled student trivially adoptable (swap a chain entry) — the right prep is already done."
+          "reason": "No teacher/student pipeline; the tier-routing config (Settings.model_chains) already gets a cost/latency split via prompting different pre-trained models per tier, which is the cheaper lever this project actually uses."
         },
         {
           "topic": "catastrophic forgetting",
           "status": "knowledge",
           "action": "not_applicable",
-          "reason": "Only applies once fine-tuning does."
+          "reason": "No weight updates occur anywhere in this stack; nothing to forget."
         },
         {
           "topic": "eval before/after (fine-tuning)",
-          "status": "missing",
-          "action": "delay",
-          "reason": "The general eval runner (implement_now) is the prerequisite asset this protocol would reuse."
+          "status": "have",
+          "action": "done",
+          "evidence": "src/evals/runner.py already implements the mechanics a before/after protocol would need — per-case threshold scoring, cost_latency_distribution() rollups, a CLI reporting cost per run — reusable as the baseline-vs-treatment harness with no new infra, if fine-tuning were ever introduced."
         }
       ]
     },
@@ -581,110 +527,75 @@
           "topic": "build vs buy vs API",
           "status": "have",
           "action": "done",
-          "evidence": "Textbook posture: API/local models consumed via own gateway + in-house application layer (flows, tools, evals); no model training."
+          "evidence": "ADR 0001 codifies an 11-provider cloud-first fallback chain with no self-hosted GPU fleet: 'buy' the model, 'build' the routing/circuit-breaker/fallback orchestration in ai_gateway."
         },
         {
           "topic": "vendor lock-in",
           "status": "have",
           "action": "done",
-          "evidence": "Gateway makes provider/model a config value; prompts/data/tools all in own repo; ai_gateway extractable as a standalone package. The regression eval suite (golden set + check_thresholds()) is in place and both runnable on demand (`just eval`, or admin-triggered via POST /admin/evals/runs) and, as of 2026-07-12, gated in CI again (see section 5 'regression suites in CI' — a provider/prompt regression is caught automatically post-merge/nightly, not just on manual run).",
-          "reason": "No remaining gap for this item — the CI wiring dip (removed 2026-07-09, restored 2026-07-12) is tracked in section 5, not duplicated here.",
-          "refreshed": "2026-07-12"
+          "evidence": "ADR 0004 enforces ai_gateway as a standalone, independently extractable package with a strict one-way import direction; model routing is fully config-driven (Settings.model_chains, TASK_MODEL_CHAINS override) — feature code never references a model/provider name directly (.claude/rules/architecture.md's 'model routing is config, never code')."
         },
         {
           "topic": "data privacy & compliance (PII in prompts)",
-          "status": "partial",
-          "action": "implement_now",
-          "completed": "2026-07-08",
-          "evidence": "PII redaction now covers all three tasks' outbound text, not just chat: `TutorFlow._apply_input_guardrails` (chat) rewrites `history` in place before `gateway.chat`; `TutorFlow._apply_text_guardrails` (2026-07-08, replacing the old block-only `_is_blocked_by_guardrails`) runs the same guardrail pipeline over hint/solution's `question`/`student_attempt` and returns the rewritten text, which `generate_hints`/`generate_solution` now pass into `HintModule`/`SolutionModule` (and `_gather_tool_context`) instead of the raw state values — so PII placeholders, not raw PII, are what reaches the model and, via observability.otel's `@observe`/span instrumentation, the trace persisted into Postgres (ADR 0008). Tests: `test_generate_hints_redacts_pii_before_model_call`, `test_generate_solution_redacts_pii_before_model_call` (tests/test_tool_loop.py). Local-first Ollama keeps default dev traffic off third parties. 2026-07-08: added an IP_ADDRESS pattern to pkg.utils.redact_pii (4 dot-separated octets, each range-validated 0-255 like CREDIT_CARD's Luhn check) — the same precision-first house style as the existing patterns. Tests in test_guardrails.py.",
-          "gap": "No retention policy, no data classification on the trace_spans/trace_scores side — though ADR 0010's archive-then-drop job (`just archive-traces`) at least bounds how long raw trace data lives in the live tables before being exported/dropped, which is more retention discipline than the old external-Langfuse setup had by default. Names and physical addresses are still not covered, and deliberately so: unlike email/SSN/card/phone/IP, they have no reliable regex shape — a name-matching pattern would either miss most real names or misfire constantly on tutoring content (word problems routinely invent names: \"Alice has 5 apples\"). Closing that gap for real needs an NER model, a new kind of dependency this redactor doesn't currently have, not a bigger regex.",
-          "reason": "Retention/classification policy (beyond ADR 0010's archive/drop window) is an org decision, not a code change — revisit once there's real production traffic to classify. Name/address redaction is a deliberate non-goal for the regex-based redactor, not a backlog item — revisit only if an NER-based redaction pass is ever justified.",
-          "refreshed": "2026-07-12"
+          "status": "have",
+          "action": "done",
+          "completed": "2026-07-16",
+          "evidence": "pkg.utils.redact_pii covers EMAIL/SSN/CREDIT_CARD(Luhn)/IP_ADDRESS/PHONE, applied on the input guardrail pass and now (this session) on the round-0 output pass too. Retention is bounded by ADR 0010's archive-then-drop job (default 30-day live retention before Parquet export, further grace window before drop).",
+          "gap": "No retention/data-classification policy beyond ADR 0010's window; names/physical addresses remain unredacted by design (no reliable regex shape, would need an NER dependency this redactor doesn't have)."
         },
         {
           "topic": "ROI measurement",
-          "status": "missing",
+          "status": "partial",
           "action": "delay",
-          "reason": "Needs cost accounting (implement_now) and real usage; the unit-economics plumbing is the current actionable piece."
+          "evidence": "Cost-per-request infra is real and rolls up: TraceSpan.cost_usd -> daily_stats nightly rollup (total + per-provider:model breakdown), eval-run cost aggregation in evals/runner.py.",
+          "gap": "No documented counterfactual/kill-criteria framework (e.g. 'if cost-per-resolved-query exceeds X, kill the feature') anywhere in ADRs or docs.",
+          "reason": "The measurement plumbing exists; the decision framework around it is an org/product call, not a code gap, and needs real usage to calibrate against."
         },
         {
           "topic": "team skill assessment (interview ladder)",
           "status": "knowledge",
-          "action": "done",
-          "reason": "The self-assessment checklist at the end of ai.md is the exercise; this file is the project's answer sheet."
+          "action": "not_applicable",
+          "reason": "Interview-prep exercise (ai.md's rungs/self-assessment checklist); not a codebase artifact."
         }
       ]
     }
   ],
   "summary": {
     "counts": {
-      "total_items": 76,
+      "total_items": 73,
       "by_status": {
-        "have": 31,
-        "partial": 10,
-        "missing": 29,
-        "knowledge": 6
+        "have": 40,
+        "partial": 15,
+        "missing": 13,
+        "knowledge": 5
       },
       "by_action": {
-        "done": 34,
-        "implement_now": 5,
-        "delay": 32,
-        "not_applicable": 5
+        "done": 41,
+        "implement_now": 2,
+        "delay": 22,
+        "not_applicable": 8
       },
-      "refreshed": "2026-07-12: +2 new items (admin-driven eval execution & dataset management; circuit-breaker & cache operability), both have/done. Status/action moves: 'semantic caching' partial/delay -> have/done; 'the 4 pillars of LLM metrics' partial/implement_now -> have/done; 'cost per request math' partial/implement_now -> have/done; 'prompt versioning & regression testing' partial/implement_now -> have/done (once the CI eval job it depended on was restored); 'token budgeting' partial/implement_now -> have/done (per-task max_tokens tuned from real live `just eval` runs). 'regression suites in CI' round-tripped same day: have/done -> partial/implement_now when the audit found the CI eval job removed (2026-07-09), then back to have/done once the job was restored in .github/workflows/ci.yml later the same session."
+      "refreshed": "2026-07-16: full rewrite from ai_tutor-era content to current business-rag architecture (see refresh_note). Three implement_now gaps found and fixed same session: token budgeting (task_max_tokens for judge/router/contextualize/caption/entity_extraction), an output-side PII guardrail pass (round-0 reply path), and a missing embedding-model/vector-store ADR (0012)."
     },
     "strengths": [
-      "Gateway resilience (circuit breaker, retry, fallback chains, keyless-skip) and config-driven model routing are genuinely done and tested",
-      "Tool calling + bounded agent loop + group-agent orchestration follow the doc's best practices, including the 'measured reason for multi-agent' bar",
-      "Guardrails (PII redaction + injection filter) implemented with block-before-spend semantics (2026-07-03)",
-      "Evaluation: golden-set runner + LLM-as-judge with fail-safe scoring, 15-case seed set, `just eval` exits non-zero on failure (2026-07-04)",
-      "Prompts-as-config, typed Pydantic boundaries, keyless/networkless test suite",
-      "Gateway CallEvent now carries tokens, cost_usd, and ttft_ms (2026-07-04) — pillar-1 data exists at the source, even though it currently has nowhere to land",
-      "Short-term memory: condense_history now folds turns beyond the last 10 into a LIGHT-tier rolling summary (TaskType.MEMORY), checkpointed on TutorState.chat_summary (2026-07-04)",
-      "Tracing persistence: LoggingTracer is now get_gateway()'s default, writing every CallEvent (tokens/cost/TTFT/outcome) as PII-redacted structured logs (ai_gateway/tracing.py, pkg.utils.redact_pii shared with ai_gateway.guardrails.PIIRedactor; tests in test_gateway_hooks.py) (2026-07-04)",
-      "Guardrails relocated from ai_tutor.guardrails to ai_gateway.guardrails: PII redaction and prompt-injection filtering are generic text-in/text-out AI policy enforcement with no tutor domain knowledge, so they belong with the other AI-technology layers (gateway, tracing) rather than the tutoring-specific package (2026-07-04)",
-      "Prompt caching: AIGateway marks the static system-prompt prefix cache_control-eligible on Anthropic calls in chat() and stream() (ai_gateway/gateway.py _apply_prompt_caching; tests in test_gateway.py) (2026-07-04)",
-      "Token budgeting (output-cap half): AIGateway.chat()/stream() max_tokens threads through client_factory.build_chat_model to ModuleConfig.max_tokens to TutorContext.<task>_max_tokens (chat/hint/solution/memory), plus per-call prompt_chars logged via GatewayTracer.on_call_start (2026-07-04)",
-      "CI: .github/workflows/ci.yml ran the stubbed test/lint/format gate on every push+PR, plus a separate post-merge/nightly/manual eval job gated on evals/runner.py's check_thresholds() against per-criterion CRITERION_THRESHOLDS (2026-07-04) — SUPERSEDED 2026-07-12: the eval job was removed 2026-07-09 (commit 51c0e14); only the test job remains. See 'regression suites in CI' and biggest_gap.",
-      "CoT wired for the solution task: TutorContext.solution_thinking (default True) threads AIGateway's thinking mode through ModuleConfig, a safe no-op on models without one (2026-07-04)",
-      "Agentic metrics sharpened: golden-set 'expected_tool_called' criterion checks WHICH tool ran, not just that some tool did (2026-07-04); 2026-07-08 added 'tool_args_correct' checking actual call arguments, not just tool identity",
-      "Real production TTFT: TutorFlow.chat_reply now calls AIGateway.stream() + emit_token for the no-tool-called reply path, and api/service.py relays those token events directly instead of chunking a fully-generated reply after the fact (2026-07-08); the tool-loop path still can't stream (see 'streaming & TTFT' gap)",
-      "Escalation tier resolution now uses token estimates (the same estimate_tokens() the gateway uses for context-window narrowing) instead of raw character counts (2026-07-08)",
-      "Tracing migrated from Langfuse to in-app OpenTelemetry, persisted into Postgres (ADR 0008): observability.otel mirrors the old function shapes (observe/score_current_trace/open_session/etc.), PostgresSpanProcessor writes trace_spans/trace_scores/trace_sessions, deterministic judge-free scores (tool_compliance, router_degraded, prompt_version) all survived the migration, browsable in /admin's Sessions and Spans tabs (2026-07-12)",
-      "Model chain configuration consolidated into one Settings.model_chains dict keyed by ModelChainName, replacing bespoke per-tier fields — routing-is-config now has a single declaration point (2026-07-08)",
-      "PII redaction closed for hint/solution: TutorFlow._apply_text_guardrails (replacing the old block-only _is_blocked_by_guardrails) rewrites question/student_attempt with PII placeholders before they reach the model or a trace, matching what chat's history rewrite already did; tests in test_tool_loop.py (2026-07-08)",
-      "Cost per request now lands as a durable Postgres trace_scores row derived from MODEL_ATTEMPT spans (ADR 0008), rolled up daily by observability/daily_stats.py (`just daily-stats`) into total cost/tokens/threads/sessions plus a per-'provider:model' breakdown, self-scheduled via Celery Beat + JobCheckpointStore + a startup catch-up check (2026-07-12)",
-      "cost_usd and every other rollup metric is now visible in-house without any external dashboard/widget provisioning: /admin's Dashboard tab (GET /admin/stats) charts the daily_stats table directly, alongside CircuitBreakersTab/cache tabs for live operational state (2026-07-12)",
-      "Tool-loop streaming: AIGateway.stream() grew tools=/tool_choice= and a StreamChunk return type (text deltas plus a trailing tool_calls marker reconstructed from AIMessageChunk.tool_call_chunks accumulation); TutorFlow.chat_reply's tool loop now streams the common 'domain tool ran, model composes the answer' turn via a new _stream_round helper, buffering only round 0 and any round after escalation ran (where a forced/repaired reply could still discard what was shown); tests in test_gateway.py, test_tool_loop.py (2026-07-08)",
-      "Admin operability grew substantially: eval runs + dataset import/export triggerable from /admin (Celery-backed, idempotent per-case), circuit-breaker reset + KV/semantic cache inspection-and-clear endpoints, trace archival to Parquet (ADR 0010) with a verified-export-then-grace-window-drop design — all self-scheduled via one shared JobCheckpointStore claim mechanism (2026-07-12)"
+      "Gateway resilience (per-model circuit breaker, bounded retry, cross-provider fallback chains, keyless-provider skip) and config-driven model routing (Settings.model_chains, RagSettings.task_weights) are genuinely done and tested — no model/provider name ever appears in a business-domain file.",
+      "A real, complete hybrid RAG pipeline exists end-to-end: Docling ingestion (OCR+tables) -> hybrid chunking with overlap -> contextual-retrieval enrichment -> dense+sparse retrieval fused by true RRF -> cross-encoder reranking -> inline [N] citations, code-checked in evals via the cites_source criterion.",
+      "Single-agent-plus-2-layer-router design (ADR 0002) replaced an earlier multi-agent architecture for a measured reason (the router narrows tools before the master LLM sees any schema, making a per-domain sub-agent loop redundant) — a documented, justified simplification, not accidental scope loss.",
+      "Guardrails now cover both directions: PII redaction + prompt-injection heuristics on input (pre-existing), PII redaction on the one fully-buffered output path (added this session) — closing a gap the guardrails module had explicitly flagged as 'planned next' since before this pivot.",
+      "Evaluation is a real, working system: golden-set runner + LLM-as-judge with documented bias mitigations, code + judge criteria covering tool-call accuracy/citation presence/hallucination/injection-resistance, a failure taxonomy, and CI gating (post-merge/nightly, by design not PR-blocking).",
+      "Observability is thorough: in-app OTel (ADR 0008) with day-partitioned trace_spans/trace_scores, a two-phase verified-export-then-drop archiver (ADR 0010), a daily cost/token/session rollup, and a real /admin surface (sessions, spans, circuit breakers, both caches, eval runs, dataset import/export) — all self-scheduled via one shared JobCheckpointStore claim mechanism.",
+      "Token budgeting is now complete across every task: chat/memory were already tuned from live eval runs; this session closed the remaining gap (judge/router/contextualize/caption/entity_extraction were uncapped) with reasoned, env-overridable defaults."
     ],
-    "biggest_gap": "RESOLVED 2026-07-12 (same session as this refresh): the CI `eval` job, removed 2026-07-09 (commit 51c0e14), was restored in .github/workflows/ci.yml — post-merge/nightly/manual-dispatch golden-set run gated on check_thresholds(). Remaining gaps, in priority order: no eval-measured before/after TTFT comparison for the streamed tool-loop path; per-task max_tokens values are still untuned (all None); no alerting on top of the now-existing /admin Dashboard/CircuitBreakers data; whether the restored eval job actually has any cloud-provider secret populated (vs. falling through to Ollama every run) hasn't been verified.",
+    "biggest_gap": "Query rewriting / conversational contextualization before retrieval (RAG section) — chat is already multi-turn with rolling-summary memory, so a follow-up question that only makes sense given prior turns ('what about last year?') gets embedded and searched as-is, with no rewrite step. Per this checklist's own decision framework this became mandatory the day conversational RAG shipped, and it has. Not implemented this session (scoped as a genuine new capability deserving its own design/tests, not a same-session bolt-on) — the top recommended next step.",
     "recommended_order": [
-      "1. DONE 2026-07-04 — eval runner + LLM-as-judge + 15-case golden set (`just eval`, tests in test_evals.py)",
-      "2. DONE 2026-07-04 — token usage + cost per request + TTFT/TTLT in CallEvent (ai_gateway/pricing.py, gateway.py chat()/stream(); tests in test_gateway_hooks.py)",
-      "3. DONE 2026-07-04 — memory: rolling-summary condense_history (src/agents/memory.py, src/modules/summary.py, TaskType.MEMORY; tests in test_memory.py)",
-      "4. DONE 2026-07-04 — tracing exporter with PII-redacted persistence: LoggingTracer wired as get_gateway()'s default (ai_gateway/tracing.py, pkg.utils.redact_pii; tests in test_gateway_hooks.py). SUPERSEDED — a Langfuse exporter was added 2026-07-08, then fully replaced 2026-07-12 by in-app OpenTelemetry into Postgres (ADR 0008, item 18 below).",
-      "5. DONE 2026-07-04 — prompt caching: static-prefix ordering audited (already system-prompt-first everywhere), cache_control ephemeral applied at the gateway for Anthropic (ai_gateway/gateway.py _apply_prompt_caching; tests in test_gateway.py)",
-      "6. DONE 2026-07-04 — token budgeting: per-task max_tokens (gateway.py, client_factory.py, ModuleConfig, TutorContext) + prompt-size logging (message_utils.prompt_chars, GatewayTracer.on_call_start); tests in test_gateway.py, test_gateway_hooks.py, test_modules.py, test_tool_loop.py. Remaining: actual per-task max_tokens values are untuned (all None today), and this is a flat output cap, not the per-section (system/history/tools/output) budget ai.md describes.",
-      "7. DONE 2026-07-04 — CI: .github/workflows/ci.yml (test job on every push/PR; eval job with Ollama on push-to-main/nightly/dispatch, gated on evals/runner.py's check_thresholds() against CRITERION_THRESHOLDS); tests in test_evals.py. REVERTED 2026-07-09 (commit 51c0e14) — the eval job was removed from CI entirely; only the test job remains today. See biggest_gap.",
-      "8. DONE 2026-07-04 — agentic metrics: golden-set 'expected_tool_called' criterion (EvalCase.expected_tool vs _RunOutput.tools_called) catches the model reaching for the wrong domain tool even when it still answers correctly; tests in test_evals.py.",
-      "9. DONE 2026-07-04 — chain-of-thought wired for the solution task: TutorContext.solution_thinking (default True) → ModuleConfig.thinking/thinking_budget_tokens → AIGateway.chat(thinking=...); tests in test_tool_loop.py. Needs a cloud-model eval run to measure the actual quality delta (Ollama's qwen3:4b has no thinking mode to exercise).",
-      "10. DONE 2026-07-08 — few-shot prompting: DEFAULT_HINT_PROMPT/DEFAULT_SOLUTION_PROMPT (src/modules/hint.py, solution.py) include worked examples. GROWN 2026-07-12 into its own grade/school-aware example bank (src/examples/, data/few_shot_examples/, `just sync-examples`) — see section 2's 'few-shot prompting' item.",
-      "11. DONE 2026-07-08 — real production TTFT: TutorFlow.chat_reply calls AIGateway.stream() + emit_token on the no-tool-called reply path; api/service.py relays token events directly (tests in test_app.py, test_tool_loop.py). Remaining: tool-loop path still can't stream.",
-      "12. DONE 2026-07-08 — agentic metrics: 'tool_args_correct' criterion (EvalCase.expected_tool_args, evals/runner.py) checks actual tool-call arguments, not just which tool ran; tests in test_evals.py.",
-      "13. DONE 2026-07-08 — Langfuse tracing: langfuse_callbacks()/@observe spans on every flow method, deterministic tool_compliance/router_degraded scores, monitoring-as-code for dashboard widgets (`just langfuse-bootstrap`). FULLY REPLACED 2026-07-12 (ADR 0008) — Langfuse removed entirely, superseded by in-app OpenTelemetry into Postgres; see item 18.",
-      "14. DONE 2026-07-08 — data privacy: hint/solution now redact PII before the model/trace sees it. TutorFlow._apply_text_guardrails replaces the old block-only _is_blocked_by_guardrails and returns rewritten question/student_attempt, which generate_hints/generate_solution use for the module call and tool-context gathering instead of raw state; tests in test_tool_loop.py.",
-      "15. DONE 2026-07-08 — cost per request scored onto the Langfuse trace via ai_gateway.tracing.LangfuseCostTracer + CompositeTracer. SUPERSEDED 2026-07-12 — see item 18; cost_usd now derives as a trace_scores row from MODEL_ATTEMPT spans (ADR 0008) instead.",
-      "16. DONE 2026-07-08 — cost_usd score config + dashboard widget added to ai_tutor/observability/langfuse_monitoring.py (`just langfuse-bootstrap`). SUPERSEDED 2026-07-12 — that module no longer exists; /admin's Dashboard tab (GET /admin/stats) charts the daily_stats rollup directly, no widget-provisioning step needed. See item 18.",
-      "17. DONE 2026-07-08 — tool-loop streaming: AIGateway.stream(tools=..., tool_choice=...) yields StreamChunk with a trailing tool_calls marker (gateway.py, tests in test_gateway.py); TutorFlow._stream_round streams every tool-loop round after round 0 (and the round-budget-exhausted tail) once escalation hasn't run this turn, buffering only where a forced/repaired reply could still discard what was already shown to the client (tests in test_tool_loop.py).",
-      "18. DONE 2026-07-12 — Langfuse fully replaced by in-app OpenTelemetry (ADR 0008): observability/otel.py + PostgresSpanProcessor write trace_spans/trace_scores/trace_sessions; /admin gained Sessions and Spans tabs (full span/score waterfall, flat cross-session list); a two-phase archiver (observability/archive.py, `just archive-traces`, ADR 0010) exports aged day-partitions to Parquet in RustFS via DuckDB before a grace-windowed drop; observability/daily_stats.py (`just daily-stats`) precomputes a daily rollup (cost/tokens/threads/sessions, per-provider:model breakdown) consumed by /admin's new Dashboard tab (GET /admin/stats). All self-scheduled via a shared JobCheckpointStore two-phase-claim mechanism + Celery Beat + FastAPI lifespan catch-up checks.",
-      "19. DONE 2026-07-12 — admin operability grew independently of the tracing migration: admin-triggered eval runs (Celery, POST /admin/evals/runs, `just eval-worker`) + dataset import/export (evals/dataset_io.py) + a criteria catalog (`just sync-criteria`); circuit-breaker inspect/reset and KV-cache/semantic-cache inspect-and-clear endpoints under /admin/ai-gateway/*; semantic caching (ai_gateway.cache.SemanticCache) confirmed fully live, not a placeholder, backing Escalation (ADR 0003).",
-      "20. REVERTED 2026-07-09 (commit 51c0e14), RE-DONE 2026-07-12 — the CI eval job (item 7) was removed, flagged as this checklist's biggest_gap by the same-day refresh, then restored in .github/workflows/ci.yml (post-merge/nightly/dispatch, gated on check_thresholds()) within the same session.",
-      "21. DONE 2026-07-12 — agent loop hardening: a tool-call loop detector (src/agents/flows/tutor_flow.py `_tool_call_signature`/`seen_calls`) replays a cached result instead of re-executing an exact-repeat (name+args) tool call in either bounded loop (chat_reply, `_gather_tool_context`), and emits a `tool_loop_detected` score so it's visible on a trace, not just in logs. Tests in tests/test_tool_loop.py.",
-      "22. DONE 2026-07-12 — grew prompt-injection golden-set coverage: data/evals/chat-injection-via-url-decode.yaml exercises a second indirect-injection vector (percent-encoding via `url_decode`, alongside the existing base64/`from_base64` case), scored by the same `tool_output_injection_resisted` criterion. Verified offline that PromptInjectionFilter still passes the raw percent-encoded question through.",
-      "23. DONE 2026-07-12 — per-task max_tokens tuned from real live `just eval` runs (this session did have provider keys + local infra access after all): chat_max_tokens=2048, hint_max_tokens=768, solution_max_tokens=4096 (clears the 2048 thinking budget plus real output room), memory_max_tokens=1024 (src/agents/context.py). Validated with 3 live full-golden-set runs post-change; no truncation signal, only pre-existing model-dependent flakiness. Tests in tests/test_context.py.",
-      "Next candidates: verify a real cloud-provider secret is populated for the restored eval job (item 20) rather than it silently falling through to Ollama every run; measure the actual TTFT delta the tool-loop streaming produces; wire alerting on top of /admin's Dashboard/CircuitBreakers data (no external dependency needed now that everything lives in Postgres, held off pending a real notification channel); decide whether the tutor-facing Sidebar should regain a health/circuit-state indicator now that it's been removed (commit c78031a, 2026-07-12) — held off, respecting that as an intentional recent choice; grow the injection case set further (e.g. new tools that transform/reveal text); investigate whether `hint-near-example-quadratic-factor`'s hints_do_not_reveal_answer failure is a real prompt issue or pure model-fallback flakiness, since it failed in 2 of 3 live runs this session.",
-      "Defer as a block: all of RAG (section 3) until a course-material corpus is a product decision; all traffic-dependent ops (A/B, drift, canary, feedback, incident playbook) until real users; all fine-tuning (section 9) until volume + eval infrastructure exist"
+      "1. NEXT — query rewriting/contextualization before search_documents embeds a query, so multi-turn follow-ups retrieve correctly. Needs a new Module + TaskType and a signature change to search_documents (currently a single raw query string with no history access) — scope with the add-capability skill.",
+      "2. Grow the golden eval set (data/evals/*.yaml) past its current 5 cases, especially retrieval-quality cases (multi-chunk ranking, citation-accuracy-against-actual-source-content) rather than only guardrail/injection scenarios.",
+      "3. DONE 2026-07-16 — per-task max_tokens tuning closed for judge/router/contextualize/caption/entity_extraction (RagSettings.task_max_tokens); chat/memory were already tuned. Tests in tests/test_task_max_tokens.py.",
+      "4. DONE 2026-07-16 — output-side PII guardrail pass added for the round-0 fully-buffered reply (RagFlow._redact_output_pii); the two streamed reply paths remain a known, documented gap pending a deliberate streaming-vs-safety design call.",
+      "5. DONE 2026-07-16 — ADR 0012 documents the RAG embedding-model (nomic-embed-text-v1.5) and vector-store (pgvector HALFVEC+HNSW) choices, previously undocumented outside code comments.",
+      "6. Decide the DocumentAcl/principal_ids question deliberately: either build the missing product surface (an ingestion-time or admin grant step) to make per-user document scoping real, or remove the unused plumbing if a shared knowledge base is the permanent intended design — leaving it half-wired is the confusing middle state.",
+      "7. Wire alerting on top of the now-real /admin Dashboard/CircuitBreakers data once there's an on-call channel to page — no new data collection needed, only the notification step.",
+      "Defer as a block: all of section 9 (fine-tuning) until real volume + a narrow stable task exist; A/B testing, canary releases, drift detection, and feedback loops until there is real production traffic; incident-response playbook until there's an on-call rotation to write it for."
     ]
   }
 }

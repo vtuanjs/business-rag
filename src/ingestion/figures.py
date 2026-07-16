@@ -72,6 +72,7 @@ async def extract_figures(
         ModuleConfig(
             model_chain=settings.model_chain_for(TaskType.CAPTION),
             system_prompt=DEFAULT_FIGURE_CAPTION_PROMPT,
+            max_tokens=settings.task_max_tokens.get(TaskType.CAPTION),
         ),
         gateway=gateway,
     )

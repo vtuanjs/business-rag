@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field
 
 from modules.base import BaseModule, ModuleConfig
 from prompts.loader import load_prompt
+from settings import get_settings
+from task_type import TaskType
 
 DEFAULT_JUDGE_PROMPT = load_prompt("judge").prompt
 
@@ -46,4 +48,8 @@ class JudgeModule(BaseModule[JudgeInput, JudgeOutput]):
 
 
 def default_judge_config() -> ModuleConfig:
-    return ModuleConfig(system_prompt=DEFAULT_JUDGE_PROMPT, temperature=0.0)
+    return ModuleConfig(
+        system_prompt=DEFAULT_JUDGE_PROMPT,
+        temperature=0.0,
+        max_tokens=get_settings().task_max_tokens.get(TaskType.JUDGE),
+    )

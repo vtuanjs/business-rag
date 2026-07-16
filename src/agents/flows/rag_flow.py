@@ -24,7 +24,7 @@ from observability.otel import (
 from agents.state import RagState
 from status import StatusStage, emit_status, emit_token
 from ai_gateway import AIGateway, GatewayError, get_gateway
-from ai_gateway.guardrails import resolve_guardrails
+from ai_gateway.guardrails import GUARDRAIL_REGISTRY, GuardrailName, resolve_guardrails
 from pkg.utils import short_hash
 from settings import get_settings
 from tool_names import DomainToolName
@@ -191,6 +191,7 @@ class RagFlow:
                 )
             if not requested_calls:
                 logger.debug("tool-loop round %d: final answer, no tool calls requested", round_num)
+                reply = await self._redact_output_pii(reply)
                 update_current_observation(input=query, output=self._content_text(reply.content))
                 return [*produced, reply]
 
@@ -367,6 +368,29 @@ class RagFlow:
             result = f"Error: tool {name!r} failed: {exc}"
             update_current_observation(input=args, output=result)
             return result
+
+    async def _redact_output_pii(self, reply: AIMessage) -> AIMessage:
+        """PII-redact a fully-buffered reply before it's shown to the user
+        (ai_gateway.guardrails' documented "planned next: an output pass").
+        Only ever called on the round-0 direct-answer path, which is a
+        single buffered `gateway.chat` call — nothing has reached the client
+        yet, so rewriting here actually protects them. The two streamed
+        paths (`_stream_round`, the post-loop-budget stream) already relay
+        tokens live via `emit_token` before this method could run; redacting
+        the persisted message afterward would silently diverge from what the
+        user already saw on the wire, which is worse than not redacting, so
+        those paths are deliberately left alone. Injection filtering isn't
+        run here — that guardrail only makes sense on user input, not the
+        model's own answer."""
+        if GuardrailName.PII_REDACTOR not in self.context.chat_guardrail_names:
+            return reply
+        text = self._content_text(reply.content)
+        if not text:
+            return reply
+        verdict = await GUARDRAIL_REGISTRY[GuardrailName.PII_REDACTOR].check(text)
+        if verdict.text == text:
+            return reply
+        return reply.model_copy(update={"content": verdict.text})
 
     async def _apply_input_guardrails(self, history: list) -> AIMessage | None:
         """Run configured guardrails over the latest user message, rewriting

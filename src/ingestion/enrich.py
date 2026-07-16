@@ -54,6 +54,7 @@ async def enrich_chunks(
         ModuleConfig(
             model_chain=settings.model_chain_for(TaskType.CONTEXTUALIZE),
             system_prompt=DEFAULT_CHUNK_CONTEXT_PROMPT,
+            max_tokens=settings.task_max_tokens.get(TaskType.CONTEXTUALIZE),
         ),
         gateway=gateway,
     )

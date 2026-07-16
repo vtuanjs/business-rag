@@ -89,6 +89,7 @@ async def extract_entities(
         ModuleConfig(
             model_chain=settings.model_chain_for(TaskType.ENTITY_EXTRACTION),
             system_prompt=DEFAULT_ENTITY_EXTRACTION_PROMPT,
+            max_tokens=settings.task_max_tokens.get(TaskType.ENTITY_EXTRACTION),
         ),
         gateway=gateway,
     )
