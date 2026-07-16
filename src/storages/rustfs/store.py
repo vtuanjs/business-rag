@@ -26,3 +26,7 @@ class RustfsObjectStore:
             body = await response["Body"].read()
             content_type = response.get("ContentType", "application/octet-stream")
             return body, content_type
+
+    async def delete(self, key: str) -> None:
+        async with open_client(self._session) as client:
+            await client.delete_object(Bucket=self._bucket, Key=key)

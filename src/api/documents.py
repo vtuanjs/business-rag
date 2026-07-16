@@ -23,16 +23,19 @@ from api.schemas import (
     KnowledgeGraphResponse,
 )
 from api.service import object_key_from_path
-from auth import get_current_user
+from auth import get_current_admin, get_current_user
 from ingestion.jobs import create_pending_job, ensure_document_placeholder, run_tracked_sync
 from middlewares import user_id_var
 from storages import (
     DocumentStore,
     EntityStore,
+    FigureStore,
     IngestionJobStore,
+    ObjectStore,
     User,
     get_document_store_dep,
     get_entity_store_dep,
+    get_figure_store_dep,
     get_ingestion_job_store_dep,
 )
 from storages.postgres.models import IngestionJob
@@ -163,6 +166,33 @@ async def list_documents(
     return DocumentPage(
         items=[_document_response(row) for row in rows], has_more=has_more, total=total
     )
+
+
+@router.delete("/documents/{document_id}", status_code=204)
+async def delete_document(
+    document_id: str,
+    current_user: User = Depends(get_current_admin),
+    document_store: DocumentStore = Depends(get_document_store_dep),
+    figure_store: FigureStore = Depends(get_figure_store_dep),
+    object_store: ObjectStore = Depends(get_object_store),
+) -> None:
+    """Deletes a document and everything derived from it: DB rows (chunks,
+    figures, knowledge-graph entities/relations, ingestion jobs, ACLs) cascade
+    at the DB level (`ondelete="CASCADE"`, see `storages.postgres.models`);
+    the figure crops and the original uploaded file are removed from
+    `ObjectStore` here, best-effort, since an orphaned blob is harmless but a
+    blocked delete on a flaky object store isn't worth failing the request
+    over. Admin-only — `Document` carries no owner to check against."""
+    document = await document_store.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail=f"Document {document_id!r} not found")
+    figures = await figure_store.list_for_document(document_id)
+    await document_store.delete(document_id)
+    for key in [*(figure.object_key for figure in figures), object_key_from_path(document.source_uri)]:
+        try:
+            await object_store.delete(key)
+        except Exception:  # noqa: BLE001 — an orphaned blob is harmless, don't fail the delete
+            logger.exception("failed to delete object store blob %s for document %s", key, document_id)
 
 
 @router.get("/documents/{document_id}/knowledge-graph", response_model=KnowledgeGraphResponse)

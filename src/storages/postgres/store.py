@@ -895,6 +895,14 @@ class PostgresDocumentStore:
             await self._session.commit()
         return deleted
 
+    async def delete(self, document_id: str) -> bool:
+        document = await self._session.get(Document, document_id)
+        if document is None:
+            return False
+        await self._session.delete(document)
+        await self._session.commit()
+        return True
+
 
 class PostgresChunkStore:
     """`storages.interface.ChunkStore` over the `chunks` table."""
@@ -1033,6 +1041,10 @@ class PostgresFigureStore:
     async def get_by_key(self, object_key: str) -> Figure | None:
         result = await self._session.exec(select(Figure).where(Figure.object_key == object_key))
         return result.first()
+
+    async def list_for_document(self, document_id: str) -> Sequence[Figure]:
+        result = await self._session.exec(select(Figure).where(Figure.document_id == document_id))
+        return result.all()
 
 
 class PostgresEntityStore:

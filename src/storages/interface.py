@@ -109,6 +109,11 @@ class ObjectStore(Protocol):
 
     async def get(self, key: str) -> tuple[bytes, str]: ...
 
+    async def delete(self, key: str) -> None:
+        """Removes a blob. A no-op (not an error) if `key` doesn't exist,
+        matching S3-compatible `delete_object` semantics."""
+        ...
+
 
 class UploadedFileStore(Protocol):
     """Contract for uploaded-file ownership metadata — which user uploaded
@@ -496,6 +501,17 @@ class DocumentStore(Protocol):
         document rows deleted."""
         ...
 
+    async def delete(self, document_id: str) -> bool:
+        """Delete one document row. Every child row (`chunks`, `figures`,
+        `entities`/`entity_relations`, `ingestion_jobs`, `document_acl`)
+        cascades at the DB level (`ondelete="CASCADE"` FKs, see
+        `storages.postgres.models`) — this does not need to delete them
+        itself. Returns False if `document_id` didn't exist. The caller
+        (`api.documents`) is responsible for deleting the document's blobs
+        (original upload + any figure crops) from `ObjectStore` — this layer
+        has no object-store handle."""
+        ...
+
 
 class ChunkStore(Protocol):
     """Contract for `chunks` — the retrieval unit. `dense_search`/
@@ -542,6 +558,12 @@ class FigureStore(Protocol):
     async def replace_for_document(self, document_id: str, figures: Sequence[Figure]) -> None: ...
 
     async def get_by_key(self, object_key: str) -> Figure | None: ...
+
+    async def list_for_document(self, document_id: str) -> Sequence[Figure]:
+        """Every figure row for a document — `api.documents`'s
+        `DELETE /documents/{id}` reads this first, before the cascade delete,
+        to know which `ObjectStore` keys to clean up."""
+        ...
 
 
 class EntityStore(Protocol):
