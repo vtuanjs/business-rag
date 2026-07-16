@@ -1,8 +1,8 @@
 """`DELETE /documents/{document_id}` — admin-only deletion that must remove
 every DB row derived from a document (chunks, figures, knowledge-graph
-entities/relations, ingestion jobs, ACLs — cascaded at the DB level via
-`ondelete="CASCADE"` FKs) and clean up its `ObjectStore` blobs (figure crops
-+ the original upload)."""
+entities/relations, ingestion jobs, ACLs — deleted explicitly by
+`DocumentStore.delete`) and clean up its `ObjectStore` blobs (figure crops +
+the original upload)."""
 
 from storages.postgres.models import (
     Chunk,
@@ -13,13 +13,14 @@ from storages.postgres.models import (
     EntityRelation,
     Figure,
     IngestionJob,
+    UploadedFile,
 )
 
 
 async def _seed_document_with_children(db_session_factory, fake_object_store):
-    """Inserts one `Document` with one row in every child table, plus a
-    figure blob + the original upload blob in the fake object store. Returns
-    the document id."""
+    """Inserts one `Document` with one row in every child table (plus its
+    source `UploadedFile` ownership row), and a figure blob + the original
+    upload blob in the fake object store. Returns the document id."""
     async with db_session_factory() as session:
         document = Document(source_uri="/files/doc-key", title="Refund policy")
         session.add(document)
@@ -30,7 +31,10 @@ async def _seed_document_with_children(db_session_factory, fake_object_store):
         figure = Figure(document_id=document.id, object_key="figure-key")
         entity_a = Entity(document_id=document.id, name="Acme", type="ORG")
         entity_b = Entity(document_id=document.id, name="Widget", type="PRODUCT")
-        session.add_all([chunk, figure, entity_a, entity_b])
+        uploaded_file = UploadedFile(
+            user_id=1, object_key="doc-key", content_type="application/pdf", size_bytes=14
+        )
+        session.add_all([chunk, figure, entity_a, entity_b, uploaded_file])
         await session.commit()
         await session.refresh(entity_a)
         await session.refresh(entity_b)
@@ -70,16 +74,21 @@ async def test_delete_document_cascades_children_and_blobs(
 
     async with db_session_factory() as session:
         for model in (Chunk, Figure, Entity, EntityRelation, IngestionJob, DocumentAcl):
-            rows = (
-                await session.exec(select(model).where(model.document_id == document_id))
-            ).all()
+            rows = (await session.exec(select(model).where(model.document_id == document_id))).all()
             assert rows == [], f"{model.__name__} rows survived document deletion"
+
+    async with db_session_factory() as session:
+        assert (
+            await session.exec(select(UploadedFile).where(UploadedFile.object_key == "doc-key"))
+        ).first() is None
 
     assert "doc-key" not in fake_object_store._blobs
     assert "figure-key" not in fake_object_store._blobs
 
 
-async def test_delete_document_requires_admin(client, auth_headers, db_session_factory, fake_object_store):
+async def test_delete_document_requires_admin(
+    client, auth_headers, db_session_factory, fake_object_store
+):
     document_id = await _seed_document_with_children(db_session_factory, fake_object_store)
 
     response = await client.delete(f"/documents/{document_id}", headers=auth_headers)

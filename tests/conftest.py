@@ -8,7 +8,6 @@ just on top of a swapped-out session."""
 
 import httpx
 import pytest
-from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
@@ -135,14 +134,6 @@ async def sqlite_engine():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-
-    @event.listens_for(engine.sync_engine, "connect")
-    def _enable_foreign_keys(dbapi_connection, _connection_record):
-        # SQLite ignores `ON DELETE CASCADE` FKs (e.g. Document's children,
-        # storages.postgres.models) unless enforcement is turned on per
-        # connection — off by default, unlike Postgres.
-        dbapi_connection.execute("PRAGMA foreign_keys=ON")
-
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
     yield engine

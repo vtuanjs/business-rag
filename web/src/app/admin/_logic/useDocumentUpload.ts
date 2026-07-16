@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getJSON, postJSON, uploadFile } from "../../../lib/api";
+import { getJSON, postJSON, sendNoContent, uploadFile } from "../../../lib/api";
 import type { DocumentPage, DocumentResponse } from "../../../lib/types";
 
 const DOCUMENT_LIST_LIMIT = 20;
@@ -74,5 +74,10 @@ export function useDocumentUpload() {
     }
   }
 
-  return { documents, loading, uploading, error, upload, refresh };
+  async function remove(documentId: string) {
+    await sendNoContent(`/documents/${encodeURIComponent(documentId)}`, "DELETE");
+    await refresh();
+  }
+
+  return { documents, loading, uploading, error, upload, remove, refresh };
 }

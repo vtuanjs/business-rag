@@ -32,11 +32,13 @@ from storages import (
     FigureStore,
     IngestionJobStore,
     ObjectStore,
+    UploadedFileStore,
     User,
     get_document_store_dep,
     get_entity_store_dep,
     get_figure_store_dep,
     get_ingestion_job_store_dep,
+    get_uploaded_file_store,
 )
 from storages.postgres.models import IngestionJob
 from storages.postgres.session import new_session_factory
@@ -175,24 +177,31 @@ async def delete_document(
     document_store: DocumentStore = Depends(get_document_store_dep),
     figure_store: FigureStore = Depends(get_figure_store_dep),
     object_store: ObjectStore = Depends(get_object_store),
+    uploaded_file_store: UploadedFileStore = Depends(get_uploaded_file_store),
 ) -> None:
     """Deletes a document and everything derived from it: DB rows (chunks,
-    figures, knowledge-graph entities/relations, ingestion jobs, ACLs) cascade
-    at the DB level (`ondelete="CASCADE"`, see `storages.postgres.models`);
-    the figure crops and the original uploaded file are removed from
-    `ObjectStore` here, best-effort, since an orphaned blob is harmless but a
-    blocked delete on a flaky object store isn't worth failing the request
-    over. Admin-only — `Document` carries no owner to check against."""
+    figures, knowledge-graph entities/relations, ingestion jobs, ACLs) are
+    deleted by `DocumentStore.delete`; the figure crops and the original
+    uploaded file are removed from `ObjectStore`, best-effort, since an
+    orphaned blob is harmless but a blocked delete on a flaky object store
+    isn't worth failing the request over. The source file's `UploadedFile`
+    metadata row is deleted too — leaving it would make `GET /files/{key}`
+    500 (blob gone, row still pointing at it) instead of 404ing. Admin-only —
+    `Document` carries no owner to check against."""
     document = await document_store.get(document_id)
     if document is None:
         raise HTTPException(status_code=404, detail=f"Document {document_id!r} not found")
     figures = await figure_store.list_for_document(document_id)
+    source_key = object_key_from_path(document.source_uri)
     await document_store.delete(document_id)
-    for key in [*(figure.object_key for figure in figures), object_key_from_path(document.source_uri)]:
+    await uploaded_file_store.delete_by_key(source_key)
+    for key in [*(figure.object_key for figure in figures), source_key]:
         try:
             await object_store.delete(key)
         except Exception:  # noqa: BLE001 — an orphaned blob is harmless, don't fail the delete
-            logger.exception("failed to delete object store blob %s for document %s", key, document_id)
+            logger.exception(
+                "failed to delete object store blob %s for document %s", key, document_id
+            )
 
 
 @router.get("/documents/{document_id}/knowledge-graph", response_model=KnowledgeGraphResponse)

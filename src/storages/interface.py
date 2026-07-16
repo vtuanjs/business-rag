@@ -127,6 +127,14 @@ class UploadedFileStore(Protocol):
 
     async def get_by_key(self, object_key: str) -> UploadedFile | None: ...
 
+    async def delete_by_key(self, object_key: str) -> None:
+        """Removes the ownership row for a key whose blob is being deleted
+        elsewhere (`api.documents`'s `DELETE /documents/{id}`) — without
+        this, `GET /files/{key}` would find a metadata row pointing at a
+        blob that's already gone and 500 instead of 404ing. A no-op if
+        `object_key` doesn't exist."""
+        ...
+
 
 class ChatCacheStore(Protocol):
     """Contract for the gateway's exact-match reply cache — same method
@@ -502,14 +510,14 @@ class DocumentStore(Protocol):
         ...
 
     async def delete(self, document_id: str) -> bool:
-        """Delete one document row. Every child row (`chunks`, `figures`,
-        `entities`/`entity_relations`, `ingestion_jobs`, `document_acl`)
-        cascades at the DB level (`ondelete="CASCADE"` FKs, see
-        `storages.postgres.models`) — this does not need to delete them
-        itself. Returns False if `document_id` didn't exist. The caller
-        (`api.documents`) is responsible for deleting the document's blobs
-        (original upload + any figure crops) from `ObjectStore` — this layer
-        has no object-store handle."""
+        """Delete one document row, plus every row derived from it —
+        `entity_relations`/`entities`, `chunks`, `figures`, `ingestion_jobs`,
+        `document_acl` — none of which cascade at the DB level, so this
+        deletes them explicitly (same shape as `EvalCatalogStore.
+        delete_suite`). Returns False if `document_id` didn't exist. The
+        caller (`api.documents`) is responsible for deleting the document's
+        blobs (original upload + any figure crops) from `ObjectStore` — this
+        layer has no object-store handle."""
         ...
 
 

@@ -203,6 +203,13 @@ class PostgresUploadedFileStore:
         )
         return result.first()
 
+    async def delete_by_key(self, object_key: str) -> None:
+        uploaded = await self.get_by_key(object_key)
+        if uploaded is None:
+            return
+        await self._session.delete(uploaded)
+        await self._session.commit()
+
 
 class PostgresSemanticCacheStore:
     """Embedding-similarity lookups/writes against `SemanticCacheEntry`.
@@ -899,6 +906,22 @@ class PostgresDocumentStore:
         document = await self._session.get(Document, document_id)
         if document is None:
             return False
+        # No DB-level cascade (`ondelete=`) on these FKs — delete every
+        # child row explicitly, relations before entities before the rest,
+        # same shape as `EvalCatalogStore.delete_suite`.
+        relations = (
+            await self._session.exec(
+                select(EntityRelation).where(EntityRelation.document_id == document_id)
+            )
+        ).all()
+        for row in relations:
+            await self._session.delete(row)
+        for model in (Entity, Chunk, Figure, IngestionJob, DocumentAcl):
+            rows = (
+                await self._session.exec(select(model).where(model.document_id == document_id))
+            ).all()
+            for row in rows:
+                await self._session.delete(row)
         await self._session.delete(document)
         await self._session.commit()
         return True

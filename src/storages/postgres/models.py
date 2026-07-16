@@ -401,7 +401,7 @@ class Chunk(SQLModel, table=True):
     )
 
     id: str = Field(default_factory=uuid7, primary_key=True)
-    document_id: str = Field(foreign_key="documents.id", index=True, ondelete="CASCADE")
+    document_id: str = Field(foreign_key="documents.id", index=True)
     ordinal: int
     text: str
     context_header: str | None = Field(default=None)
@@ -433,7 +433,7 @@ class Figure(SQLModel, table=True):
     )
 
     id: str = Field(default_factory=uuid7, primary_key=True)
-    document_id: str = Field(foreign_key="documents.id", index=True, ondelete="CASCADE")
+    document_id: str = Field(foreign_key="documents.id", index=True)
     page_no: int | None = Field(default=None)
     object_key: str = Field(unique=True, index=True)
     caption: str | None = Field(default=None)
@@ -455,7 +455,7 @@ class Entity(SQLModel, table=True):
     __tablename__ = "entities"
 
     id: str = Field(default_factory=uuid7, primary_key=True)
-    document_id: str = Field(foreign_key="documents.id", index=True, ondelete="CASCADE")
+    document_id: str = Field(foreign_key="documents.id", index=True)
     name: str = Field(index=True)
     type: str = Field(index=True)
     description: str | None = Field(default=None)
@@ -474,9 +474,9 @@ class EntityRelation(SQLModel, table=True):
     )
 
     id: str = Field(default_factory=uuid7, primary_key=True)
-    document_id: str = Field(foreign_key="documents.id", index=True, ondelete="CASCADE")
-    source_entity_id: str = Field(foreign_key="entities.id", ondelete="CASCADE")
-    target_entity_id: str = Field(foreign_key="entities.id", ondelete="CASCADE")
+    document_id: str = Field(foreign_key="documents.id", index=True)
+    source_entity_id: str = Field(foreign_key="entities.id")
+    target_entity_id: str = Field(foreign_key="entities.id")
     relation: str
     description: str | None = Field(default=None)
     created_at: datetime = Field(default_factory=naive_utcnow)
@@ -496,7 +496,7 @@ class IngestionJob(SQLModel, table=True):
     __tablename__ = "ingestion_jobs"
 
     id: str = Field(default_factory=uuid7, primary_key=True)
-    document_id: str = Field(foreign_key="documents.id", index=True, ondelete="CASCADE")
+    document_id: str = Field(foreign_key="documents.id", index=True)
     state: IngestionJobState = Field(
         default=IngestionJobState.RUNNING,
         sa_column=Column(
@@ -534,7 +534,7 @@ class DocumentAcl(SQLModel, table=True):
     )
 
     id: str = Field(default_factory=uuid7, primary_key=True)
-    document_id: str = Field(foreign_key="documents.id", index=True, ondelete="CASCADE")
+    document_id: str = Field(foreign_key="documents.id", index=True)
     principal_type: DocumentAclPrincipalType = Field(sa_column=Column(String, nullable=False))
     principal_id: str
     created_at: datetime = Field(default_factory=naive_utcnow)

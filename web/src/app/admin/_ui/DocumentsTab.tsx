@@ -1,6 +1,18 @@
 import { useState } from "react";
-import { UploadOutlined } from "@ant-design/icons";
-import { Alert, Button, Flex, Form, Input, Table, Tag, Typography, Upload, message } from "antd";
+import { DeleteOutlined, UploadOutlined } from "@ant-design/icons";
+import {
+  Alert,
+  Button,
+  Flex,
+  Form,
+  Input,
+  Popconfirm,
+  Table,
+  Tag,
+  Typography,
+  Upload,
+  message,
+} from "antd";
 import type { ColumnsType } from "antd/es/table";
 import type { UploadFile } from "antd/es/upload/interface";
 import { useDocumentUpload } from "../_logic/useDocumentUpload";
@@ -25,8 +37,9 @@ interface UploadFormValues {
 // The table lists every document via `GET /documents` and polls while any
 // row is still PENDING/PROCESSING — see useDocumentUpload.
 export default function DocumentsTab() {
-  const { documents, loading, uploading, error, upload } = useDocumentUpload();
+  const { documents, loading, uploading, error, upload, remove } = useDocumentUpload();
   const [fileList, setFileList] = useState<UploadFile[]>([]);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [form] = Form.useForm<UploadFormValues>();
 
   async function handleUpload(values: UploadFormValues) {
@@ -40,6 +53,18 @@ export default function DocumentsTab() {
       message.success(`Queued "${document.title || document.source_uri}" for ingestion`);
       form.resetFields();
       setFileList([]);
+    }
+  }
+
+  async function handleDelete(document: DocumentResponse) {
+    setDeletingId(document.id);
+    try {
+      await remove(document.id);
+      message.success(`Deleted "${document.title || document.source_uri}"`);
+    } catch (err) {
+      message.error(String((err as Error).message || err));
+    } finally {
+      setDeletingId(null);
     }
   }
 
@@ -58,6 +83,27 @@ export default function DocumentsTab() {
       dataIndex: "created_at",
       width: 200,
       render: (value: string) => new Date(value).toLocaleString(),
+    },
+    {
+      title: "",
+      key: "actions",
+      width: 80,
+      render: (_, document) => (
+        <Popconfirm
+          title="Delete this document?"
+          description="This removes it and everything derived from it (chunks, figures, knowledge graph) permanently."
+          okText="Delete"
+          okButtonProps={{ danger: true }}
+          onConfirm={() => handleDelete(document)}
+        >
+          <Button
+            type="text"
+            danger
+            icon={<DeleteOutlined />}
+            loading={deletingId === document.id}
+          />
+        </Popconfirm>
+      ),
     },
   ];
 
