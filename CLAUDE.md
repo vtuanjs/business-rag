@@ -34,6 +34,7 @@ just eval           # golden-set evals vs live models, concurrent (empty .env �
 just lint / just fmt  # ruff check  /  ruff check --fix + format
 just up / just down   # postgres + rustfs (checkpointing, accounts, images, documents)
 just up-app / down-app  # containerized backend+web (production-shaped), "app" profile
+just up-obs / down-obs  # self-hosted Jaeger trace UI (persistent badger storage), "obs" profile, opt-in
 just db-migrate                       # apply Alembic migrations
 just db-makemigration message="..."   # autogenerate from storages.postgres.models
 just seed / seed-down / db-makeseed name="..."   # db/seed/*.sql via goose
@@ -51,6 +52,7 @@ just decrypt-env / encrypt-env / edit-env / update-sops-keys  # sops+age .env.en
 ```
 
 - **Single test:** `uv run pytest tests/test_gateway.py::test_name -v`
+- **`just up-obs`** — starts a self-hosted Jaeger trace UI (`local/docker-compose.yml`'s `jaeger` service, `"obs"` profile) with persistent Badger storage (a named volume, `BADGER_EPHEMERAL=false` — not the image's in-memory default), so a trace survives a container restart. Opt-in and separate from `just up`, since routine debugging is already covered by `/admin`'s own session/span waterfall reading straight from Postgres; only bring this up when you specifically want Jaeger's flame-graph/search UI. Starting the container doesn't turn export on by itself — set `OTEL_TRACING_ENABLED=1` and `OTEL_EXPORTER_OTLP_ENDPOINT` (`.env.example`) to actually ship spans there, additive to (never replacing) the always-on Postgres export (`observability/otel.py`'s `_add_otlp_span_processor`).
 - **`just ingest`** — one-shot CLI (`ingestion.cli`) that runs the full pipeline (parse via Docling → chunk → contextualize → embed → upsert) against a local file path, for dev/testing without going through the `/documents` API. Needs Postgres (`just up` + `db-migrate`) + the embedding model.
 - **`just sync-tools`** re-embeds only rows whose in-code content hash changed (per-tool/per-domain); `force="true"` rebuilds all. Needs postgres + embedding model; never calls a chat model.
 - **`just sync-evals`** — syncs `GOLDEN_SET` into the DB eval catalog (`eval_suites`/`eval_cases`) so `/admin` can list/run it. No embedding step (unlike sync-tools); skip is whole-suite (content hash of the full set).

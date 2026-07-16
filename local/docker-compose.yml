@@ -69,19 +69,48 @@ services:
       timeout: 5s
       retries: 10
 
-  # Jaeger — self-hosted trace visualization UI. Always started (like
-  # redis/rustfs above), feature is opt-in: `observability.otel.configure()`
-  # only ships spans here when OTEL_EXPORTER_OTLP_ENDPOINT is set (and
-  # OTEL_TRACING_ENABLED). All-in-one image speaks OTLP/HTTP natively on
-  # :4318 (no separate collector needed); UI at :16686. Purely additive to
-  # the always-on Postgres trace export — /admin keeps reading from
-  # Postgres regardless of whether this is wired up.
+  # Jaeger — self-hosted trace visualization UI, opt-in via the "obs" profile
+  # (`just up-obs`, same "profiles: [...]" opt-in shape as "app" below) —
+  # plain `just up` does not start it, since day-to-day debugging is already
+  # covered by /admin's own session/span waterfall (see observability/otel.py).
+  # Badger storage with BADGER_EPHEMERAL=false + a named volume, not the
+  # image's in-memory default, so a trace survives a container restart —
+  # still purely additive to (never a replacement for) the always-on Postgres
+  # export: /admin/observability.otel keep reading only from Postgres, and
+  # `observability.otel.configure()` only ships spans here at all when
+  # OTEL_EXPORTER_OTLP_ENDPOINT is set (and OTEL_TRACING_ENABLED).
+  # One-shot: a fresh named volume mounts owned by root, but the jaeger
+  # image runs as a non-root UID (10001) that can't create /badger/data or
+  # /badger/key under it — chown once, as root, before jaeger ever starts.
+  # `restart: "no"` + service_completed_successfully below means this exits
+  # and stays exited; it isn't a long-running container.
+  jaeger-init:
+    image: busybox
+    profiles: ["obs"]
+    restart: "no"
+    volumes:
+      - jaegerdata:/badger
+    command: ["sh", "-c", "mkdir -p /badger/data /badger/key && chown -R 10001:0 /badger"]
+
   jaeger:
-    image: jaegertracing/all-in-one:latest
+    image: jaegertracing/all-in-one:1.62.0
     restart: unless-stopped
+    profiles: ["obs"]
+    depends_on:
+      jaeger-init:
+        condition: service_completed_successfully
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      SPAN_STORAGE_TYPE: badger
+      BADGER_EPHEMERAL: "false"
+      BADGER_DIRECTORY_VALUE: /badger/data
+      BADGER_DIRECTORY_KEY: /badger/key
     ports:
-      - "16686:16686"
-      - "4318:4318"
+      - "16686:16686"   # Jaeger UI
+      - "4317:4317"     # OTLP gRPC
+      - "4318:4318"     # OTLP HTTP (OTEL_EXPORTER_OTLP_ENDPOINT target)
+    volumes:
+      - jaegerdata:/badger
 
   # Backend — the FastAPI app (production Dockerfile at repo root). Opt-in
   # via the "app" profile: `just up` (no profile) starts infra only, for
@@ -116,7 +145,9 @@ services:
       RUSTFS_SECRET_KEY: rustfsadmin
       REDIS_URL: redis://redis:6379/0
       # Internal compose network address (not the host-published 4318 above);
-      # a no-op unless OTEL_TRACING_ENABLED is also set via the mounted .env.
+      # a no-op unless OTEL_TRACING_ENABLED is also set via the mounted .env,
+      # and unresolvable (spans just fail to send, best-effort) unless the
+      # "obs" profile's jaeger service is also up (`just up-obs`).
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
       # Web is a separate origin (nginx on :8000, see below) — the browser
       # calls this backend directly (web/src/lib/config.js), so it needs
@@ -185,3 +216,4 @@ volumes:
   rustfsdata:
   rustfslogs:
   redisdata:
+  jaegerdata:

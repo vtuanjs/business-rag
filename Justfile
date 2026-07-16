@@ -54,6 +54,24 @@ up-app:
 down-app:
     docker compose -f local/docker-compose.yml --profile app down
 
+# Start the self-hosted Jaeger trace UI (badger storage, persists across
+# restarts — see local/docker-compose.yml's jaeger service) alongside
+# whatever `just up`/`just up-app` already has running. Opt-in: routine
+# debugging is already covered by /admin's own session/span waterfall: only
+# bring this up when you specifically want Jaeger's flame-graph/search UI.
+# Set OTEL_TRACING_ENABLED=1 and OTEL_EXPORTER_OTLP_ENDPOINT in .env to
+# actually ship spans here (see .env.example) — this recipe only starts the
+# container, it doesn't turn on export.
+up-obs:
+    docker compose -f local/docker-compose.yml --profile obs up -d
+
+# Stop the Jaeger trace UI (data persists in its volume for next `up-obs`).
+# Deliberately `stop`, not `--profile obs down` — `down` tears down the
+# whole compose project (postgres/rustfs/redis included) regardless of
+# --profile, since profile filtering only applies to `up`.
+down-obs:
+    docker compose -f local/docker-compose.yml stop jaeger jaeger-init
+
 # Apply pending Alembic migrations (user accounts, chat thread ownership)
 db-migrate:
     uv run alembic upgrade head
