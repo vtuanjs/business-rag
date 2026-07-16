@@ -47,11 +47,12 @@ export interface ChatThreadDetail {
 export type CircuitState = Record<string, string>;
 
 // Document ingestion types — mirror api.schemas' DocumentRequest/
-// DocumentResponse/IngestionJobResponse. `POST /documents` registers an
-// already-uploaded `/files/<key>` path (from `POST /files`) for ingestion
-// and returns the Document row synchronously (status starts PENDING); the
-// background pipeline's job id isn't returned synchronously — see
-// app/documents/_logic/useDocumentUpload.ts for what that means for the UI.
+// DocumentResponse/IngestionJobResponse/DocumentPage. `POST /documents`
+// registers an already-uploaded `/files/<key>` path (from `POST /files`) for
+// ingestion and returns the Document row synchronously (status starts
+// PENDING, plus `latest_job_id` for polling `GET /ingestion-jobs/{id}`);
+// `GET /documents` lists every document (see
+// app/admin/_logic/useDocumentUpload.ts).
 export interface DocumentRequest {
   source_uri: string;
   title?: string | null;
@@ -70,6 +71,13 @@ export interface DocumentResponse {
   page_count: number | null;
   created_at: string;
   updated_at: string;
+  latest_job_id: string | null;
+}
+
+export interface DocumentPage {
+  items: DocumentResponse[];
+  has_more: boolean;
+  total: number;
 }
 
 export interface IngestionJobResponse {

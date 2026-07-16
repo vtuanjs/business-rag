@@ -22,11 +22,10 @@ interface UploadFormValues {
 // Registers an already-uploaded file for RAG ingestion: `POST /files` (the
 // existing generic upload endpoint, now also accepting document content
 // types alongside images) then `POST /documents` with the returned path.
-// There's no `GET /documents` list route yet, so this table is only ever
-// this browser session's uploads, each frozen at its initial PENDING status
-// — see useDocumentUpload's docstring for why polling isn't possible today.
+// The table lists every document via `GET /documents` and polls while any
+// row is still PENDING/PROCESSING — see useDocumentUpload.
 export default function DocumentsTab() {
-  const { documents, uploading, error, upload } = useDocumentUpload();
+  const { documents, loading, uploading, error, upload } = useDocumentUpload();
   const [fileList, setFileList] = useState<UploadFile[]>([]);
   const [form] = Form.useForm<UploadFormValues>();
 
@@ -69,8 +68,7 @@ export default function DocumentsTab() {
       </Typography.Title>
       <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
         Upload a document to add it to the shared knowledge base. Ingestion (parse, chunk, embed) runs
-        in the background — this page shows each upload's initial status only, since the backend does
-        not yet expose a way to list documents or poll a document's status after the fact.
+        in the background; this list updates automatically until it finishes.
       </Typography.Paragraph>
       {error && <Alert type="error" message={error} showIcon />}
 
@@ -100,8 +98,9 @@ export default function DocumentsTab() {
         rowKey="id"
         columns={columns}
         dataSource={documents}
+        loading={loading}
         pagination={false}
-        locale={{ emptyText: "No documents uploaded this session" }}
+        locale={{ emptyText: "No documents uploaded yet" }}
       />
     </Flex>
   );
