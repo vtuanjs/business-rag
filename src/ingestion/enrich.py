@@ -10,8 +10,10 @@ from pydantic import BaseModel
 from ai_gateway import AIGateway
 from ingestion.chunk import ChunkRecord
 from modules.base import BaseModule, ModuleConfig
+from observability.otel import observe
 from prompts.loader import load_prompt
 from settings import get_settings
+from storages.postgres.models import SpanKind
 from task_type import TaskType
 
 DEFAULT_CHUNK_CONTEXT_PROMPT = load_prompt("chunk_context").prompt
@@ -35,6 +37,7 @@ class _ContextualizeModule(BaseModule[_ContextInput, _ContextOutput]):
         return f"Document: {data.document_title}\n\nChunk:\n{data.chunk_text}"
 
 
+@observe("ingestion.enrich", kind=SpanKind.FLOW_METHOD)
 async def enrich_chunks(
     chunks: list[ChunkRecord],
     *,

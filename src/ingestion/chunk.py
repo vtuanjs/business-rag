@@ -8,6 +8,8 @@ embed-time token count."""
 from dataclasses import dataclass, field
 
 from ingestion.parse import ParsedDocument
+from observability.otel import observe
+from storages.postgres.models import SpanKind
 
 DEFAULT_MAX_TOKENS = 512
 DEFAULT_OVERLAP_RATIO = 0.15
@@ -34,6 +36,7 @@ def _prepend_overlap(text: str, previous_text: str, overlap_ratio: float) -> str
     return f"{overlap} {text}"
 
 
+@observe("ingestion.chunk", kind=SpanKind.FLOW_METHOD)
 def chunk_document(
     parsed: ParsedDocument,
     *,

@@ -12,10 +12,11 @@ from pydantic import BaseModel, Field
 from ai_gateway import AIGateway
 from ingestion.chunk import ChunkRecord
 from modules.base import BaseModule, ModuleConfig
+from observability.otel import observe
 from pkg.utils import uuid7
 from prompts.loader import load_prompt
 from settings import get_settings
-from storages.postgres.models import Entity, EntityRelation
+from storages.postgres.models import Entity, EntityRelation, SpanKind
 from task_type import TaskType
 
 DEFAULT_ENTITY_EXTRACTION_PROMPT = load_prompt("entity_extraction").prompt
@@ -70,6 +71,7 @@ class _EntityExtractionModule(BaseModule[_EntityExtractionInput, _EntityExtracti
         return f"Document: {data.document_title}\n\nChunk:\n{data.chunk_text}"
 
 
+@observe("ingestion.entities", kind=SpanKind.FLOW_METHOD)
 async def extract_entities(
     chunks: list[ChunkRecord],
     *,

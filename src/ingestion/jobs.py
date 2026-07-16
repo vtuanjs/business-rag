@@ -10,6 +10,7 @@ import logging
 
 from ai_gateway import AIGateway
 from ingestion.sync import sync_document
+from observability.otel import open_session
 from pkg.utils import uuid7
 from storages.interface import (
     ChunkStore,
@@ -19,7 +20,13 @@ from storages.interface import (
     IngestionJobStore,
     ObjectStore,
 )
-from storages.postgres.models import Document, DocumentStatus, IngestionJob, IngestionJobState
+from storages.postgres.models import (
+    Document,
+    DocumentStatus,
+    IngestionJob,
+    IngestionJobState,
+    TraceSessionKind,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,30 +77,33 @@ async def run_tracked_sync(
         job = await create_pending_job(
             document_id=document.id, ingestion_job_store=ingestion_job_store
         )
-    try:
-        await sync_document(
-            source_uri=document.source_uri,
-            title=document.title,
-            collection_id=document.collection_id,
-            document_store=document_store,
-            chunk_store=chunk_store,
-            figure_store=figure_store,
-            entity_store=entity_store,
-            object_store=object_store,
-            gateway=gateway,
-            parse_path=parse_path,
-        )
-    except Exception as exc:  # noqa: BLE001 — recorded on the job row, not swallowed
-        logger.exception("run_tracked_sync: ingestion failed for %s", document.source_uri)
-        # sync_document already marks the document FAILED for an
-        # EmbeddingFailure; anything raised before that (parse/chunk/enrich)
-        # otherwise leaves it stranded at PENDING/PROCESSING with no visible
-        # failure state on GET /documents.
-        if document.status != DocumentStatus.READY:
-            await document_store.set_status(document.id, status=DocumentStatus.FAILED)
-        return await ingestion_job_store.finish(
-            job.id, state=IngestionJobState.FAILED, error=str(exc)
-        )
+    async with open_session(TraceSessionKind.INGESTION) as session_id:
+        if session_id:
+            await ingestion_job_store.set_trace_session_id(job.id, session_id)
+        try:
+            await sync_document(
+                source_uri=document.source_uri,
+                title=document.title,
+                collection_id=document.collection_id,
+                document_store=document_store,
+                chunk_store=chunk_store,
+                figure_store=figure_store,
+                entity_store=entity_store,
+                object_store=object_store,
+                gateway=gateway,
+                parse_path=parse_path,
+            )
+        except Exception as exc:  # noqa: BLE001 — recorded on the job row, not swallowed
+            logger.exception("run_tracked_sync: ingestion failed for %s", document.source_uri)
+            # sync_document already marks the document FAILED for an
+            # EmbeddingFailure; anything raised before that (parse/chunk/enrich)
+            # otherwise leaves it stranded at PENDING/PROCESSING with no visible
+            # failure state on GET /documents.
+            if document.status != DocumentStatus.READY:
+                await document_store.set_status(document.id, status=DocumentStatus.FAILED)
+            return await ingestion_job_store.finish(
+                job.id, state=IngestionJobState.FAILED, error=str(exc)
+            )
     return await ingestion_job_store.finish(job.id, state=IngestionJobState.DONE)
 
 

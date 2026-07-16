@@ -506,6 +506,11 @@ class IngestionJob(SQLModel, table=True):
     error: str | None = Field(default=None)
     started_at: datetime = Field(default_factory=naive_utcnow, index=True)
     finished_at: datetime | None = Field(default=None)
+    # Set once `open_session(TraceSessionKind.INGESTION)` returns an id
+    # (`ingestion.jobs.run_tracked_sync`) — the join key from this run to
+    # its `TraceSession`, letting `GET /admin/documents/{id}/ingestion-trace`
+    # resolve a document's latest run straight to its trace.
+    trace_session_id: str | None = Field(default=None)
 
 
 class DocumentAclPrincipalType(StrEnum):
@@ -549,6 +554,7 @@ class TraceSessionKind(StrEnum):
 
     CHAT = "CHAT"
     EVAL = "EVAL"
+    INGESTION = "INGESTION"
 
 
 class SpanKind(StrEnum):

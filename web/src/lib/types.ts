@@ -113,7 +113,7 @@ export interface IngestionJobResponse {
 
 // Admin sessions/traces types — mirror api.schemas'
 // SessionSummary/SessionDetail/SpanSummary/ScoreSummary/SessionPage (ADR 0008).
-export type TraceSessionKind = "CHAT" | "EVAL";
+export type TraceSessionKind = "CHAT" | "EVAL" | "INGESTION";
 
 export interface SessionSummary {
   id: string;
@@ -170,6 +170,12 @@ export interface SessionPage {
   items: SessionSummary[];
   has_more: boolean;
   total: number;
+}
+
+// GET /admin/documents/{id}/ingestion-trace — mirrors api.schemas.IngestionTraceResponse.
+export interface IngestionTraceResponse {
+  job: IngestionJobResponse | null;
+  session: SessionDetail | null;
 }
 
 // Flat, cross-session observation list — Langfuse's "Tracing" table (one row

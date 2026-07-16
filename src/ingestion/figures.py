@@ -17,11 +17,12 @@ from ai_gateway.multimodal import image_content_block
 from ingestion.chunk import ChunkRecord
 from ingestion.parse import ParsedDocument
 from modules.base import BaseModule, ModuleConfig
+from observability.otel import observe
 from pkg.utils import uuid7
 from prompts.loader import load_prompt
 from settings import get_settings
 from storages.interface import ObjectStore
-from storages.postgres.models import Figure
+from storages.postgres.models import Figure, SpanKind
 from task_type import TaskType
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ def _nearest_chunk(page_no: int, chunks: list[ChunkRecord]) -> ChunkRecord | Non
     return min(with_page, key=lambda c: abs((c.page_no or 0) - page_no))
 
 
+@observe("ingestion.figures", kind=SpanKind.FLOW_METHOD)
 async def extract_figures(
     parsed: ParsedDocument,
     chunks: list[ChunkRecord],

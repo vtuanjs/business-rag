@@ -1,8 +1,10 @@
 import { useState } from "react";
-import { DeleteOutlined, UploadOutlined } from "@ant-design/icons";
+import { DeleteOutlined, HistoryOutlined, UploadOutlined } from "@ant-design/icons";
 import {
   Alert,
   Button,
+  Drawer,
+  Empty,
   Flex,
   Form,
   Input,
@@ -17,7 +19,9 @@ import {
 import type { ColumnsType } from "antd/es/table";
 import type { UploadFile } from "antd/es/upload/interface";
 import { useDocumentUpload } from "../_logic/useDocumentUpload";
+import { useIngestionTrace } from "../_logic/useIngestionTrace";
 import type { DocumentResponse } from "../../../lib/types";
+import SessionDrawer from "./SessionDrawer";
 
 const ACCEPTED_EXTENSIONS = ".pdf,.docx,.pptx,.html,.htm,.md,.txt";
 
@@ -44,6 +48,12 @@ export default function DocumentsTab() {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [form] = Form.useForm<UploadFormValues>();
+  const [traceDocumentId, setTraceDocumentId] = useState<string | null>(null);
+  const { trace, loading: traceLoading } = useIngestionTrace(traceDocumentId);
+
+  function closeTrace() {
+    setTraceDocumentId(null);
+  }
 
   function openModal() {
     setModalOpen(true);
@@ -125,25 +135,36 @@ export default function DocumentsTab() {
     {
       title: "",
       key: "actions",
-      width: 80,
+      width: 120,
       render: (_, document) => (
-        <Popconfirm
-          title="Delete this document?"
-          description="This removes it and everything derived from it (chunks, figures, knowledge graph) permanently."
-          okText="Delete"
-          okButtonProps={{ danger: true }}
-          onConfirm={() => handleDelete(document)}
-        >
+        <Flex>
           <Button
             type="text"
-            danger
-            icon={<DeleteOutlined />}
-            loading={deletingId === document.id}
+            icon={<HistoryOutlined />}
+            title="View ingestion trace"
+            onClick={() => setTraceDocumentId(document.id)}
           />
-        </Popconfirm>
+          <Popconfirm
+            title="Delete this document?"
+            description="This removes it and everything derived from it (chunks, figures, knowledge graph) permanently."
+            okText="Delete"
+            okButtonProps={{ danger: true }}
+            onConfirm={() => handleDelete(document)}
+          >
+            <Button
+              type="text"
+              danger
+              icon={<DeleteOutlined />}
+              loading={deletingId === document.id}
+            />
+          </Popconfirm>
+        </Flex>
       ),
     },
   ];
+
+  const traceOpen = traceDocumentId !== null;
+  const hasSession = trace?.session != null;
 
   return (
     <Flex vertical gap={16}>
@@ -200,6 +221,25 @@ export default function DocumentsTab() {
         pagination={false}
         locale={{ emptyText: "No documents uploaded yet" }}
       />
+
+      <SessionDrawer
+        sessionId={trace?.session?.id ?? null}
+        open={traceOpen && hasSession}
+        onClose={closeTrace}
+      />
+      <Drawer
+        title="Ingestion trace"
+        open={traceOpen && !traceLoading && !hasSession}
+        onClose={closeTrace}
+      >
+        <Empty
+          description={
+            trace?.job == null
+              ? "This document has not been ingested yet."
+              : "No trace was recorded for this ingestion run (tracing may have been disabled)."
+          }
+        />
+      </Drawer>
     </Flex>
   );
 }

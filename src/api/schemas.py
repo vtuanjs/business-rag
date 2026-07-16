@@ -553,6 +553,18 @@ class SessionPage(BaseModel):
     total: int
 
 
+class IngestionTraceResponse(BaseModel):
+    """`GET /admin/documents/{id}/ingestion-trace` — the document's latest
+    `IngestionJob` plus its full trace waterfall, if tracing was enabled
+    for that run. Both `None` if the document has never been ingested;
+    `session` alone `None` if the job predates this feature or tracing was
+    disabled for that run — empty, not 404, same stance as
+    `GET /documents/{id}/knowledge-graph`."""
+
+    job: IngestionJobResponse | None
+    session: SessionDetail | None
+
+
 class SpanPage(BaseModel):
     """Flat, cross-session page of spans — Langfuse's "Tracing" table (one
     row per observation, not per trace/session)."""

@@ -1147,6 +1147,23 @@ class PostgresIngestionJobStore:
     async def get(self, job_id: str) -> IngestionJob | None:
         return await self._session.get(IngestionJob, job_id)
 
+    async def set_trace_session_id(self, job_id: str, trace_session_id: str) -> None:
+        job = await self._session.get(IngestionJob, job_id)
+        if job is None:
+            return
+        job.trace_session_id = trace_session_id
+        self._session.add(job)
+        await self._session.commit()
+
+    async def get_latest_for_document(self, document_id: str) -> IngestionJob | None:
+        result = await self._session.exec(
+            select(IngestionJob)
+            .where(IngestionJob.document_id == document_id)
+            .order_by(sa.desc(IngestionJob.started_at))
+            .limit(1)
+        )
+        return result.first()
+
 
 class PostgresSessionStore:
     """`trace_sessions` persistence — see `storages.interface.SessionStore`."""

@@ -42,6 +42,8 @@ from api.schemas import (
     EvalRunPage,
     EvalRunSummary,
     EvalSuiteSummary,
+    IngestionJobResponse,
+    IngestionTraceResponse,
     KVCacheEntrySummary,
     KVCachePage,
     PromptDetail,
@@ -82,6 +84,7 @@ from storages import (
     EvalRun,
     EvalRunStore,
     EvalSuite,
+    IngestionJobStore,
     ObjectStore,
     PromptCatalogStore,
     SemanticCacheEntry,
@@ -89,6 +92,7 @@ from storages import (
     SpanKind,
     ToolCatalogStore,
     ToolDomainCatalogStore,
+    TraceSession,
     TraceSessionKind,
     TraceStore,
     User,
@@ -99,6 +103,7 @@ from storages import (
     get_embedding_cache_store_dep,
     get_eval_catalog_store_dep,
     get_eval_run_store_dep,
+    get_ingestion_job_store_dep,
     get_object_store,
     get_prompt_catalog_store_dep,
     get_session_store_dep,
@@ -814,16 +819,15 @@ def _score_summary_from_archive_row(row: dict) -> ScoreSummary:
     )
 
 
-@router.get("/sessions/{session_id}", response_model=SessionDetail)
-async def get_session_detail(
-    session_id: str,
-    session_store: SessionStore = Depends(get_session_store_dep),
-    trace_store: TraceStore = Depends(get_trace_store_dep),
-    object_store: ObjectStore = Depends(get_object_store),
+async def session_detail_for(
+    session: TraceSession, trace_store: TraceStore, object_store: ObjectStore
 ) -> SessionDetail:
-    session = await session_store.get(session_id)
-    if session is None:
-        raise _SESSION_NOT_FOUND
+    """Builds the full span/score waterfall for an already-looked-up
+    session — shared by `GET /sessions/{id}` and
+    `GET /documents/{id}/ingestion-trace`, which both resolve to a
+    `TraceSession` row through different lookup paths but render it
+    identically."""
+    session_id = session.id
     base_summary = SessionSummary.model_validate(session, from_attributes=True)
 
     if session.archived_at is not None:
@@ -863,6 +867,50 @@ async def get_session_detail(
         ],
         scores=[ScoreSummary.model_validate(row, from_attributes=True) for row in scores],
     )
+
+
+@router.get("/sessions/{session_id}", response_model=SessionDetail)
+async def get_session_detail(
+    session_id: str,
+    session_store: SessionStore = Depends(get_session_store_dep),
+    trace_store: TraceStore = Depends(get_trace_store_dep),
+    object_store: ObjectStore = Depends(get_object_store),
+) -> SessionDetail:
+    session = await session_store.get(session_id)
+    if session is None:
+        raise _SESSION_NOT_FOUND
+    return await session_detail_for(session, trace_store, object_store)
+
+
+@router.get("/documents/{document_id}/ingestion-trace", response_model=IngestionTraceResponse)
+async def get_document_ingestion_trace(
+    document_id: str,
+    ingestion_job_store: IngestionJobStore = Depends(get_ingestion_job_store_dep),
+    session_store: SessionStore = Depends(get_session_store_dep),
+    trace_store: TraceStore = Depends(get_trace_store_dep),
+    object_store: ObjectStore = Depends(get_object_store),
+) -> IngestionTraceResponse:
+    """The trace for a document's latest (re)ingestion run, resolved via
+    `IngestionJob.trace_session_id` — empty, not 404, for a document never
+    ingested or whose run predates this feature/had tracing disabled."""
+    job = await ingestion_job_store.get_latest_for_document(document_id)
+    if job is None:
+        return IngestionTraceResponse(job=None, session=None)
+    job_response = IngestionJobResponse(
+        id=job.id,
+        document_id=job.document_id,
+        state=job.state,
+        error=job.error,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+    )
+    if job.trace_session_id is None:
+        return IngestionTraceResponse(job=job_response, session=None)
+    session = await session_store.get(job.trace_session_id)
+    if session is None:
+        return IngestionTraceResponse(job=job_response, session=None)
+    detail = await session_detail_for(session, trace_store, object_store)
+    return IngestionTraceResponse(job=job_response, session=detail)
 
 
 @router.get("/spans", response_model=SpanPage)

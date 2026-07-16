@@ -8,6 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+from observability.otel import observe
+from storages.postgres.models import SpanKind
+
 
 @dataclass
 class ParseOptions:
@@ -62,6 +65,7 @@ class ParsedDocument:
         return buf.getvalue()
 
 
+@observe("ingestion.parse", kind=SpanKind.FLOW_METHOD)
 def parse_document(path: str | Path, options: ParseOptions | None = None) -> ParsedDocument:
     """Parses `path` via Docling. Deferred import — `docling` is a core
     dependency, but keeping the import here matches this codebase's

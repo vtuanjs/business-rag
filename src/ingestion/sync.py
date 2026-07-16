@@ -19,10 +19,11 @@ from ingestion.entities import build_entity_rows, extract_entities
 from ingestion.enrich import enrich_chunks
 from ingestion.figures import extract_figures
 from ingestion.parse import ParsedDocument, parse_document
+from observability.otel import observe
 from pkg.utils import uuid7
-from settings import get_settings
+from settings import RagSettings, get_settings
 from storages.interface import ChunkStore, DocumentStore, EntityStore, FigureStore, ObjectStore
-from storages.postgres.models import Chunk, Document, DocumentStatus, Figure
+from storages.postgres.models import Chunk, Document, DocumentStatus, Figure, SpanKind
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,43 @@ def _content_hash(markdown: str) -> str:
     return hashlib.sha256(markdown.encode("utf-8")).hexdigest()
 
 
+@observe("ingestion.embed", kind=SpanKind.FLOW_METHOD)
+async def _embed_chunks(
+    records: list[ChunkRecord], *, document_id: str, settings: RagSettings
+) -> list[Chunk]:
+    chunks: list[Chunk] = []
+    for record in records:
+        embed_text_input = (
+            f"{record.context_header}\n\n{record.text}" if record.context_header else record.text
+        )
+        try:
+            embedding = await embed_text(
+                embed_text_input,
+                model_chain=settings.rag_embedding_model_chain,
+                is_query=False,
+            )
+        except Exception as exc:  # noqa: BLE001 — normalized to EmbeddingFailure below
+            raise EmbeddingFailure(f"chunk {record.ordinal} embed call raised: {exc}") from exc
+        if embedding is None:
+            raise EmbeddingFailure(
+                f"chunk {record.ordinal} embedding unavailable (model not loaded?)"
+            )
+        chunks.append(
+            Chunk(
+                document_id=document_id,
+                ordinal=record.ordinal,
+                text=record.text,
+                context_header=record.context_header,
+                embedding=embedding,
+                page_no=record.page_no,
+                section_path=record.section_path,
+                figure_key=record.figure_key,
+            )
+        )
+    return chunks
+
+
+@observe("ingestion.sync_document", kind=SpanKind.INGESTION)
 async def sync_document(
     *,
     source_uri: str,
@@ -109,37 +147,7 @@ async def sync_document(
         entities, relations = build_entity_rows(document.id, entity_records, relation_records)
 
         settings = get_settings()
-        chunks: list[Chunk] = []
-        for record in records:
-            embed_text_input = (
-                f"{record.context_header}\n\n{record.text}"
-                if record.context_header
-                else record.text
-            )
-            try:
-                embedding = await embed_text(
-                    embed_text_input,
-                    model_chain=settings.rag_embedding_model_chain,
-                    is_query=False,
-                )
-            except Exception as exc:  # noqa: BLE001 — normalized to EmbeddingFailure below
-                raise EmbeddingFailure(f"chunk {record.ordinal} embed call raised: {exc}") from exc
-            if embedding is None:
-                raise EmbeddingFailure(
-                    f"chunk {record.ordinal} embedding unavailable (model not loaded?)"
-                )
-            chunks.append(
-                Chunk(
-                    document_id=document.id,
-                    ordinal=record.ordinal,
-                    text=record.text,
-                    context_header=record.context_header,
-                    embedding=embedding,
-                    page_no=record.page_no,
-                    section_path=record.section_path,
-                    figure_key=record.figure_key,
-                )
-            )
+        chunks = await _embed_chunks(records, document_id=document.id, settings=settings)
 
         await chunk_store.replace_for_document(document.id, chunks)
         await figure_store.replace_for_document(document.id, figures)

@@ -603,6 +603,10 @@ class IngestionJobStore(Protocol):
 
     async def get(self, job_id: str) -> IngestionJob | None: ...
 
+    async def set_trace_session_id(self, job_id: str, trace_session_id: str) -> None: ...
+
+    async def get_latest_for_document(self, document_id: str) -> IngestionJob | None: ...
+
 
 class SessionStore(Protocol):
     """Contract for `trace_sessions` — one row per logical interaction, the
