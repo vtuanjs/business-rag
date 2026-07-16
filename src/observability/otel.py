@@ -57,6 +57,7 @@ logger = logging.getLogger(__name__)
 
 _ENV_FLAG = "OTEL_TRACING_ENABLED"
 _SAMPLE_RATE_ENV = "TRACE_SAMPLE_RATE"
+_OTLP_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _TRACER_NAME = "ai_tutor"
 _SESSION_ATTR = "ai_tutor.session_id"
 _RESERVED_ATTRS = {_SESSION_ATTR, SPAN_KIND_ATTR}
@@ -146,8 +147,28 @@ def configure(
 
     provider = TracerProvider(resource=Resource.create({"service.name": _TRACER_NAME}))
     provider.add_span_processor(PostgresSpanProcessor(trace_store_factory))
+    _add_otlp_span_processor(provider)
     _provider = provider
     trace.set_tracer_provider(provider)
+
+
+def _add_otlp_span_processor(provider: TracerProvider) -> None:
+    """Additionally export every span to an OTLP collector (e.g. Jaeger,
+    `local/docker-compose.yml`'s `jaeger` service) when
+    `OTEL_EXPORTER_OTLP_ENDPOINT` is set — purely additive to
+    `PostgresSpanProcessor`, which stays the source of truth for `/admin`'s
+    session/span browsing, `cost_usd` scoring, and the ADR 0010 archiver;
+    this gives an operator a standard trace-visualization UI (Jaeger's
+    waterfall/search) alongside that, with zero change to what `/admin`
+    reads. No-op — same keyless-is-free contract as `_ENV_FLAG` above — if
+    unset, so tests and local dev never try to reach a collector."""
+    endpoint = os.environ.get(_OTLP_ENDPOINT_ENV)
+    if not endpoint:
+        return
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
 
 
 def _ensure_configured() -> TracerProvider | None:

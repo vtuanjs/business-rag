@@ -9,7 +9,12 @@ deliberately generic: a plain JSON HTTP POST to a configurable URL, not a
 Slack/PagerDuty SDK integration. Whoever owns `ALERT_WEBHOOK_URL` is free to
 point it at an actual paging system (a Slack incoming webhook, an
 Opsgenie/PagerDuty "generic webhook" integration, a serverless function
-that fans out further) — this module doesn't need to know which.
+that fans out further) — this module doesn't need to know which. The
+payload's top-level `text` field exists precisely so a Slack (or Google
+Chat/Teams) incoming webhook — which requires a `text` key to render
+anything — works out of the box with no relay/transform layer in between;
+`event`/`detail`/`timestamp` remain for any consumer that wants the
+structured form instead (or as well).
 
 Same keyless-is-free contract as `observability.otel`'s `OTEL_TRACING_ENABLED`
 and `storages.redis.settings.RedisSettings.url`: nothing is configured
@@ -52,8 +57,26 @@ def alerts_enabled() -> bool:
     return _webhook_url() is not None
 
 
+def _slack_text(event: str, detail: dict[str, Any]) -> str:
+    """One-line human-readable summary for the payload's `text` field.
+    Named formatting for the two events this module's call sites actually
+    fire today; any other/future event still gets a readable fallback
+    instead of an empty message."""
+    if event == "circuit_breaker_open":
+        return (
+            f":rotating_light: Circuit breaker OPEN for `{detail.get('model_id')}` "
+            f"(failure_count={detail.get('failure_count')}, "
+            f"recovery_seconds={detail.get('recovery_seconds')})"
+        )
+    if event == "eval_threshold_violation":
+        violations = detail.get("violations") or []
+        joined = "\n".join(f"- {v}" for v in violations)
+        return f":x: Eval run below threshold:\n{joined}"
+    return f":warning: {event}: {detail}"
+
+
 def send_alert(event: str, detail: dict[str, Any]) -> None:
-    """POST `{event, detail, timestamp}` as JSON to `ALERT_WEBHOOK_URL`.
+    """POST `{text, event, detail, timestamp}` as JSON to `ALERT_WEBHOOK_URL`.
 
     No-op (a debug log line) if the webhook isn't configured. Fire-and-
     forget otherwise: any failure is logged at `warning` and swallowed, so a
@@ -67,6 +90,7 @@ def send_alert(event: str, detail: dict[str, Any]) -> None:
         logger.debug("alert %s suppressed: %s unset", event, _ENV_FLAG)
         return
     payload = {
+        "text": _slack_text(event, detail),
         "event": event,
         "detail": detail,
         "timestamp": datetime.now(UTC).isoformat(),

@@ -38,6 +38,13 @@ dependencies = [
     "greenlet>=3.1",
     "opentelemetry-api>=1.27",
     "opentelemetry-sdk>=1.27",
+    # OTLP/HTTP exporter — lets observability.otel.configure() additionally
+    # ship spans to a Jaeger (or any OTLP-compatible) collector when
+    # OTEL_EXPORTER_OTLP_ENDPOINT is set, alongside the always-on
+    # PostgresSpanProcessor. Already resolvable transitively via
+    # langsmith[otel] before this was declared explicitly; pinned here now
+    # that a module imports it directly.
+    "opentelemetry-exporter-otlp-proto-http>=1.27",
     "langgraph-checkpoint-postgres>=3.1.0",
     "aioboto3>=13.0",
     "python-multipart>=0.0.20",

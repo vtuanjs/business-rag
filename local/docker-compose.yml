@@ -69,6 +69,20 @@ services:
       timeout: 5s
       retries: 10
 
+  # Jaeger — self-hosted trace visualization UI. Always started (like
+  # redis/rustfs above), feature is opt-in: `observability.otel.configure()`
+  # only ships spans here when OTEL_EXPORTER_OTLP_ENDPOINT is set (and
+  # OTEL_TRACING_ENABLED). All-in-one image speaks OTLP/HTTP natively on
+  # :4318 (no separate collector needed); UI at :16686. Purely additive to
+  # the always-on Postgres trace export — /admin keeps reading from
+  # Postgres regardless of whether this is wired up.
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    restart: unless-stopped
+    ports:
+      - "16686:16686"
+      - "4318:4318"
+
   # Backend — the FastAPI app (production Dockerfile at repo root). Opt-in
   # via the "app" profile: `just up` (no profile) starts infra only, for
   # running the app straight off the host checkout (`just dev`);
@@ -101,6 +115,9 @@ services:
       RUSTFS_ACCESS_KEY: rustfsadmin
       RUSTFS_SECRET_KEY: rustfsadmin
       REDIS_URL: redis://redis:6379/0
+      # Internal compose network address (not the host-published 4318 above);
+      # a no-op unless OTEL_TRACING_ENABLED is also set via the mounted .env.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
       # Web is a separate origin (nginx on :8000, see below) — the browser
       # calls this backend directly (web/src/lib/config.js), so it needs
       # CORS to allow that origin with credentials (refresh-token cookie).
@@ -142,6 +159,7 @@ services:
       RUSTFS_ACCESS_KEY: rustfsadmin
       RUSTFS_SECRET_KEY: rustfsadmin
       REDIS_URL: redis://redis:6379/0
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
 
   # Web — nginx serving the built React UI. No proxy config: the browser
   # calls the backend directly at VITE_API_URL (baked in at build time, see

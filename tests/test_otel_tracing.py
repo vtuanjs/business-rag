@@ -206,6 +206,29 @@ class TestDisabledIsNoop:
         assert otel.trace_callbacks() == []
 
 
+class TestOtlpSpanProcessorWiring:
+    """`observability.otel._add_otlp_span_processor` — additive Jaeger/OTLP
+    export alongside the always-on `PostgresSpanProcessor`, gated on
+    `OTEL_EXPORTER_OTLP_ENDPOINT`."""
+
+    def test_no_otlp_processor_when_endpoint_unset(self, monkeypatch, sqlite_trace_store_factory):
+        monkeypatch.delenv(otel._OTLP_ENDPOINT_ENV, raising=False)
+        otel.configure(trace_store_factory=sqlite_trace_store_factory)
+        processors = otel._provider._active_span_processor._span_processors
+        assert len(processors) == 1
+        assert isinstance(processors[0], otel.PostgresSpanProcessor)
+
+    def test_adds_otlp_processor_when_endpoint_set(self, monkeypatch, sqlite_trace_store_factory):
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+        monkeypatch.setenv(otel._OTLP_ENDPOINT_ENV, "http://localhost:4318")
+        otel.configure(trace_store_factory=sqlite_trace_store_factory)
+        processors = otel._provider._active_span_processor._span_processors
+        assert len(processors) == 2
+        assert isinstance(processors[0], otel.PostgresSpanProcessor)
+        assert isinstance(processors[1], BatchSpanProcessor)
+
+
 class TestEnabledWritesSpansAndScores:
     async def test_observed_span_lands_in_store(
         self, monkeypatch, sqlite_trace_store_factory, session_row

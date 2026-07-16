@@ -51,6 +51,34 @@ class TestSendAlert:
         assert call["json"]["detail"] == {"violations": ["x: mean 0.1 below 0.5"]}
         assert "timestamp" in call["json"]
 
+    def test_payload_includes_slack_renderable_text(self, monkeypatch):
+        """Slack (and similar) incoming webhooks require a top-level `text`
+        key to render anything; `detail`/`event` alone would post but show
+        nothing in the channel."""
+        monkeypatch.setenv("ALERT_WEBHOOK_URL", "https://hooks.example.com/alert")
+        calls = []
+
+        def fake_post(url, json=None, timeout=None):
+            calls.append(json)
+            return _FakeResponse()
+
+        monkeypatch.setattr(httpx, "post", fake_post)
+
+        alerts.send_alert(
+            "circuit_breaker_open",
+            {"model_id": "openai:gpt-4o-mini", "failure_count": 5, "recovery_seconds": 30.0},
+        )
+        assert "openai:gpt-4o-mini" in calls[0]["text"]
+
+        alerts.send_alert(
+            "eval_threshold_violation",
+            {"violations": ["stays_on_topic: mean 0.10 below 0.50"]},
+        )
+        assert "stays_on_topic: mean 0.10 below 0.50" in calls[1]["text"]
+
+        alerts.send_alert("some_future_event", {"foo": "bar"})
+        assert "some_future_event" in calls[2]["text"]
+
     def test_never_raises_on_http_error(self, monkeypatch):
         monkeypatch.setenv("ALERT_WEBHOOK_URL", "https://hooks.example.com/alert")
 
