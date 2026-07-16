@@ -284,9 +284,11 @@
         },
         {
           "topic": "A/B testing",
-          "status": "missing",
-          "action": "delay",
-          "reason": "No experiment/variant/traffic-split framework anywhere; needs real volume for statistical significance, far below that today."
+          "status": "have",
+          "action": "done",
+          "completed": "2026-07-16",
+          "evidence": "src/experiments/ (ADR 0014): weighted RagContext-override variants (Experiment/ExperimentAssignment tables), deterministic salted-hash sticky assignment (experiments.assignment), applied at the single api.service.build_chat_state_and_context seam and tagged onto each turn's trace session (an 'experiment' CATEGORICAL score). Per-variant results (exposure/quality/cost) are computed live from trace_spans/trace_scores (experiments.service.experiment_results) — reusing existing telemetry, not a separate metrics pipeline. Admin CRUD + results at /admin/experiments*. Tests in tests/test_experiments.py.",
+          "gap": "The results view reports means/counts, not p-values/confidence intervals — statistical-significance testing is left to a human or an external stats step (ADR 0014 calls this out). Still needs real traffic to have anything to compare; the machinery is done and tested."
         },
         {
           "topic": "regression suites in CI",
@@ -444,11 +446,11 @@
         },
         {
           "topic": "drift detection (data & model)",
-          "status": "partial",
-          "action": "delay",
-          "evidence": "Two targeted sentinels exist: router_degraded (a deterministic canary distinguishing infra routing failure from a correct no-match verdict) and CRITERION_THRESHOLDS acting as a golden-set quality-drift canary in CI.",
-          "gap": "No statistical input-distribution or embedding drift monitor over live traffic.",
-          "reason": "Needs months of production traffic to have a reference distribution to drift against."
+          "status": "have",
+          "action": "done",
+          "completed": "2026-07-16",
+          "evidence": "src/observability/drift.py (ADR 0016): a self-scheduled job (same two-phase-claim shape as daily_stats) comparing a recent 7-day window against a baseline 21-day window across retrieval_confidence/tool_compliance means, error rate, p95 latency, cost-per-attempt, and thumbs-down rate — all second reads of existing telemetry, no new instrumentation. Per-metric MetricSpec direction+threshold (relative for open-ended metrics, absolute for rates); a window with no data never counts as a breach. Writes a DriftReport per UTC day (browsable at /admin/drift) and fires a drift_detected alert on any breach. Beat daily + lifespan startup catch-up; `just drift` one-off. The pre-existing router_degraded sentinel and CI CRITERION_THRESHOLDS canary still complement it. Tests in tests/test_drift.py.",
+          "gap": "All metrics are outcome drift (quality/cost/latency/satisfaction); input/embedding-distribution drift — the most predictive RAG signal — is not built because query embeddings aren't retained over time (ADR 0016 names this the highest-value next extension). No seasonality normalization yet. Still needs real traffic to populate both windows."
         },
         {
           "topic": "dashboards & alerting",
@@ -460,23 +462,27 @@
         },
         {
           "topic": "feedback loops (thumbs → eval set)",
-          "status": "missing",
-          "action": "delay",
-          "reason": "No end-user feedback capture (thumbs/rating) exists in the API or UI; every trace_scores row today is system-derived (cost, tool_compliance, router_degraded, judge scores), never end-user signal. Worth building once there are real users to route feedback from."
+          "status": "have",
+          "action": "done",
+          "completed": "2026-07-16",
+          "evidence": "Capture existed (chat_message_feedback, 👍/👎 per message). The fold is now built (src/feedback/, ADR 0015): feedback.harvest folds thumbs feedback (message text resolved via a checkpointer-backed history_provider, agents.checkpointer) + passed eval cases into a dedupe-keyed TrainingExample corpus (👍/eval-pass → positive, 👎 → negative kept for analysis), idempotent and never clobbering a human review decision. Reviewable at /admin/training-data (approve/reject); observability.drift also counts feedback as a quality signal. Daily Beat + lifespan catch-up + `just harvest-feedback`. Tests in tests/test_feedback.py.",
+          "gap": "Harvest targets training data, not a re-scored online eval set; folding harvested negatives back into the golden eval suite as regression cases is a natural, unbuilt next step."
         },
         {
           "topic": "canary releases of prompts/models",
-          "status": "missing",
-          "action": "delay",
-          "reason": "No traffic-split or staged-rollout mechanism for a prompt/model version change; needs real traffic to canary over."
+          "status": "have",
+          "action": "done",
+          "completed": "2026-07-16",
+          "evidence": "src/experiments/canary.py (ADR 0014): a canary is an Experiment with a candidate variant behind a CanaryGuard (max error rate / p95 latency / cost-per-session, min retrieval confidence). experiments.canary.evaluate_canaries (Celery Beat every 15 min + `just canary-check`) evaluates the candidate's tagged sessions once min_samples accrue and auto-PROMOTES (clean) or ROLLS_BACK (breach), paging via send_alert. Edge-triggered on the RUNNING→terminal status change so redundant ticks/replicas can't double-decide. Tests in tests/test_experiments.py.",
+          "gap": "A PROMOTED verdict is a recommendation — actually making the candidate config the default is still a deliberate config/deploy step (this job never rewrites Settings behind an operator's back, by design). Needs real traffic to canary over."
         },
         {
           "topic": "incident response for quality regressions",
-          "status": "partial",
-          "action": "delay",
-          "evidence": "Kill-switch-style levers exist: circuit-breaker reset endpoint, KV-cache clear, semantic-cache clear (all under /admin/ai-gateway/*).",
-          "gap": "No documented playbook, severity classification, or RCA process in the repo.",
-          "reason": "Write the playbook once there are real users and an on-call rotation to write it for."
+          "status": "have",
+          "action": "done",
+          "completed": "2026-07-16",
+          "evidence": "docs/mlops/incident-response-playbook.md: symptom→diagnosis→mitigation runbooks for error spikes, quality regressions, cost/latency spikes, injection, and stalled background jobs — each pointing at this repo's own levers (the pre-existing circuit-breaker reset / KV-cache clear / semantic-cache clear under /admin/ai-gateway/*, plus experiment rollback, tool/domain kill-switches, drift/eval diagnosis). Written for this system's shape.",
+          "gap": "Deliberately leaves on-call rotation, escalation, SLOs/error budgets, and the postmortem process to a real deployment — those need a team and a business agreement, not code (documented as such in the playbook). Automated remediation (alert→auto-response) is also left as a future step; mitigation is human today."
         }
       ]
     },
@@ -485,23 +491,27 @@
       "items": [
         {
           "topic": "LoRA / QLoRA",
-          "status": "missing",
-          "action": "not_applicable",
-          "evidence": "No training loop, PEFT/bitsandbytes dependency, adapter storage, or GPU serving stack anywhere in the repo.",
-          "reason": "No volume, no stable narrow task, no dataset — prompting/RAG hasn't been exhausted."
+          "status": "partial",
+          "action": "delay",
+          "completed": "2026-07-16",
+          "evidence": "A production-shaped fine-tuning pipeline now exists (src/finetune/, ADR 0015): a durable FineTuneJob lifecycle (PENDING→PREPARING→RUNNING→SUCCEEDED/FAILED), a real JSONL training-file build from approved examples + object-store upload, and gateway registration + pricing of the result model (ai_gateway.registry). The actual training COMPUTE is simulated (finetune.jobs._simulate_training, a deterministic loss curve) — no PEFT/bitsandbytes/GPU. That one function is the entire seam to a real LoRA/QLoRA (or provider fine-tune) run.",
+          "reason": "No GPU serving stack, and no volume/stable-narrow-task that would justify real training over prompting+RAG yet — but the surrounding pipeline is built so the decision is unblocked. Swap _simulate_training for a real trainer/provider when the need is real."
         },
         {
           "topic": "when fine-tuning beats RAG",
           "status": "knowledge",
           "action": "done",
-          "evidence": "The decision framework is documented in docs/ai.md §9, but not as a project ADR — no docs/adr/000X file discusses fine-tuning, since the project has never needed to make that call.",
-          "reason": "Reference material is sufficient; nothing in this project's actual architecture needs the decision recorded as an ADR."
+          "completed": "2026-07-16",
+          "evidence": "The decision framework is in docs/ai.md §9 and now also in docs/mlops/feedback-and-finetuning.md + ADR 0015, which record the project's actual stance: fine-tuning earns its keep only on narrow, stable, high-volume tasks; for this RAG assistant, better retrieval + prompt engineering on a frontier model wins. The pipeline being built (finetune/) makes that a data-driven call, not one blocked on plumbing.",
+          "reason": "Decision recorded; the project deliberately sits at prompting+RAG, with the fine-tune path ready but unused."
         },
         {
           "topic": "dataset curation",
-          "status": "missing",
-          "action": "delay",
-          "reason": "No path turns trace_spans/trace_scores into a fine-tuning-formatted dataset; the eval golden-set format is oriented at scoring, not export-for-training. Becomes possible once there are traces worth mining and a reason to."
+          "status": "have",
+          "action": "done",
+          "completed": "2026-07-16",
+          "evidence": "src/feedback/ + src/finetune/export.py (ADR 0015): feedback.harvest turns production signal (thumbs feedback + passed eval cases) into a curated, deduplicated, human-reviewable TrainingExample corpus; finetune.export.build_training_file serializes approved positive examples into provider-shaped chat-completions JSONL (negatives filtered in code as a safety invariant, never trained on). /admin/training-data is the review/approve surface. This is the trace/feedback → training-dataset path that previously didn't exist.",
+          "gap": "No automated data-quality filtering yet (semantic-dedup, toxicity screening of harvested completions beyond existing guardrails) and no train/validation split — both noted in ADR 0015 as the natural follow-ups."
         },
         {
           "topic": "distillation",
@@ -519,7 +529,7 @@
           "topic": "eval before/after (fine-tuning)",
           "status": "have",
           "action": "done",
-          "evidence": "src/evals/runner.py already implements the mechanics a before/after protocol would need — per-case threshold scoring, cost_latency_distribution() rollups, a CLI reporting cost per run — reusable as the baseline-vs-treatment harness with no new infra, if fine-tuning were ever introduced."
+          "evidence": "src/evals/runner.py implements the before/after mechanics — per-case threshold scoring, cost_latency_distribution() rollups, a CLI reporting cost per run — and a fine-tuned model produced by src/finetune/ (ADR 0015) is registered/priced like any other model, so it can be run through POST /admin/evals/runs against the golden set directly. ADR 0015 names auto-gating a SUCCEEDED fine-tune job on an EvalRun before promotion as the natural next link (not yet wired)."
         }
       ]
     },
@@ -567,18 +577,18 @@
     "counts": {
       "total_items": 73,
       "by_status": {
-        "have": 43,
-        "partial": 13,
-        "missing": 12,
+        "have": 49,
+        "partial": 12,
+        "missing": 7,
         "knowledge": 5
       },
       "by_action": {
-        "done": 44,
+        "done": 50,
         "implement_now": 0,
-        "delay": 21,
-        "not_applicable": 8
+        "delay": 16,
+        "not_applicable": 7
       },
-      "refreshed": "2026-07-16: full rewrite from ai_tutor-era content to current business-rag architecture (see refresh_note). Four gaps found and fixed same session: token budgeting (task_max_tokens for judge/router/contextualize/caption/entity_extraction), an output-side PII guardrail pass (round-0 reply path), a missing embedding-model/vector-store ADR (0012), and query contextualization (prompt/tool-description fix instructing the model to resolve conversational references and skip search_documents for chit-chat, rather than a new rewrite module). Follow-up pass same day: implemented the one remaining implement_now item, golden dataset growth — EvalCase.prior_turns (multi-turn support) plus 5 new cases (10 total), closing out every implement_now item on this checklist. Third pass same day, once real provider keys + a Slack on-call channel became available: ran `just eval` live (8/10 passed, 2 failures traced to this sandbox's empty document corpus, not a code defect); made observability/alerts.py's existing send_alert() payload Slack-renderable (a `text` field, since a prior-session implementation already wired circuit_breaker_open/eval_threshold_violation but the checklist had stayed stale marking that gap 'missing'); and added an optional Jaeger/OTLP span export (observability/otel.py, local/docker-compose.yml) additive to the always-on Postgres trace store, at the user's request to explore self-hosted tracing."
+      "refreshed": "2026-07-16: full rewrite from ai_tutor-era content to current business-rag architecture (see refresh_note). Four gaps found and fixed same session: token budgeting (task_max_tokens for judge/router/contextualize/caption/entity_extraction), an output-side PII guardrail pass (round-0 reply path), a missing embedding-model/vector-store ADR (0012), and query contextualization (prompt/tool-description fix instructing the model to resolve conversational references and skip search_documents for chit-chat, rather than a new rewrite module). Follow-up pass same day: implemented the one remaining implement_now item, golden dataset growth — EvalCase.prior_turns (multi-turn support) plus 5 new cases (10 total), closing out every implement_now item on this checklist. Third pass same day, once real provider keys + a Slack on-call channel became available: ran `just eval` live (8/10 passed, 2 failures traced to this sandbox's empty document corpus, not a code defect); made observability/alerts.py's existing send_alert() payload Slack-renderable (a `text` field, since a prior-session implementation already wired circuit_breaker_open/eval_threshold_violation but the checklist had stayed stale marking that gap 'missing'); and added an optional Jaeger/OTLP span export (observability/otel.py, local/docker-compose.yml) additive to the always-on Postgres trace store, at the user's request to explore self-hosted tracing. Fourth pass same day: built the entire previously-deferred LLMOps/ML-lifecycle block end-to-end (ADR 0014-0016, docs/mlops/) rather than leaving it deferred, since this is a learning repo where a realistic (partly simulated) implementation is more valuable than a 'delay' note — A/B testing + canary releases (src/experiments/), feedback-loop harvesting + dataset curation + a simulated fine-tuning pipeline that registers its result model with the gateway (src/feedback/, src/finetune/), drift detection (src/observability/drift.py), and an incident-response playbook (docs/mlops/). Six items moved missing/partial→have and one (LoRA/QLoRA) missing→partial; +41 tests (746 total green), one Alembic migration adding 5 tables, all admin-surfaced under /admin. The only remaining 'delay'/'missing' items are genuinely knowledge-only or need real production volume/GPUs to exercise the built machinery (see 'Defer as a block' below, now much shorter)."
     },
     "strengths": [
       "Gateway resilience (per-model circuit breaker, bounded retry, cross-provider fallback chains, keyless-provider skip) and config-driven model routing (Settings.model_chains, RagSettings.task_weights) are genuinely done and tested — no model/provider name ever appears in a business-domain file.",
@@ -591,7 +601,8 @@
       "Query contextualization is now instructed explicitly: the model is told (both in the tool's argument schema and the chat system prompt) to resolve conversational references into a self-contained search query, and to skip search_documents entirely for chit-chat — closing a gap where both behaviors were previously left to chance rather than stated.",
       "Golden dataset now covers what it didn't before: EvalCase.prior_turns (src/evals/case.py) lets a case seed conversation history, backing a real multi-turn coreference regression case; the set grew from 5 to 10 cases, adding a second retrieval domain, tool-args+citation checking, and business-data-domain routing alongside the original guardrail/injection cases — and this session confirmed it live: 8/10 pass against real provider keys, including the coreference case.",
       "Alerting was further along than this file previously tracked: observability/alerts.py's send_alert() and its two wired call sites (circuit_breaker_open, eval_threshold_violation) already existed from an earlier session, just mismarked here as 'missing' — this session's real gap was Slack-renderability (a `text` field), now closed, plus documenting how to point it at either Slack directly or a self-hosted Grafana OnCall webhook integration.",
-      "Tracing now has an optional second lens: observability/otel.py can additionally export every span to Jaeger (OTLP/HTTP) alongside the always-durable Postgres store, added at the user's request for a self-hosted trace-visualization UI without touching what /admin reads."
+      "Tracing now has an optional second lens: observability/otel.py can additionally export every span to Jaeger (OTLP/HTTP) alongside the always-durable Postgres store, added at the user's request for a self-hosted trace-visualization UI without touching what /admin reads.",
+      "The full ML-lifecycle/LLMOps loop is now built end-to-end (ADR 0014-0016, docs/mlops/), not deferred: A/B tests + canary rollouts as config-driven RagContext-override variants applied at one seam with live trace-tag-based results and scheduled auto-rollback; a feedback→curated-training-corpus→(simulated) fine-tune→gateway-registered-model pipeline; and recent-vs-baseline drift detection — every piece reusing the existing observability layer as its data source rather than standing up a parallel pipeline, which is the reusable lesson. Only the fine-tune training compute is simulated (one clearly-marked seam function); the surrounding shapes are production-grade and tested (746 tests green)."
     ],
     "biggest_gap": "DONE 2026-07-16 — the two 2026-07-16-session live-eval failures (chat-multi-fact-search, chat-search-query-args-and-citation) were both explained by an empty document corpus. Ingested three real policy documents (IT security/password/MFA, vacation/PTO accrual, expense reimbursement — data/evals' expected topics) via `just ingest`; loosened evals.runner._tool_args_correct's `query`-key matching from exact-string to keyword-overlap (tests in tests/test_evals.py), since the query-contextualization prompt now legitimately encourages paraphrasing. Re-ran `just eval` live: 9/10 passed, including both previously-failing cases; the one remaining failure (chat-business-data-routing) is an unrelated environment gap (a fallback chain link, `google_genai:gemini-2.5-flash`, hitting a missing optional `langchain-google-genai` dependency in this sandbox) — not a product/code defect, and out of this session's scope. Remaining, smaller gaps: still no case exercises chunk-level retrieval ranking or citation-accuracy-against-actual-source-content (cites_source remains a marker-presence proxy); no MTEB/query-document benchmark for the embedding model (ADR 0012's noted next step).",
     "recommended_order": [
@@ -604,7 +615,8 @@
       "7. DONE 2026-07-16 — decided and built: ingestion.jobs.ensure_document_placeholder grants a default ROLE:authenticated DocumentAcl row on every new document (plus a USER:<uploader> row for real API uploads), keeping the shared-knowledge-base default working with no per-document setup; api.service->agents.context.RagContext.principal_ids->tools.documents.search's principal_ids_var contextvar chain scopes every chat turn's search_documents call to the caller's grants; new POST/GET/DELETE /admin/documents/{id}/acl endpoints let an admin actually restrict a document (grant specific users, then revoke its default role grant). Tests in tests/test_document_acl.py; no schema migration needed (DocumentAcl already existed).",
       "8. DONE 2026-07-16 — alerting: observability/alerts.py's send_alert() payload now includes a Slack-renderable `text` field (Slack/Teams/Google Chat incoming webhooks require it); documented in .env.example. Set ALERT_WEBHOOK_URL to a Slack incoming-webhook URL (or a self-hosted Grafana OnCall generic-webhook integration, which the same payload already satisfies) to start paging on circuit_breaker_open/eval_threshold_violation.",
       "9. DONE 2026-07-16 — optional Jaeger/OTLP trace export added (observability/otel.py's _add_otlp_span_processor, local/docker-compose.yml's jaeger service) for self-hosted trace visualization, additive to the always-durable Postgres store /admin reads. Jaeger's own default in-memory storage doesn't persist across restarts — a further step (Badger+volume, or Elasticsearch/Cassandra) if that's ever needed, not attempted since Postgres already covers durability.",
-      "Defer as a block: all of section 9 (fine-tuning) until real volume + a narrow stable task exist; A/B testing, canary releases, drift detection, and feedback loops until there is real production traffic; incident-response playbook until there's an on-call rotation to write it for."
+      "10. DONE 2026-07-16 — built the entire previously-deferred LLMOps/ML-lifecycle block end-to-end (this was the 'Defer as a block' item below, now largely closed), since a learning repo benefits more from a working (partly simulated) implementation than a deferral note. A/B testing + canary releases (src/experiments/, ADR 0014): weighted RagContext-override variants, deterministic sticky assignment, one integration seam, trace-tag→live-results, scheduled canary auto-promote/rollback with alerts. Feedback loops + dataset curation + fine-tuning (src/feedback/ + src/finetune/, ADR 0015): harvest thumbs/passed-evals→reviewable TrainingExample corpus→approved-positive JSONL export→durable (simulated-compute) fine-tune job that registers + prices its result model in the gateway. Drift detection (src/observability/drift.py, ADR 0016): recent-vs-baseline monitor over existing telemetry, DriftReport + alert. Incident-response playbook (docs/mlops/incident-response-playbook.md). Full learning guide in docs/mlops/. One Alembic migration (5 tables), +41 tests, all admin-surfaced.",
+      "Defer as a block (what genuinely remains): real fine-tuning COMPUTE (swap finetune.jobs._simulate_training for a real LoRA/QLoRA trainer or provider API) + distillation, until real volume + a narrow stable task justify it; statistical-significance testing on A/B results and input/embedding-distribution drift, until there's enough real traffic (and, for embedding drift, retained query embeddings) to be meaningful; the org/team parts of incident response (on-call rotation, SLOs, postmortem process) and automated remediation, until there's a team and real users. Everything else in the ML-lifecycle block is now built and tested."
     ]
   }
 }
