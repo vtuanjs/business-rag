@@ -172,11 +172,13 @@ class RagSettings(BaseSettings):
     # Dedicated embedding model chain for RAG document/figure chunks —
     # distinct from ai_gateway.embeddings' default chain (used by the tool/
     # example/criteria catalogs, 384-dim) since chunk embeddings use a larger
-    # multilingual model at a different dimension (see
-    # storages.postgres.models.RAG_EMBEDDING_DIM). Configurable via env:
-    # RAG_EMBEDDING_MODEL_CHAIN.
+    # model at a different dimension (see
+    # storages.postgres.models.RAG_EMBEDDING_DIM). nomic-embed-text-v1.5 is
+    # asymmetric — ai_gateway.embeddings applies its "search_document: "/
+    # "search_query: " task prefixes automatically, keyed off this model name.
+    # Configurable via env: RAG_EMBEDDING_MODEL_CHAIN.
     rag_embedding_model_chain: list[str] = Field(
-        default_factory=lambda: ["huggingface_embed:BAAI/bge-m3"]
+        default_factory=lambda: ["huggingface_embed:nomic-ai/nomic-embed-text-v1.5"]
     )
 
     # Cross-encoder reranker model used by retrieval.rerank after RRF fusion.

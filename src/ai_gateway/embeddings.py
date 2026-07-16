@@ -33,6 +33,20 @@ logger = logging.getLogger(__name__)
 # of times. Cache the instance so it loads exactly once per process.
 _MODEL_CACHE: dict[str, Embeddings] = {}
 
+# nomic-ai/nomic-embed-text-v1.5 is an asymmetric embedding model: it was
+# trained with a task-instruction prefix on the input text ("search_document: "
+# for indexed content, "search_query: " for a search query) and retrieval
+# quality degrades without it. Its published sentence-transformers config
+# doesn't populate `prompts` with that prefix text (the built-in `prompt_name=`
+# encode kwarg resolves to an empty string), so the prefix is prepended to the
+# raw text here instead. It also requires `trust_remote_code` to load its
+# custom modeling file. Every other model this gateway loads (MiniLM, bge-m3)
+# is symmetric and needs neither — this stays a single special case rather
+# than a per-model config table since it's the only asymmetric model in use.
+_NOMIC_EMBED_TEXT_V1_5 = "nomic-ai/nomic-embed-text-v1.5"
+_NOMIC_QUERY_PREFIX = "search_query: "
+_NOMIC_DOCUMENT_PREFIX = "search_document: "
+
 
 def build_embeddings_model(settings: Settings, model_id: str) -> Embeddings:
     """Build (or return a cached) `Embeddings` client for a
@@ -65,21 +79,35 @@ def build_embeddings_model(settings: Settings, model_id: str) -> Embeddings:
         return cached
     from langchain_huggingface import HuggingFaceEmbeddings
 
-    client = HuggingFaceEmbeddings(model_name=model)
+    model_kwargs = {"trust_remote_code": True} if model == _NOMIC_EMBED_TEXT_V1_5 else {}
+    client = HuggingFaceEmbeddings(model_name=model, model_kwargs=model_kwargs)
     _MODEL_CACHE[model_id] = client
     return client
 
 
-async def embed_text(text: str, model_chain: list[str] | None = None) -> list[float] | None:
+async def embed_text(
+    text: str, model_chain: list[str] | None = None, *, is_query: bool = True
+) -> list[float] | None:
     """Embed `text` with the first working model in `model_chain` (default:
     `Settings.embedding_model_chain`). Returns `None` — never raises — if
     every model in the chain fails, so callers degrade to "no embedding
-    available" rather than breaking on a missing/misconfigured provider."""
+    available" rather than breaking on a missing/misconfigured provider.
+
+    `is_query` distinguishes a search query from indexed content (a document
+    chunk/figure caption) — only matters for an asymmetric model like
+    `_NOMIC_EMBED_TEXT_V1_5`, which needs a different prefix for each; ignored
+    by every other (symmetric) model. Defaults to `True` since most callers
+    (tool routing, semantic cache) embed an ad hoc lookup string, not corpus
+    content."""
     settings = get_settings()
     chain = model_chain if model_chain is not None else settings.embedding_model_chain
     for model_id in chain:
         try:
+            provider, model = parse_model_id(model_id)
             client = build_embeddings_model(settings, model_id)
+            if model == _NOMIC_EMBED_TEXT_V1_5:
+                prefix = _NOMIC_QUERY_PREFIX if is_query else _NOMIC_DOCUMENT_PREFIX
+                text = f"{prefix}{text}"
             return await client.aembed_query(text)
         except Exception as exc:  # noqa: BLE001 — best-effort, caller just skips reuse
             logger.warning("embed_text: model %s failed: %s", model_id, exc)

@@ -14,6 +14,10 @@ dependencies = [
     # feature that degrades gracefully without.
     "langchain-huggingface>=0.1",
     "sentence-transformers>=3",
+    # Required by nomic-ai/nomic-embed-text-v1.5's custom (trust_remote_code)
+    # modeling file — imported dynamically, not a direct import anywhere in
+    # this repo, so it must still be declared explicitly.
+    "einops>=0.8",
     # Document parsing/chunking/OCR for ingestion (src/ingestion/).
     "docling>=2.0",
     "rapidocr-onnxruntime>=1.3",

@@ -2,7 +2,8 @@
 a table row or orphans a heading) with a hand-rolled ~15% overlap post-pass
 (`HybridChunker` has no native overlap), skipped across any boundary
 touching a table chunk. Tokenizer matches the embedding model
-(`BAAI/bge-m3`) so the token budget is the actual embed-time token count."""
+(`nomic-ai/nomic-embed-text-v1.5`) so the token budget is the actual
+embed-time token count."""
 
 from dataclasses import dataclass, field
 
@@ -10,7 +11,7 @@ from ingestion.parse import ParsedDocument
 
 DEFAULT_MAX_TOKENS = 512
 DEFAULT_OVERLAP_RATIO = 0.15
-_TOKENIZER_MODEL = "BAAI/bge-m3"
+_TOKENIZER_MODEL = "nomic-ai/nomic-embed-text-v1.5"
 
 
 @dataclass

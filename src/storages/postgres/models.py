@@ -46,13 +46,13 @@ EMBEDDING_DIM = 384
 # JSON fallback path instead.
 EmbeddingType = Vector(EMBEDDING_DIM).with_variant(JSON(), "sqlite")
 
-# BAAI/bge-m3's output dimension (RagSettings.rag_embedding_model_chain,
-# ai_gateway.embeddings) — the RAG document/figure chunk embedding model,
-# deliberately a separate dimension/column type from EMBEDDING_DIM above
-# (the tool/criteria catalogs' 384-dim all-MiniLM-L6-v2 embeddings): a larger
-# multilingual model suits long-form document retrieval better, and the two
-# embedding spaces are never compared against each other.
-RAG_EMBEDDING_DIM = 1024
+# nomic-ai/nomic-embed-text-v1.5's output dimension (RagSettings.
+# rag_embedding_model_chain, ai_gateway.embeddings) — the RAG document/figure
+# chunk embedding model, deliberately a separate dimension/column type from
+# EMBEDDING_DIM above (the tool/criteria catalogs' 384-dim all-MiniLM-L6-v2
+# embeddings): a larger long-context model suits document retrieval better,
+# and the two embedding spaces are never compared against each other.
+RAG_EMBEDDING_DIM = 768
 
 # `Chunk.embedding`/`Figure.embedding`'s column type: `halfvec` (half-
 # precision) rather than `vector` — roughly half the storage of `Vector` for

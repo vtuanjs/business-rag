@@ -14,9 +14,11 @@ class FakeEmbeddingsClient:
         self.vector = vector or [0.1, 0.2, 0.3]
         self.exc = exc
         self.calls = 0
+        self.texts: list[str] = []
 
     async def aembed_query(self, text: str) -> list[float]:
         self.calls += 1
+        self.texts.append(text)
         if self.exc:
             raise self.exc
         return self.vector
@@ -41,8 +43,9 @@ class TestBuildEmbeddingsModel:
         built = {}
 
         class FakeHFEmbeddings:
-            def __init__(self, model_name):
+            def __init__(self, model_name, model_kwargs=None):
                 built["model_name"] = model_name
+                built["model_kwargs"] = model_kwargs
 
         fake_module = types.ModuleType("langchain_huggingface")
         fake_module.HuggingFaceEmbeddings = FakeHFEmbeddings
@@ -51,6 +54,31 @@ class TestBuildEmbeddingsModel:
         settings = Settings(_env_file=None)
         build_embeddings_model(settings, "huggingface_embed:sentence-transformers/all-MiniLM-L6-v2")
         assert built["model_name"] == "sentence-transformers/all-MiniLM-L6-v2"
+        assert built["model_kwargs"] == {}
+
+    def test_nomic_model_gets_trust_remote_code(self, monkeypatch):
+        # nomic-ai/nomic-embed-text-v1.5 ships a custom modeling file and
+        # requires trust_remote_code=True to load — every other model must
+        # NOT get it, since blanket-trusting remote code is otherwise unsafe.
+        import sys
+        import types
+
+        embeddings_module._MODEL_CACHE.clear()
+        built = {}
+
+        class FakeHFEmbeddings:
+            def __init__(self, model_name, model_kwargs=None):
+                built["model_name"] = model_name
+                built["model_kwargs"] = model_kwargs
+
+        fake_module = types.ModuleType("langchain_huggingface")
+        fake_module.HuggingFaceEmbeddings = FakeHFEmbeddings
+        monkeypatch.setitem(sys.modules, "langchain_huggingface", fake_module)
+
+        settings = Settings(_env_file=None)
+        build_embeddings_model(settings, "huggingface_embed:nomic-ai/nomic-embed-text-v1.5")
+        assert built["model_name"] == "nomic-ai/nomic-embed-text-v1.5"
+        assert built["model_kwargs"] == {"trust_remote_code": True}
 
     def test_model_is_built_once_and_cached(self, monkeypatch):
         # The model load probes the HuggingFace Hub every construction, so
@@ -65,7 +93,7 @@ class TestBuildEmbeddingsModel:
         construct_count = 0
 
         class FakeHFEmbeddings:
-            def __init__(self, model_name):
+            def __init__(self, model_name, model_kwargs=None):
                 nonlocal construct_count
                 construct_count += 1
 
@@ -129,6 +157,33 @@ async def test_prewarm_reports_unavailable_without_raising(monkeypatch):
     monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
     ok = await prewarm_embeddings(model_chain=["huggingface_embed:all-MiniLM-L6-v2"])
     assert ok is False
+
+
+async def test_embed_text_prefixes_nomic_document_text(monkeypatch):
+    fake = FakeEmbeddingsClient(vector=[1.0])
+    monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
+    await embed_text(
+        "chunk body",
+        model_chain=["huggingface_embed:nomic-ai/nomic-embed-text-v1.5"],
+        is_query=False,
+    )
+    assert fake.texts == ["search_document: chunk body"]
+
+
+async def test_embed_text_prefixes_nomic_query_text(monkeypatch):
+    fake = FakeEmbeddingsClient(vector=[1.0])
+    monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
+    await embed_text(
+        "what is x", model_chain=["huggingface_embed:nomic-ai/nomic-embed-text-v1.5"], is_query=True
+    )
+    assert fake.texts == ["search_query: what is x"]
+
+
+async def test_embed_text_does_not_prefix_non_nomic_models(monkeypatch):
+    fake = FakeEmbeddingsClient(vector=[1.0])
+    monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
+    await embed_text("chunk body", model_chain=["huggingface_embed:BAAI/bge-m3"], is_query=False)
+    assert fake.texts == ["chunk body"]
 
 
 async def test_embed_text_uses_settings_default_chain_when_none_passed(monkeypatch):

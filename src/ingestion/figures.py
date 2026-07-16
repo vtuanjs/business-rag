@@ -99,7 +99,9 @@ async def extract_figures(
             data_url = image_content_block(png_bytes, "image/png")["image_url"]["url"]
             result = await caption_module.run(_CaptionInput(image_url=data_url))
             caption = result.caption
-            embedding = await embed_text(caption, model_chain=settings.rag_embedding_model_chain)
+            embedding = await embed_text(
+                caption, model_chain=settings.rag_embedding_model_chain, is_query=False
+            )
         except Exception as exc:  # noqa: BLE001 — figure row still written, just uncaptioned
             logger.warning("figure caption/embed failed for %s: %s", object_key, exc)
 

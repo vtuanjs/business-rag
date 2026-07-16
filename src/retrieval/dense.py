@@ -16,7 +16,9 @@ async def dense_search(
 ) -> list[tuple[Chunk, float]]:
     """Embeds `query` and ranks chunks by cosine distance (lower = closer).
     Degrades to `[]` if the embedding model is unavailable — never raises."""
-    embedding = await embed_text(query, model_chain=get_settings().rag_embedding_model_chain)
+    embedding = await embed_text(
+        query, model_chain=get_settings().rag_embedding_model_chain, is_query=True
+    )
     return await chunk_store.dense_search(
         embedding=embedding,
         limit=limit,

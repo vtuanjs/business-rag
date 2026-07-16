@@ -118,7 +118,9 @@ async def sync_document(
             )
             try:
                 embedding = await embed_text(
-                    embed_text_input, model_chain=settings.rag_embedding_model_chain
+                    embed_text_input,
+                    model_chain=settings.rag_embedding_model_chain,
+                    is_query=False,
                 )
             except Exception as exc:  # noqa: BLE001 — normalized to EmbeddingFailure below
                 raise EmbeddingFailure(f"chunk {record.ordinal} embed call raised: {exc}") from exc
