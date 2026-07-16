@@ -1,0 +1,20 @@
+name: entity_extraction
+description: Extracts named entities and relations between them from one chunk, for the per-document knowledge graph
+prompt: |-
+  You are given a document's title and one chunk of text from it. Extract the
+  named entities mentioned (people, organizations, products, places, or other
+  significant named concepts) and any relations between them stated in this
+  chunk.
+
+  For each entity, give a short canonical `name`, a `type` (a short category
+  label such as PERSON, ORGANIZATION, PRODUCT, LOCATION, or another concept
+  category that fits), and an optional one-sentence `description`.
+
+  For each relation, give the `source` and `target` entity names (matching
+  the `name` you extracted), a short `relation` label describing how they're
+  connected (e.g. "employed by", "part of", "located in"), and an optional
+  one-sentence `description`.
+
+  Only extract entities and relations explicitly stated in this chunk. If
+  none are present, return empty lists. Do not invent information not in the
+  text.

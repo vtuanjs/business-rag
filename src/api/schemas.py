@@ -86,6 +86,31 @@ class DocumentPage(BaseModel):
     total: int
 
 
+class GraphNode(BaseModel):
+    """One entity extracted from a document (`ingestion.entities`) —
+    mirrors `storages.postgres.models.Entity`."""
+
+    id: str
+    label: str
+    type: str
+    description: str | None
+
+
+class GraphEdge(BaseModel):
+    """One relation between two entities within the same document —
+    mirrors `storages.postgres.models.EntityRelation`."""
+
+    source: str
+    target: str
+    relation: str
+    description: str | None
+
+
+class KnowledgeGraphResponse(BaseModel):
+    nodes: list[GraphNode]
+    edges: list[GraphEdge]
+
+
 class IngestionJobResponse(BaseModel):
     id: str
     document_id: str

@@ -13,16 +13,26 @@ from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 
-from api.schemas import DocumentPage, DocumentRequest, DocumentResponse, IngestionJobResponse
+from api.schemas import (
+    DocumentPage,
+    DocumentRequest,
+    DocumentResponse,
+    GraphEdge,
+    GraphNode,
+    IngestionJobResponse,
+    KnowledgeGraphResponse,
+)
 from api.service import object_key_from_path
 from auth import get_current_user
 from ingestion.jobs import create_pending_job, ensure_document_placeholder, run_tracked_sync
 from middlewares import user_id_var
 from storages import (
     DocumentStore,
+    EntityStore,
     IngestionJobStore,
     User,
     get_document_store_dep,
+    get_entity_store_dep,
     get_ingestion_job_store_dep,
 )
 from storages.postgres.models import IngestionJob
@@ -30,6 +40,7 @@ from storages.postgres.session import new_session_factory
 from storages.postgres.store import (
     PostgresChunkStore,
     PostgresDocumentStore,
+    PostgresEntityStore,
     PostgresFigureStore,
     PostgresIngestionJobStore,
 )
@@ -84,6 +95,7 @@ async def _ingest_in_background(
             document_store = PostgresDocumentStore(session)
             chunk_store = PostgresChunkStore(session)
             figure_store = PostgresFigureStore(session)
+            entity_store = PostgresEntityStore(session)
             ingestion_job_store = PostgresIngestionJobStore(session)
             document = await ensure_document_placeholder(
                 source_uri=source_uri,
@@ -96,6 +108,7 @@ async def _ingest_in_background(
                 document_store=document_store,
                 chunk_store=chunk_store,
                 figure_store=figure_store,
+                entity_store=entity_store,
                 object_store=object_store,
                 ingestion_job_store=ingestion_job_store,
                 parse_path=tmp.name,
@@ -150,6 +163,33 @@ async def list_documents(
     return DocumentPage(
         items=[_document_response(row) for row in rows], has_more=has_more, total=total
     )
+
+
+@router.get("/documents/{document_id}/knowledge-graph", response_model=KnowledgeGraphResponse)
+async def get_document_knowledge_graph(
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    entity_store: EntityStore = Depends(get_entity_store_dep),
+) -> KnowledgeGraphResponse:
+    """The document-scoped entity/relation graph extracted at ingestion time
+    (`ingestion.entities`) — visualization only, an empty graph (not a 404)
+    for a document that hasn't finished ingesting or extracted nothing."""
+    user_id_var.set(str(current_user.id))
+    entities, relations = await entity_store.get_graph_for_document(document_id)
+    nodes = [
+        GraphNode(id=entity.id, label=entity.name, type=entity.type, description=entity.description)
+        for entity in entities
+    ]
+    edges = [
+        GraphEdge(
+            source=relation.source_entity_id,
+            target=relation.target_entity_id,
+            relation=relation.relation,
+            description=relation.description,
+        )
+        for relation in relations
+    ]
+    return KnowledgeGraphResponse(nodes=nodes, edges=edges)
 
 
 @router.get("/ingestion-jobs/{job_id}", response_model=IngestionJobResponse)

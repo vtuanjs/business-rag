@@ -18,6 +18,7 @@ from storages.interface import (
     ChunkStore,
     DailyStatStore,
     DocumentStore,
+    EntityStore,
     FigureStore,
     IngestionJobStore,
     JobCheckpointStore,
@@ -41,6 +42,7 @@ from storages.postgres import (
     PostgresChunkStore,
     PostgresDailyStatStore,
     PostgresDocumentStore,
+    PostgresEntityStore,
     PostgresFigureStore,
     PostgresIngestionJobStore,
     PostgresJobCheckpointStore,
@@ -104,6 +106,10 @@ async def get_chunk_store_dep(session: AsyncSession = Depends(get_session)) -> C
 
 async def get_figure_store_dep(session: AsyncSession = Depends(get_session)) -> FigureStore:
     return PostgresFigureStore(session)
+
+
+async def get_entity_store_dep(session: AsyncSession = Depends(get_session)) -> EntityStore:
+    return PostgresEntityStore(session)
 
 
 async def get_ingestion_job_store_dep(

@@ -30,3 +30,8 @@ class TaskType(str, Enum):
     # Ingestion-time: captions a figure cropped out of a source document
     # (ingestion.figures) via a vision-capable model.
     CAPTION = "caption"
+    # Ingestion-time: one LLM call per chunk that extracts named entities and
+    # relations between them (ingestion.entities), building a lightweight
+    # per-document knowledge graph. Routed through the STANDARD tier —
+    # structured multi-entity/relation extraction needs more than LIGHT.
+    ENTITY_EXTRACTION = "entity_extraction"

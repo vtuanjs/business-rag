@@ -12,6 +12,7 @@ import {
   LogoutOutlined,
   NodeIndexOutlined,
   RollbackOutlined,
+  ShareAltOutlined,
   ToolOutlined,
   UnorderedListOutlined,
 } from "@ant-design/icons";
@@ -41,7 +42,10 @@ const NAV_ITEMS: MenuProps["items"] = [
   {
     key: "knowledge-base",
     label: "Knowledge base",
-    children: [{ key: "/admin/documents", icon: <CloudUploadOutlined />, label: "Documents" }],
+    children: [
+      { key: "/admin/documents", icon: <CloudUploadOutlined />, label: "Documents" },
+      { key: "/admin/knowledge-graph", icon: <ShareAltOutlined />, label: "Knowledge graph" },
+    ],
   },
   {
     key: "prompt-management",

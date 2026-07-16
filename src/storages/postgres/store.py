@@ -27,6 +27,8 @@ from storages.postgres.models import (
     DailyStat,
     Document,
     DocumentAcl,
+    Entity,
+    EntityRelation,
     Figure,
     IngestionJob,
     JobCheckpoint,
@@ -1031,6 +1033,42 @@ class PostgresFigureStore:
     async def get_by_key(self, object_key: str) -> Figure | None:
         result = await self._session.exec(select(Figure).where(Figure.object_key == object_key))
         return result.first()
+
+
+class PostgresEntityStore:
+    """`storages.interface.EntityStore` over the `entities`/
+    `entity_relations` tables."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def replace_for_document(
+        self, document_id: str, entities: Sequence[Entity], relations: Sequence[EntityRelation]
+    ) -> None:
+        existing_relations = await self._session.exec(
+            select(EntityRelation).where(EntityRelation.document_id == document_id)
+        )
+        for row in existing_relations.all():
+            await self._session.delete(row)
+        existing_entities = await self._session.exec(
+            select(Entity).where(Entity.document_id == document_id)
+        )
+        for row in existing_entities.all():
+            await self._session.delete(row)
+        for entity in entities:
+            self._session.add(entity)
+        for relation in relations:
+            self._session.add(relation)
+        await self._session.commit()
+
+    async def get_graph_for_document(
+        self, document_id: str
+    ) -> tuple[Sequence[Entity], Sequence[EntityRelation]]:
+        entities = await self._session.exec(select(Entity).where(Entity.document_id == document_id))
+        relations = await self._session.exec(
+            select(EntityRelation).where(EntityRelation.document_id == document_id)
+        )
+        return entities.all(), relations.all()
 
 
 class PostgresIngestionJobStore:

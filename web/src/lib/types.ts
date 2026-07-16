@@ -80,6 +80,28 @@ export interface DocumentPage {
   total: number;
 }
 
+// Knowledge graph types — mirror api.schemas' GraphNode/GraphEdge/
+// KnowledgeGraphResponse. Document-scoped entities/relations extracted at
+// ingestion time (ingestion.entities), visualization-only today.
+export interface GraphNode {
+  id: string;
+  label: string;
+  type: string;
+  description: string | null;
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  relation: string;
+  description: string | null;
+}
+
+export interface KnowledgeGraphResponse {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
 export interface IngestionJobResponse {
   id: string;
   document_id: string;

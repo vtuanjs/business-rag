@@ -52,6 +52,10 @@ class RagSettings(BaseSettings):
             # narrows any chain to vision-capable candidates automatically
             # once an image block is in the prompt, so STANDARD is plenty.
             TaskType.CAPTION: ModelTier.STANDARD,
+            # Extracting named entities + relations per chunk is a
+            # multi-item structured-output task — STANDARD, one tier above
+            # the single-field CONTEXTUALIZE extraction.
+            TaskType.ENTITY_EXTRACTION: ModelTier.STANDARD,
         }
     )
 

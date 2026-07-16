@@ -20,6 +20,8 @@ from storages.postgres.models import (
     Chunk,
     DailyStat,
     Document,
+    Entity,
+    EntityRelation,
     EvalCaseResult,
     EvalCaseRow,
     EvalRun,
@@ -540,6 +542,20 @@ class FigureStore(Protocol):
     async def replace_for_document(self, document_id: str, figures: Sequence[Figure]) -> None: ...
 
     async def get_by_key(self, object_key: str) -> Figure | None: ...
+
+
+class EntityStore(Protocol):
+    """Contract for `entities`/`entity_relations` — the lightweight,
+    document-scoped knowledge graph extracted per document
+    (`ingestion.entities`)."""
+
+    async def replace_for_document(
+        self, document_id: str, entities: Sequence[Entity], relations: Sequence[EntityRelation]
+    ) -> None: ...
+
+    async def get_graph_for_document(
+        self, document_id: str
+    ) -> tuple[Sequence[Entity], Sequence[EntityRelation]]: ...
 
 
 class IngestionJobStore(Protocol):

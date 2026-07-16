@@ -15,12 +15,13 @@ from typing import Awaitable, Callable
 from ai_gateway import AIGateway
 from ai_gateway.embeddings import embed_text
 from ingestion.chunk import ChunkRecord, chunk_document
+from ingestion.entities import build_entity_rows, extract_entities
 from ingestion.enrich import enrich_chunks
 from ingestion.figures import extract_figures
 from ingestion.parse import ParsedDocument, parse_document
 from pkg.utils import uuid7
 from settings import get_settings
-from storages.interface import ChunkStore, DocumentStore, FigureStore, ObjectStore
+from storages.interface import ChunkStore, DocumentStore, EntityStore, FigureStore, ObjectStore
 from storages.postgres.models import Chunk, Document, DocumentStatus, Figure
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ class SyncResult:
     skipped: bool
     chunk_count: int
     figure_count: int
+    entity_count: int
 
 
 def _content_hash(markdown: str) -> str:
@@ -52,6 +54,7 @@ async def sync_document(
     document_store: DocumentStore,
     chunk_store: ChunkStore,
     figure_store: FigureStore,
+    entity_store: EntityStore,
     object_store: ObjectStore,
     gateway: AIGateway | None = None,
     parse_path: str | None = None,
@@ -59,6 +62,7 @@ async def sync_document(
     chunk: Callable[[ParsedDocument], list[ChunkRecord]] = chunk_document,
     enrich: Callable[..., Awaitable[list[ChunkRecord]]] = enrich_chunks,
     process_figures: Callable[..., Awaitable[list[Figure]]] = extract_figures,
+    process_entities: Callable[..., Awaitable[tuple[list, list]]] = extract_entities,
 ) -> SyncResult:
     """Parses, chunks, enriches, embeds, and upserts one document. Every
     stage is an injectable callable (defaults to the real Docling-backed
@@ -78,7 +82,9 @@ async def sync_document(
 
     existing = await document_store.get_by_source_uri(source_uri)
     if existing is not None and existing.content_hash == content_hash:
-        return SyncResult(document=existing, skipped=True, chunk_count=0, figure_count=0)
+        return SyncResult(
+            document=existing, skipped=True, chunk_count=0, figure_count=0, entity_count=0
+        )
 
     document = Document(
         id=existing.id if existing else uuid7(),
@@ -97,6 +103,10 @@ async def sync_document(
         figures = await process_figures(
             parsed, records, document_id=document.id, object_store=object_store, gateway=gateway
         )
+        entity_records, relation_records = await process_entities(
+            records, document_title=title or source_uri, gateway=gateway
+        )
+        entities, relations = build_entity_rows(document.id, entity_records, relation_records)
 
         settings = get_settings()
         chunks: list[Chunk] = []
@@ -131,6 +141,7 @@ async def sync_document(
 
         await chunk_store.replace_for_document(document.id, chunks)
         await figure_store.replace_for_document(document.id, figures)
+        await entity_store.replace_for_document(document.id, entities, relations)
         document = await document_store.set_status(
             document.id, status=DocumentStatus.READY, page_count=parsed.page_count
         )
@@ -140,7 +151,11 @@ async def sync_document(
         raise
 
     return SyncResult(
-        document=document, skipped=False, chunk_count=len(chunks), figure_count=len(figures)
+        document=document,
+        skipped=False,
+        chunk_count=len(chunks),
+        figure_count=len(figures),
+        entity_count=len(entities),
     )
 
 

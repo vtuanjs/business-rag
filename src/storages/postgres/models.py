@@ -444,6 +444,44 @@ class Figure(SQLModel, table=True):
     created_at: datetime = Field(default_factory=naive_utcnow)
 
 
+class Entity(SQLModel, table=True):
+    """A named entity extracted from a source document (`ingestion.
+    entities`) — one node in that document's lightweight knowledge graph.
+    Document-scoped: the same real-world entity mentioned in two different
+    documents gets two separate rows (no cross-document resolution in v1).
+    Deduped by `(document_id, name, type)` at extraction time
+    (`ingestion.entities.build_entity_rows`), not enforced at the DB level."""
+
+    __tablename__ = "entities"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    document_id: str = Field(foreign_key="documents.id", index=True)
+    name: str = Field(index=True)
+    type: str = Field(index=True)
+    description: str | None = Field(default=None)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class EntityRelation(SQLModel, table=True):
+    """A directed relation between two `Entity` rows within the same
+    document (`ingestion.entities`) — one edge in that document's knowledge
+    graph."""
+
+    __tablename__ = "entity_relations"
+    __table_args__ = (
+        Index("ix_entity_relations_source", "source_entity_id"),
+        Index("ix_entity_relations_target", "target_entity_id"),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    document_id: str = Field(foreign_key="documents.id", index=True)
+    source_entity_id: str = Field(foreign_key="entities.id")
+    target_entity_id: str = Field(foreign_key="entities.id")
+    relation: str
+    description: str | None = Field(default=None)
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
 class IngestionJobState(StrEnum):
     RUNNING = "RUNNING"
     DONE = "DONE"

@@ -20,6 +20,7 @@ import CircuitBreakersTab from "./app/admin/_ui/CircuitBreakersTab";
 import KvCacheTab from "./app/admin/_ui/KvCacheTab";
 import SemanticCacheTab from "./app/admin/_ui/SemanticCacheTab";
 import DocumentsTab from "./app/admin/_ui/DocumentsTab";
+import KnowledgeGraphTab from "./app/admin/_ui/KnowledgeGraphTab";
 import ThreadDetailPage from "./app/admin/sessions/thread/page";
 import DatasetDetailPage from "./app/admin/datasets/detail/page";
 import { initAuth } from "./lib/auth";
@@ -61,6 +62,7 @@ export default function App() {
           <Route path="datasets/:suiteId" element={<DatasetDetailPage />} />
           <Route path="criteria" element={<CriteriaTab />} />
           <Route path="documents" element={<DocumentsTab />} />
+          <Route path="knowledge-graph" element={<KnowledgeGraphTab />} />
           <Route path="prompts" element={<PromptsTab />} />
           <Route path="tools" element={<ToolsTab />} />
           <Route path="tool-domains" element={<ToolDomainsTab />} />
