@@ -108,14 +108,21 @@ services:
       DATABASE_POSTGRES_PASSWORD: rag
       DATABASE_POSTGRES_DB_NAME: hatchet
       DATABASE_POSTGRES_SSLMODE: disable
+      SERVER_DEFAULT_ENGINE_VERSION: V1
       # Must be reachable from the *worker*, which runs inside the backend
       # process — on the host under `just dev`, on the compose network under
       # `just up-app`. localhost:7077 is the host-published port below.
       SERVER_GRPC_BROADCAST_ADDRESS: localhost:7077
       SERVER_GRPC_BIND_ADDRESS: 0.0.0.0
-      SERVER_URL: http://localhost:8888
-      SERVER_AUTH_COOKIE_INSECURE: "t"
+      SERVER_GRPC_PORT: "7077"
       SERVER_GRPC_INSECURE: "t"
+      SERVER_URL: http://localhost:8888
+      # Dev auth (insecure, local only): the lite image crash-loops without a
+      # cookie domain, and email-verification-on so the seeded admin can log
+      # into the dashboard without an SMTP round-trip.
+      SERVER_AUTH_COOKIE_DOMAIN: localhost
+      SERVER_AUTH_COOKIE_INSECURE: "t"
+      SERVER_AUTH_SET_EMAIL_VERIFIED: "t"
       # Your 14-day rotation: runs/events in a final state older than this are
       # pruned by the engine itself (Go duration string — 336h = 14 days).
       # Deliberately unrelated to the app DB's own 30-day retention on
