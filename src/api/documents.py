@@ -24,6 +24,7 @@ from api.schemas import (
     GraphNode,
     IngestionJobResponse,
     KnowledgeGraphResponse,
+    RenameDocumentFileRequest,
     RenameDocumentRequest,
 )
 from api.service import object_key_from_path
@@ -342,6 +343,25 @@ async def delete_document_file(
     await recompute_document_status(
         document_id, document_store=document_store, document_file_store=document_file_store
     )
+
+
+@router.patch("/documents/{document_id}/files/{file_id}", status_code=204)
+async def rename_document_file(
+    document_id: str,
+    file_id: str,
+    body: RenameDocumentFileRequest,
+    current_user: User = Depends(get_current_admin),
+    document_file_store: DocumentFileStore = Depends(get_document_file_store_dep),
+) -> None:
+    """Sets one file's (sub-document's) display title. Admin-only, same
+    reasoning as `delete_document_file` — a `DocumentFile` carries no owner
+    to check against. 404 if the file isn't on this document."""
+    document_file = await document_file_store.get(file_id)
+    if document_file is None or document_file.document_id != document_id:
+        raise HTTPException(
+            status_code=404, detail=f"File {file_id!r} not found on document {document_id!r}"
+        )
+    await document_file_store.rename(file_id, body.title)
 
 
 @router.patch("/documents/{document_id}", status_code=204)

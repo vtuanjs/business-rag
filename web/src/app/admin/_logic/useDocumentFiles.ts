@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getJSON, postJSON, sendNoContent, uploadFile } from "../../../lib/api";
+import { getJSON, patchNoContent, postJSON, sendNoContent, uploadFile } from "../../../lib/api";
 import type { DocumentFileListResponse, DocumentFileResponse } from "../../../lib/types";
 import { IN_PROGRESS_STATUSES } from "./useDocumentUpload";
 
@@ -92,5 +92,14 @@ export function useDocumentFiles(documentId: string | null) {
     await refresh();
   }
 
-  return { files, loading, busy, error, addFiles, removeFile, refresh };
+  async function renameFile(fileId: string, title: string) {
+    if (documentId === null) return;
+    await patchNoContent(
+      `/documents/${encodeURIComponent(documentId)}/files/${encodeURIComponent(fileId)}`,
+      { title },
+    );
+    await refresh();
+  }
+
+  return { files, loading, busy, error, addFiles, removeFile, renameFile, refresh };
 }

@@ -340,6 +340,54 @@ async def test_delete_document_file_requires_admin(
     assert response.status_code == 403
 
 
+async def test_rename_document_file_sets_title(
+    client, admin_headers, db_session_factory, fake_object_store
+):
+    document_id, file_a, _file_b = await _seed_document_with_two_files(
+        db_session_factory, fake_object_store
+    )
+
+    response = await client.patch(
+        f"/documents/{document_id}/files/{file_a}",
+        json={"title": "Onboarding Guide"},
+        headers=admin_headers,
+    )
+    assert response.status_code == 204
+
+    async with db_session_factory() as session:
+        renamed = await session.get(DocumentFile, file_a)
+        assert renamed is not None
+        assert renamed.title == "Onboarding Guide"
+
+
+async def test_rename_document_file_404_for_file_on_other_document(
+    client, admin_headers, db_session_factory, fake_object_store
+):
+    _document_id, file_a, _file_b = await _seed_document_with_two_files(
+        db_session_factory, fake_object_store
+    )
+    response = await client.patch(
+        f"/documents/other-doc/files/{file_a}",
+        json={"title": "X"},
+        headers=admin_headers,
+    )
+    assert response.status_code == 404
+
+
+async def test_rename_document_file_requires_admin(
+    client, auth_headers, db_session_factory, fake_object_store
+):
+    document_id, file_a, _file_b = await _seed_document_with_two_files(
+        db_session_factory, fake_object_store
+    )
+    response = await client.patch(
+        f"/documents/{document_id}/files/{file_a}",
+        json={"title": "X"},
+        headers=auth_headers,
+    )
+    assert response.status_code == 403
+
+
 async def test_add_document_files_registers_rows(
     client, admin_headers, db_session_factory, fake_object_store, monkeypatch
 ):

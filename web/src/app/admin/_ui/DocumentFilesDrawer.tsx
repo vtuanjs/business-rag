@@ -38,11 +38,12 @@ export default function DocumentFilesDrawer({
   document: DocumentResponse | null;
   onClose: () => void;
 }) {
-  const { files, loading, busy, error, addFiles, removeFile } = useDocumentFiles(
+  const { files, loading, busy, error, addFiles, removeFile, renameFile } = useDocumentFiles(
     document?.id ?? null,
   );
   const [fileList, setFileList] = useState<UploadFile[]>([]);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
 
   async function handleAdd() {
     const toUpload = fileList
@@ -71,7 +72,37 @@ export default function DocumentFilesDrawer({
     }
   }
 
+  // The editable value defaults to the raw file name (the .md upload key)
+  // when a file has no title of its own yet.
+  async function handleRename(file: DocumentFileResponse, next: string) {
+    const trimmed = next.trim();
+    if (!trimmed || trimmed === file.title) return;
+    setRenamingId(file.id);
+    try {
+      await renameFile(file.id, trimmed);
+      message.success("Renamed file");
+    } catch (err) {
+      message.error(String((err as Error).message || err));
+    } finally {
+      setRenamingId(null);
+    }
+  }
+
   const columns: ColumnsType<DocumentFileResponse> = [
+    {
+      title: "Title",
+      dataIndex: "title",
+      render: (value: string | null, file) => (
+        <Typography.Text
+          editable={{
+            onChange: (next) => handleRename(file, next),
+            triggerType: renamingId === file.id ? [] : ["text", "icon"],
+          }}
+        >
+          {value || file.filename || file.source_uri}
+        </Typography.Text>
+      ),
+    },
     {
       title: "File",
       dataIndex: "filename",

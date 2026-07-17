@@ -101,6 +101,13 @@ class RenameDocumentRequest(BaseModel):
     title: str = Field(min_length=1, max_length=MAX_DOCUMENT_TITLE_LENGTH)
 
 
+class RenameDocumentFileRequest(BaseModel):
+    """`PATCH /documents/{id}/files/{file_id}` body — sets one file's
+    (sub-document's) display title."""
+
+    title: str = Field(min_length=1, max_length=MAX_DOCUMENT_TITLE_LENGTH)
+
+
 class DocumentResponse(BaseModel):
     id: str
     collection_id: str | None

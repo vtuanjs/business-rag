@@ -600,6 +600,8 @@ class DocumentFileStore(Protocol):
 
     async def list_for_document(self, document_id: str) -> Sequence[DocumentFile]: ...
 
+    async def rename(self, document_file_id: str, title: str) -> DocumentFile | None: ...
+
     async def set_status(
         self,
         document_file_id: str,

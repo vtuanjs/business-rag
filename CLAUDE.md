@@ -211,6 +211,7 @@ Web UI: React + [Ant Design](https://ant.design/) in `web/`, own process (never 
 | `GET /documents/{id}/files` | *(auth)* the document's files (sub-documents), oldest first — each with its own `status`/`page_count` |
 | `POST /documents/{id}/files` | *(admin)* `{source_uris}` → adds one or more files to an existing document, ingests them → 202 |
 | `DELETE /documents/{id}/files/{file_id}` | *(admin)* removes one file: its chunks/figures/entities + the uploaded blob + `UploadedFile` row, recomputes container status → 204 (404 if `file_id` isn't on this document) |
+| `PATCH /documents/{id}/files/{file_id}` | *(admin)* `{title}` — sets one file's (sub-document's) display title → 204 (404 if `file_id` isn't on this document) |
 | `GET /documents/{id}/knowledge-graph` | *(auth)* that document's extracted entities/relations (`{nodes, edges}`) — empty, not 404, if not yet ingested/extracted |
 | `GET /ingestion-jobs/{id}` | *(auth)* ingestion job status (`RUNNING`/`DONE`/`FAILED` + `error`) |
 | `POST /chat/stream` | *(auth)* `{message, thread_id?, image_path?}` → SSE (`thread`/`status`/`token`/`done`/`error`) |

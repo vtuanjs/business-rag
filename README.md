@@ -109,6 +109,7 @@ Endpoints:
 - `POST /documents` — *(requires auth)* `{"source_uris": ["/files/<key>", ...], "title?": "..."}` → creates a document (container of one or more files) + queues ingestion, 202
 - `GET/POST /documents/{id}/files` — *(auth / admin)* list a document's files (sub-documents) / add more and ingest them
 - `DELETE /documents/{id}/files/{file_id}` — *(admin)* remove one file (its chunks/figures + uploaded blob), recompute container status
+- `PATCH /documents/{id}/files/{file_id}` — *(admin)* `{title}` set one file's display title
 - `GET /documents/{id}/knowledge-graph` — *(requires auth)* that document's extracted entities/relations, `{"nodes": [...], "edges": [...]}`
 - `GET /ingestion-jobs/{id}` — *(requires auth)* ingestion job status
 - `POST /chat/stream` — *(requires auth)* `{"message": "...", "image_path": "..."}` → SSE token stream, scoped to the caller's own threads

@@ -1053,6 +1053,17 @@ class PostgresDocumentFileStore:
         )
         return result.all()
 
+    async def rename(self, document_file_id: str, title: str) -> DocumentFile | None:
+        document_file = await self._session.get(DocumentFile, document_file_id)
+        if document_file is None:
+            return None
+        document_file.title = title
+        document_file.updated_at = naive_utcnow()
+        self._session.add(document_file)
+        await self._session.commit()
+        await self._session.refresh(document_file)
+        return document_file
+
     async def set_status(
         self,
         document_file_id: str,
