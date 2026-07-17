@@ -20,6 +20,65 @@ from storages.postgres.models import (
     UploadedFile,
 )
 
+from api import documents as documents_module
+
+
+async def test_ingest_file_in_background_passes_hydrated_parse_path(monkeypatch):
+    """Regression: `_ingest_file_in_background` must hand `run_tracked_sync` a
+    real local `parse_path` (the temp file it hydrated the uploaded blob into)
+    — not the `/files/<key>` reference, which Docling can't open (the source
+    of an early "No such file or directory" ingestion failure)."""
+    captured: dict = {}
+
+    class _FakeObjectStore:
+        async def get(self, key):
+            return b"# hello world", "text/markdown"
+
+    async def _fake_get_object_store():
+        return _FakeObjectStore()
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def _fake_session_factory():
+        return lambda: _FakeSession()
+
+    class _FakeFileStore:
+        def __init__(self, _session):
+            pass
+
+        async def get(self, file_id):
+            return DocumentFile(id=file_id, document_id="doc", source_uri="/files/k.md")
+
+    async def _fake_run_tracked_sync(**kwargs):
+        captured.update(kwargs)
+        with open(kwargs["parse_path"], "rb") as handle:
+            captured["contents"] = handle.read()
+        return None
+
+    monkeypatch.setattr(documents_module, "get_object_store", _fake_get_object_store)
+    monkeypatch.setattr(documents_module, "new_session_factory", _fake_session_factory)
+    monkeypatch.setattr(documents_module, "PostgresDocumentStore", lambda s: object())
+    monkeypatch.setattr(documents_module, "PostgresDocumentFileStore", _FakeFileStore)
+    monkeypatch.setattr(documents_module, "PostgresChunkStore", lambda s: object())
+    monkeypatch.setattr(documents_module, "PostgresFigureStore", lambda s: object())
+    monkeypatch.setattr(documents_module, "PostgresEntityStore", lambda s: object())
+    monkeypatch.setattr(documents_module, "PostgresIngestionJobStore", lambda s: object())
+    monkeypatch.setattr(documents_module, "run_tracked_sync", _fake_run_tracked_sync)
+
+    job = IngestionJob(id="job", document_id="doc", document_file_id="file")
+    await documents_module._ingest_file_in_background(
+        document_id="doc", document_file_id="file", source_uri="/files/k.md", job=job
+    )
+
+    assert captured["parse_path"] is not None
+    assert not captured["parse_path"].startswith("/files/")
+    assert captured["contents"] == b"# hello world"
+
 
 async def _seed_document_with_children(db_session_factory, fake_object_store):
     """Inserts one `Document` container with one `DocumentFile` and one row in

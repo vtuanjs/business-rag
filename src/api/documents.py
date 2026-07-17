@@ -150,6 +150,7 @@ async def _ingest_file_in_background(
                 entity_store=PostgresEntityStore(session),
                 object_store=object_store,
                 ingestion_job_store=PostgresIngestionJobStore(session),
+                parse_path=tmp.name,
                 job=job,
             )
 
