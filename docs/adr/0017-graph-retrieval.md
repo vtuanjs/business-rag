@@ -61,9 +61,12 @@ existing experiments infra (ADR 0014).
   between them. At each expansion hop we additionally treat entities sharing a normalized
   `(name, type)` as the same node across documents, so a chain like `Payments team (doc A) → Alice
   (doc A) ≡ Alice (doc B) → Atlas (doc B)` can traverse a fact split across two uploads. This is
-  **exact name/type matching**, not fuzzy resolution — deterministic and interpretable, at the cost
-  of missing spelling variants (`"Alice Smith"` vs `"A. Smith"`); embedding-based fuzzy resolution is
-  the remaining follow-up. Security: cross-document expansion can *reach* an entity in a document the
+  by default **exact name/type matching** — deterministic and interpretable. An opt-in **fuzzy**
+  mode (`graph_retrieval_fuzzy`, off by default) additionally bridges embedding-similar entities
+  above `graph_retrieval_fuzzy_threshold` cosine similarity, catching spelling/format variants
+  (`"Alice Smith"` vs `"A. Smith"`) the exact match misses; off by default because it risks
+  over-merging distinct entities and costs a nearest-entity scan per frontier node. Security:
+  cross-document expansion can *reach* an entity in a document the
   caller can't see, so ACL is re-applied on the reached chunks (`ChunkEntity.document_id`), not only
   at the seed step — a bridge never leaks a document the caller lacks access to. Off restricts
   expansion to a single document's own subgraph.

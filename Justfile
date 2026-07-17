@@ -222,6 +222,17 @@ eval model="" judge_model="" case="":
         EVAL_MODEL="{{model}}" EVAL_JUDGE_MODEL="{{judge_model}}" EVAL_CASE="{{case}}" \
         uv run python -m evals
 
+# Retrieval-quality eval (ADR 0017): run a labelled query set through the real
+# retrieval pipeline (dense+sparse+graph, fused+reranked) and report
+# recall@k / precision@k / hit@k / MRR / nDCG (evals.retrieval). Needs a running
+# corpus (just up + db-migrate + ingested docs) and a dataset file of
+# {id, query, relevant_chunk_ids} cases (YAML/JSON) — see
+# data/evals/retrieval/example.yaml. Toggle GRAPH_RETRIEVAL_ENABLED /
+# QUERY_EXPANSION_ENABLED etc. between runs to measure a change's effect.
+eval-retrieval dataset:
+    HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
+        uv run python -m evals.retrieval "{{dataset}}"
+
 # Stress-test one domain's tool domain against the live model chain — run
 # this whenever you add a tool that could plausibly be confused with an
 # existing one in the same domain (see evals.tool_domain_check).

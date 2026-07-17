@@ -195,6 +195,69 @@ async def test_graph_search_cross_document_still_respects_acl(sqlite_session_fac
     assert chunk_ids == {"c-a-alice"}
 
 
+async def _seed_fuzzy_documents(session) -> None:
+    """Doc A: "Alice Smith" (seed) → Payments. Doc B: "A. Smith" — the same
+    person under a different spelling (near-identical embedding, so *fuzzy*
+    matches but exact (name,type) does not) → Atlas."""
+    for doc_id in ("doc-a", "doc-b"):
+        session.add(Document(id=doc_id, title=doc_id))
+    session.add(Chunk(id="c-a", document_id="doc-a", ordinal=0, text="Alice Smith leads Payments"))
+    session.add(Chunk(id="c-b", document_id="doc-b", ordinal=0, text="A. Smith owns Atlas"))
+    session.add(
+        Entity(
+            id="alice-a",
+            document_id="doc-a",
+            name="Alice Smith",
+            type="PERSON",
+            embedding=[1.0, 0.0],
+        )
+    )
+    session.add(Entity(id="pay-a", document_id="doc-a", name="Payments", type="ORG"))
+    session.add(
+        Entity(
+            id="asmith-b",
+            document_id="doc-b",
+            name="A. Smith",
+            type="PERSON",
+            embedding=[0.99, 0.14],
+        )
+    )
+    session.add(Entity(id="atlas-b", document_id="doc-b", name="Atlas", type="PROJECT"))
+    session.add(
+        EntityRelation(
+            document_id="doc-b",
+            source_entity_id="asmith-b",
+            target_entity_id="atlas-b",
+            relation="owns",
+        )
+    )
+    session.add(ChunkEntity(entity_id="alice-a", chunk_id="c-a", document_id="doc-a"))
+    session.add(ChunkEntity(entity_id="atlas-b", chunk_id="c-b", document_id="doc-b"))
+    await session.commit()
+
+
+async def test_graph_search_fuzzy_bridges_spelling_variants(sqlite_session_factory):
+    async with sqlite_session_factory() as session:
+        await _seed_fuzzy_documents(session)
+        store = PostgresEntityStore(session)
+        # Exact bridge alone can't connect "Alice Smith" and "A. Smith" → doc B
+        # unreachable.
+        exact_only = await store.graph_search(
+            embedding=[1.0, 0.0], entity_limit=1, hops=1, cross_document=True, fuzzy=False
+        )
+        # Fuzzy bridge connects them by embedding similarity → doc B chunk in.
+        fuzzy = await store.graph_search(
+            embedding=[1.0, 0.0],
+            entity_limit=1,
+            hops=1,
+            cross_document=True,
+            fuzzy=True,
+            fuzzy_threshold=0.85,
+        )
+    assert "c-b" not in {chunk.id for chunk, _ in exact_only}
+    assert "c-b" in {chunk.id for chunk, _ in fuzzy}
+
+
 @pytest.mark.parametrize("hops", [1, 2])
 async def test_graph_search_replace_round_trips_chunk_entities(sqlite_session_factory, hops):
     """`replace_for_document_file` persists entities + relations +

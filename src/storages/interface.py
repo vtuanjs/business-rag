@@ -720,6 +720,8 @@ class EntityStore(Protocol):
         hops: int = 1,
         chunk_limit: int = 20,
         cross_document: bool = True,
+        fuzzy: bool = False,
+        fuzzy_threshold: float = 0.85,
         collection_id: str | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
@@ -728,8 +730,10 @@ class EntityStore(Protocol):
         and return the chunks those entities were extracted from (via
         `chunk_entities`), ACL-scoped by the owning document. `cross_document`
         additionally bridges entities that share a normalized `(name, type)`
-        across documents, so an expansion chain can span uploads (ADR 0017).
-        `None` embedding (or no entity match) returns `[]` — never raises."""
+        across documents; `fuzzy` widens that bridge to embedding-similar
+        entities (spelling/format variants) above `fuzzy_threshold` — so an
+        expansion chain can span uploads (ADR 0017). `None` embedding (or no
+        entity match) returns `[]` — never raises."""
         ...
 
 

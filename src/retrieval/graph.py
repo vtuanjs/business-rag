@@ -21,6 +21,8 @@ async def graph_search(
     hops: int = 1,
     chunk_limit: int = 20,
     cross_document: bool = True,
+    fuzzy: bool = False,
+    fuzzy_threshold: float = 0.85,
     collection_id: str | None = None,
     principal_ids: list[tuple[str, str]] | None = None,
 ) -> list[tuple[Chunk, float]]:
@@ -36,6 +38,8 @@ async def graph_search(
         hops=hops,
         chunk_limit=chunk_limit,
         cross_document=cross_document,
+        fuzzy=fuzzy,
+        fuzzy_threshold=fuzzy_threshold,
         collection_id=collection_id,
         principal_ids=principal_ids,
     )

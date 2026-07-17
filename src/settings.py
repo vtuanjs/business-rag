@@ -56,6 +56,10 @@ class RagSettings(BaseSettings):
             # multi-item structured-output task — STANDARD, one tier above
             # the single-field CONTEXTUALIZE extraction.
             TaskType.ENTITY_EXTRACTION: ModelTier.STANDARD,
+            # Query rewriting/decomposition + a short hypothetical passage —
+            # a fast, cheap generation task on the critical retrieval path;
+            # LIGHT keeps the added per-search latency/cost small.
+            TaskType.QUERY_EXPANSION: ModelTier.LIGHT,
         }
     )
 
@@ -75,6 +79,8 @@ class RagSettings(BaseSettings):
             TaskType.CONTEXTUALIZE: 200,
             TaskType.CAPTION: 300,
             TaskType.ENTITY_EXTRACTION: 1024,
+            # A few short alternate queries + one paragraph-ish HyDE passage.
+            TaskType.QUERY_EXPANSION: 400,
         }
     )
 
@@ -223,6 +229,41 @@ class RagSettings(BaseSettings):
     # Cross-document reached chunks are still ACL-filtered — a bridge never
     # leaks a document the caller can't see. Env: GRAPH_RETRIEVAL_CROSS_DOCUMENT.
     graph_retrieval_cross_document: bool = True
+    # Fuzzy entity resolution (ADR 0017 follow-up): in addition to the exact
+    # normalized-(name,type) bridge above, also bridge entities whose *embeddings*
+    # are within `graph_retrieval_fuzzy_threshold` cosine similarity — catching
+    # spelling/format variants ("Alice Smith" ≈ "A. Smith") the exact match
+    # misses. Off by default: it risks false merges (two distinct entities with
+    # similar descriptions) and costs a nearest-entity scan per frontier node,
+    # so it's opt-in and the threshold wants tuning per corpus. Env:
+    # GRAPH_RETRIEVAL_FUZZY / GRAPH_RETRIEVAL_FUZZY_THRESHOLD.
+    graph_retrieval_fuzzy: bool = False
+    graph_retrieval_fuzzy_threshold: float = 0.85
+
+    # Query transformation (retrieval-time, modules.query_expansion): rewrite/
+    # decompose the search query into alternates and draft a hypothetical
+    # answer passage (HyDE), then dense-search each in addition to the original
+    # and fuse everything — recall lift on under-specified or multi-part
+    # questions. One extra LIGHT LLM call per search (best-effort: a failure
+    # falls back to the original query alone). `query_expansion_max_queries`
+    # caps how many alternates are used; `hyde_enabled` toggles the
+    # hypothetical-passage query. Env: QUERY_EXPANSION_ENABLED /
+    # QUERY_EXPANSION_MAX_QUERIES / HYDE_ENABLED.
+    query_expansion_enabled: bool = True
+    query_expansion_max_queries: int = 3
+    hyde_enabled: bool = True
+
+    # Retrieval confidence gating: when set, and a real cross-encoder rerank
+    # ran, if the top result's relevance score is below this the search result
+    # handed to the model is prefixed with a caution note (so it hedges /
+    # abstains rather than confidently answering from a weak match) and a
+    # `retrieval_low_confidence` trace score is emitted. `None` disables it —
+    # the default, because the right threshold is on the reranker's own score
+    # scale and must be tuned from observed `retrieval_confidence` scores;
+    # enabling it blindly could make the model over-hedge. The note never
+    # *drops* passages, so a mis-set threshold degrades gracefully. Env:
+    # RETRIEVAL_MIN_CONFIDENCE (e.g. 0.3).
+    retrieval_min_confidence: float | None = None
 
     # Origins allowed to call this API cross-origin with credentials (the
     # refresh-token cookie, the Authorization header) — the web UI is always

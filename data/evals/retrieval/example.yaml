@@ -1,0 +1,16 @@
+# Example retrieval-quality eval dataset (evals.retrieval, ADR 0017).
+# Each case: a query and the chunk ids a correct retrieval must surface.
+# Build a real one by ingesting a known corpus and recording the right chunk
+# ids per question (query the `chunks` table to find them). A case with an
+# empty relevant_chunk_ids is skipped (nothing to score against).
+#
+# Run: just eval-retrieval data/evals/retrieval/example.yaml
+# The chunk ids below are placeholders — replace with ids from your corpus.
+- id: expense-limit
+  query: What is the daily meal expense limit for travel?
+  relevant_chunk_ids:
+    - REPLACE_WITH_A_REAL_CHUNK_ID
+- id: pto-carryover
+  query: How many PTO days can I carry into the next year?
+  relevant_chunk_ids:
+    - REPLACE_WITH_A_REAL_CHUNK_ID

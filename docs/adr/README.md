@@ -21,3 +21,4 @@ Read the relevant record before reworking the area it covers.
 - [0015 — Feedback → training-data → fine-tuning pipeline](0015-feedback-to-finetuning-pipeline.md)
 - [0016 — Drift detection](0016-drift-detection.md)
 - [0017 — Knowledge-graph retrieval (GraphRAG)](0017-graph-retrieval.md)
+- [0018 — Retrieval quality: query transformation, confidence gating, retrieval eval](0018-retrieval-quality-query-transformation-confidence-eval.md)

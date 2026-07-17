@@ -35,3 +35,8 @@ class TaskType(str, Enum):
     # per-document knowledge graph. Routed through the STANDARD tier —
     # structured multi-entity/relation extraction needs more than LIGHT.
     ENTITY_EXTRACTION = "entity_extraction"
+    # Retrieval-time: one cheap LLM call that rewrites/decomposes the search
+    # query into alternates and drafts a hypothetical answer passage (HyDE),
+    # widening dense-retrieval recall (retrieval, modules.query_expansion).
+    # A short, structured call — LIGHT tier by default.
+    QUERY_EXPANSION = "query_expansion"

@@ -75,6 +75,12 @@ logger = logging.getLogger(__name__)
 # expanded chunks still rank among themselves and enter RRF fusion.
 _GRAPH_EXPANSION_FLOOR = 0.0
 
+# Fuzzy cross-document bridge (`EntityStore._fuzzy_alias_entity_ids`): how many
+# nearest entities to consider per frontier node before the similarity
+# threshold filters them. Small — a handful of variants of one entity, not a
+# broad neighbourhood.
+_FUZZY_ALIAS_PER_ENTITY = 5
+
 
 class PostgresUserStore:
     def __init__(self, session: AsyncSession) -> None:
@@ -1378,6 +1384,8 @@ class PostgresEntityStore:
         hops: int = 1,
         chunk_limit: int = 20,
         cross_document: bool = True,
+        fuzzy: bool = False,
+        fuzzy_threshold: float = 0.85,
         collection_id: str | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
@@ -1400,7 +1408,13 @@ class PostgresEntityStore:
             )
         if not seed_ids:
             return []
-        entity_ids = await self._expand_hops(seed_ids, hops=hops, cross_document=cross_document)
+        entity_ids = await self._expand_hops(
+            seed_ids,
+            hops=hops,
+            cross_document=cross_document,
+            fuzzy=fuzzy,
+            fuzzy_threshold=fuzzy_threshold,
+        )
         return await self._chunks_for_entities(
             entity_ids=entity_ids,
             seed_scores=seed_scores,
@@ -1470,7 +1484,13 @@ class PostgresEntityStore:
         }
 
     async def _expand_hops(
-        self, seed_ids: list[str], *, hops: int, cross_document: bool = True
+        self,
+        seed_ids: list[str],
+        *,
+        hops: int,
+        cross_document: bool = True,
+        fuzzy: bool = False,
+        fuzzy_threshold: float = 0.85,
     ) -> set[str]:
         """BFS expansion (one frontier per hop) over `entity_relations` (either
         direction), returning the seed set unioned with every entity reachable
@@ -1483,11 +1503,20 @@ class PostgresEntityStore:
         between them, so at each hop we also treat entities sharing a
         normalized `(name, type)` across documents as connected. That lets a
         chain like `Payments team (doc A) → Alice (doc A) ≡ Alice (doc B) → Bob
-        (doc B)` traverse a fact that lives split across two uploads."""
+        (doc B)` traverse a fact that lives split across two uploads. `fuzzy`
+        widens that bridge to embedding-similar entities (spelling/format
+        variants the exact match misses)."""
+
+        async def _bridge(ids: set[str]) -> set[str]:
+            bridged = await self._alias_entity_ids(ids)
+            if fuzzy:
+                bridged |= await self._fuzzy_alias_entity_ids(ids, threshold=fuzzy_threshold)
+            return bridged
+
         reached = set(seed_ids)
         frontier = set(seed_ids)
         if cross_document:
-            aliases = await self._alias_entity_ids(frontier)
+            aliases = await _bridge(frontier)
             frontier |= aliases
             reached |= aliases
         for _ in range(max(hops, 0)):
@@ -1506,19 +1535,18 @@ class PostgresEntityStore:
                 neighbours.add(relation.source_entity_id)
                 neighbours.add(relation.target_entity_id)
             if cross_document:
-                neighbours |= await self._alias_entity_ids(neighbours)
+                neighbours |= await _bridge(neighbours)
             frontier = neighbours - reached
             reached |= neighbours
         return reached
 
     async def _alias_entity_ids(self, entity_ids: set[str]) -> set[str]:
         """Entities in *any* document sharing a normalized `(name, type)` with
-        one of `entity_ids` — the cross-document "same entity" bridge. Exact
-        name/type match (case-insensitive), not fuzzy/embedding resolution:
-        deterministic and interpretable, at the cost of missing spelling
-        variants (fuzzy resolution is the ADR 0017 follow-up). Narrowed by
+        one of `entity_ids` — the exact cross-document "same entity" bridge
+        (case-insensitive), deterministic and interpretable. Narrowed by
         `lower(name)` in SQL, then pair-filtered in Python so a name shared
-        across two *types* doesn't cross-match."""
+        across two *types* doesn't cross-match. `_fuzzy_alias_entity_ids`
+        widens this to embedding-similar variants when fuzzy is on."""
         if not entity_ids:
             return set()
         seeds = (
@@ -1542,6 +1570,54 @@ class PostgresEntityStore:
             for eid, name, etype in candidates
             if (name.strip().lower(), etype.strip().lower()) in keys
         }
+
+    async def _fuzzy_alias_entity_ids(self, entity_ids: set[str], *, threshold: float) -> set[str]:
+        """Embedding-similar entities across documents — the fuzzy bridge that
+        catches spelling/format variants exact `(name, type)` matching misses
+        (ADR 0017 follow-up). For each frontier entity that has an embedding,
+        takes the `_FUZZY_ALIAS_PER_ENTITY` nearest entities within `threshold`
+        cosine similarity. Opt-in (`graph_retrieval_fuzzy`) because it costs a
+        nearest-entity scan per frontier node and can over-merge."""
+        if not entity_ids:
+            return set()
+        seeds = (
+            await self._session.exec(
+                select(Entity.id, Entity.embedding).where(Entity.id.in_(entity_ids))
+            )
+        ).all()
+        seed_embeddings = [emb for _id, emb in seeds if emb is not None]
+        if not seed_embeddings:
+            return set()
+        dialect = self._session.bind.dialect.name if self._session.bind is not None else ""
+        matched: set[str] = set()
+        if dialect == "postgresql":
+            for emb in seed_embeddings:
+                dist = Entity.embedding.cosine_distance(emb).label("dist")
+                rows = (
+                    await self._session.exec(
+                        sa.select(Entity.id, dist)
+                        .where(Entity.embedding.is_not(None))
+                        .order_by(dist)
+                        .limit(_FUZZY_ALIAS_PER_ENTITY)
+                    )
+                ).all()
+                matched |= {eid for eid, d in rows if (1 - d) >= threshold}
+            return matched
+        # SQLite fallback: one scan of embedded entities, compared in Python.
+        candidates = (
+            await self._session.exec(
+                select(Entity.id, Entity.embedding).where(Entity.embedding.is_not(None))
+            )
+        ).all()
+        embedded = [(eid, cand) for eid, cand in candidates if cand is not None]
+        for emb in seed_embeddings:
+            scored = sorted(
+                ((eid, cosine_similarity(emb, cand)) for eid, cand in embedded),
+                key=lambda item: item[1],
+                reverse=True,
+            )[:_FUZZY_ALIAS_PER_ENTITY]
+            matched |= {eid for eid, sim in scored if sim >= threshold}
+        return matched
 
     async def _chunks_for_entities(
         self,

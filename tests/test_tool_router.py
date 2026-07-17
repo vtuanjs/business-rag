@@ -548,5 +548,162 @@ class TestRetrievalConfidenceScore:
         assert confidence == []
 
 
+class TestConfidenceGating:
+    """`search_documents` prefixes a caution note (and emits a
+    `retrieval_low_confidence` score) when the top reranked score is below
+    `RagSettings.retrieval_min_confidence` — and does nothing when the
+    threshold is unset (the default) or the score clears it."""
+
+    def _stub(self, monkeypatch, *, top_score, min_confidence):
+        from settings import RagSettings
+
+        monkeypatch.setattr("tools.documents.search.dense_search", _empty_dense_search)
+        monkeypatch.setattr(
+            "tools.documents.search.get_chunk_store", _chunk_store_provider(sparse_results=[])
+        )
+        monkeypatch.setattr("tools.documents.search.get_document_store", _document_store_provider())
+        monkeypatch.setattr(
+            "tools.documents.search.get_reranker",
+            lambda: _StubReranker(
+                RerankOutcome(
+                    results=[FusedResult(chunk=_fake_chunk("c1"), rrf_score=top_score)],
+                    reranked=True,
+                )
+            ),
+        )
+        monkeypatch.setattr("tools.documents.search.tracing_enabled", lambda: True)
+        monkeypatch.setattr(
+            "tools.documents.search.get_settings",
+            lambda: RagSettings(_env_file=None, retrieval_min_confidence=min_confidence),
+        )
+        scores = []
+        monkeypatch.setattr(
+            "tools.documents.search.score_current_trace",
+            lambda **kwargs: scores.append(kwargs),
+        )
+        return scores
+
+    async def test_low_score_prefixes_note_and_emits_score(self, monkeypatch):
+        from tools.documents.search import _LOW_CONFIDENCE_NOTE, _RETRIEVAL_LOW_CONFIDENCE_SCORE
+
+        scores = self._stub(monkeypatch, top_score=0.1, min_confidence=0.5)
+        result = await _search("q")
+        assert _LOW_CONFIDENCE_NOTE in result
+        assert any(s["name"] == _RETRIEVAL_LOW_CONFIDENCE_SCORE for s in scores)
+
+    async def test_high_score_no_note(self, monkeypatch):
+        from tools.documents.search import _LOW_CONFIDENCE_NOTE, _RETRIEVAL_LOW_CONFIDENCE_SCORE
+
+        scores = self._stub(monkeypatch, top_score=0.9, min_confidence=0.5)
+        result = await _search("q")
+        assert _LOW_CONFIDENCE_NOTE not in result
+        assert not any(s["name"] == _RETRIEVAL_LOW_CONFIDENCE_SCORE for s in scores)
+
+    async def test_disabled_by_default_even_on_low_score(self, monkeypatch):
+        from tools.documents.search import _LOW_CONFIDENCE_NOTE, _RETRIEVAL_LOW_CONFIDENCE_SCORE
+
+        scores = self._stub(monkeypatch, top_score=0.01, min_confidence=None)
+        result = await _search("q")
+        assert _LOW_CONFIDENCE_NOTE not in result
+        assert not any(s["name"] == _RETRIEVAL_LOW_CONFIDENCE_SCORE for s in scores)
+
+
+class TestQueryExpansion:
+    """`_expand_query` turns a QueryExpansionModule output into the extra query
+    strings `_search` dense-searches alongside the original (capped, HyDE
+    appended, original de-duped), and is best-effort on failure."""
+
+    def _fake_module(self, output):
+        class _Fake:
+            def __init__(self, *a, **k):
+                pass
+
+            async def run(self, data):
+                return output
+
+        return _Fake
+
+    async def test_caps_dedupes_and_appends_hyde(self, monkeypatch):
+        from settings import RagSettings
+        from modules.query_expansion import QueryExpansionOutput
+        from tools.documents import search as search_module
+
+        output = QueryExpansionOutput(
+            queries=["alt one", "alt two", "alt three", "alt four", "q"],
+            hypothetical_document="a hypothetical answer passage",
+        )
+        monkeypatch.setattr(search_module, "QueryExpansionModule", self._fake_module(output))
+        extras = await search_module._expand_query(
+            "q", RagSettings(_env_file=None, query_expansion_max_queries=3, hyde_enabled=True)
+        )
+        # 3 alternates (capped, "q" itself filtered out) + the HyDE passage.
+        assert extras == ["alt one", "alt two", "alt three", "a hypothetical answer passage"]
+
+    async def test_hyde_off_omits_passage(self, monkeypatch):
+        from settings import RagSettings
+        from modules.query_expansion import QueryExpansionOutput
+        from tools.documents import search as search_module
+
+        output = QueryExpansionOutput(queries=["alt one"], hypothetical_document="passage")
+        monkeypatch.setattr(search_module, "QueryExpansionModule", self._fake_module(output))
+        extras = await search_module._expand_query(
+            "q", RagSettings(_env_file=None, hyde_enabled=False)
+        )
+        assert extras == ["alt one"]
+
+    async def test_disabled_returns_empty(self, monkeypatch):
+        from settings import RagSettings
+        from tools.documents import search as search_module
+
+        extras = await search_module._expand_query(
+            "q", RagSettings(_env_file=None, query_expansion_enabled=False)
+        )
+        assert extras == []
+
+    async def test_expansion_failure_falls_back_to_original(self, monkeypatch):
+        from settings import RagSettings
+        from tools.documents import search as search_module
+
+        class _Boom:
+            def __init__(self, *a, **k):
+                pass
+
+            async def run(self, data):
+                raise RuntimeError("model down")
+
+        monkeypatch.setattr(search_module, "QueryExpansionModule", _Boom)
+        extras = await search_module._expand_query("q", RagSettings(_env_file=None))
+        assert extras == []
+
+    async def test_search_dense_searches_each_extra_query(self, monkeypatch):
+        from tools.documents import search as search_module
+
+        searched: list[str] = []
+
+        async def _capture_dense(query, *, chunk_store, limit, principal_ids=None):
+            searched.append(query)
+            return []
+
+        async def _extras(query, settings):
+            return ["alt query", "hyde passage"]
+
+        monkeypatch.setattr(search_module, "dense_search", _capture_dense)
+        monkeypatch.setattr(search_module, "_expand_query", _extras)
+        monkeypatch.setattr(
+            search_module, "get_chunk_store", _chunk_store_provider(sparse_results=[])
+        )
+        monkeypatch.setattr(search_module, "get_document_store", _document_store_provider())
+        monkeypatch.setattr(
+            search_module,
+            "get_reranker",
+            lambda: _StubReranker(RerankOutcome(results=[], reranked=False)),
+        )
+
+        await search_module._search("q")
+
+        # Original query + both expanded queries were each dense-searched.
+        assert searched == ["q", "alt query", "hyde passage"]
+
+
 async def _empty_dense_search(query, *, chunk_store, limit, principal_ids=None):
     return []
