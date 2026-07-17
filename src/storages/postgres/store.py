@@ -1090,25 +1090,20 @@ class PostgresDocumentFileStore:
         """Delete one file's derived rows (chunks/figures/entities/relations/
         ingestion jobs, keyed on `document_file_id`) and then the file row —
         leaving sibling files in the same container untouched. No DB-level
-        cascade, so each child is deleted explicitly, relations first."""
+        cascade, so each child is deleted explicitly, in FK-dependency order:
+        entity relations (which reference entities) before entities, and every
+        child (all referencing `document_files`) before the file row itself.
+        Emitted as bulk DELETE statements rather than per-row ORM deletes so
+        the ordering is the execution order here — the ORM unit-of-work has no
+        `relationship()` between these tables to infer it from, and would
+        otherwise emit the parent delete first and trip the FK constraint."""
         document_file = await self._session.get(DocumentFile, document_file_id)
         if document_file is None:
             return False
-        relations = (
+        for model in (EntityRelation, Entity, Chunk, Figure, IngestionJob):
             await self._session.exec(
-                select(EntityRelation).where(EntityRelation.document_file_id == document_file_id)
+                sa.delete(model).where(model.document_file_id == document_file_id)
             )
-        ).all()
-        for row in relations:
-            await self._session.delete(row)
-        for model in (Entity, Chunk, Figure, IngestionJob):
-            rows = (
-                await self._session.exec(
-                    select(model).where(model.document_file_id == document_file_id)
-                )
-            ).all()
-            for row in rows:
-                await self._session.delete(row)
         await self._session.delete(document_file)
         await self._session.commit()
         return True

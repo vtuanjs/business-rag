@@ -249,6 +249,18 @@ async def _seed_document_with_two_files(db_session_factory, fake_object_store):
             session.add(document_file)
             await session.commit()
             await session.refresh(document_file)
+            # Every child table keyed on `document_file_id`, so delete covers
+            # them all — including the entity->relation and file->child FK
+            # ordering `delete_with_children` has to get right on Postgres.
+            entity = Entity(
+                document_id=document.id,
+                document_file_id=document_file.id,
+                name=f"{label}-entity",
+                type="ORG",
+            )
+            session.add(entity)
+            await session.commit()
+            await session.refresh(entity)
             session.add_all(
                 [
                     Chunk(
@@ -261,6 +273,18 @@ async def _seed_document_with_two_files(db_session_factory, fake_object_store):
                         document_id=document.id,
                         document_file_id=document_file.id,
                         object_key=f"{label}-figure",
+                    ),
+                    IngestionJob(
+                        document_id=document.id,
+                        document_file_id=document_file.id,
+                        state="DONE",
+                    ),
+                    EntityRelation(
+                        document_id=document.id,
+                        document_file_id=document_file.id,
+                        source_entity_id=entity.id,
+                        target_entity_id=entity.id,
+                        relation="self",
                     ),
                     UploadedFile(
                         user_id=1,
@@ -314,6 +338,17 @@ async def test_delete_document_file_removes_only_that_file(
         b_chunks = (await session.exec(select(Chunk).where(Chunk.document_file_id == file_b))).all()
         assert a_chunks == []
         assert len(b_chunks) == 1
+        # Every other child table keyed on the file is gone too, and only for
+        # file A — the FK-dependency-ordered bulk delete on Postgres.
+        for model in (Figure, IngestionJob, Entity, EntityRelation):
+            a_rows = (
+                await session.exec(select(model).where(model.document_file_id == file_a))
+            ).all()
+            b_rows = (
+                await session.exec(select(model).where(model.document_file_id == file_b))
+            ).all()
+            assert a_rows == []
+            assert len(b_rows) == 1
 
     assert "a-key" not in fake_object_store._blobs
     assert "a-figure" not in fake_object_store._blobs
