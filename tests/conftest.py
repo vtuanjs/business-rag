@@ -204,3 +204,67 @@ async def admin_headers(client, db_session_factory):
     response = await client.post("/auth/login", json={"email": email, "password": "password123"})
     token = response.json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture(autouse=True)
+def inline_chat_turn(monkeypatch):
+    """Run the chat task inline instead of enqueueing it on a real engine
+    (ADR 0020), and replay what it streamed as the subscription.
+
+    Autouse, and deliberately so: `POST /chat/stream` now dispatches to the
+    orchestrator, so without this a chat test would try to reach a live
+    Hatchet engine. Stubbing it here means no test can, whether or not it
+    remembered to ask.
+
+    The task is fully buffered before the "subscription" replays it, which
+    is the one way this differs from production (where frames arrive as
+    they're produced). The event *sequence* — what these tests actually
+    assert — is identical either way.
+    """
+    from contextlib import asynccontextmanager
+
+    from api import chat_task as chat_task_module
+
+    # The task opens its own stores rather than receiving the route's
+    # `Depends`-injected ones (it runs on the worker, with no request
+    # scope), so the overrides the `client` fixture installs don't reach it.
+    # Route the two it uses at the same test doubles.
+    async def _object_store():
+        override = app_module.app.dependency_overrides.get(get_object_store)
+        return override() if override else await get_object_store()
+
+    class _NoExperiments:
+        """`assign_running_experiments` only ever calls `list_running`, and
+        swallows store errors — but "swallowed" would mean a real Postgres
+        connection attempt per chat test. Return nothing, hermetically."""
+
+        async def list_running(self):
+            return []
+
+    @asynccontextmanager
+    async def _experiment_store():
+        yield _NoExperiments()
+
+    monkeypatch.setattr(chat_task_module, "get_object_store", _object_store)
+    monkeypatch.setattr(chat_task_module, "get_experiment_store", _experiment_store)
+
+    frames: list[str] = []
+
+    class _Ref:
+        workflow_run_id = "test-run"
+
+    async def _put(chunk: str) -> None:
+        frames.append(chunk)
+
+    async def _dispatch(input, **kwargs):
+        frames.clear()
+        await chat_task_module.run_chat_turn(input, _put)
+        return _Ref()
+
+    async def _subscribe(workflow_run_id: str):
+        for frame in frames:
+            yield frame
+
+    monkeypatch.setattr(chat_task_module.chat_turn, "aio_run_no_wait", _dispatch)
+    monkeypatch.setattr(chat_task_module.hatchet.runs, "subscribe_to_stream", _subscribe)
+    return frames

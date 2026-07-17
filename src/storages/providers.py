@@ -515,9 +515,10 @@ async def get_chat_feedback_store_bg() -> AsyncIterator[ChatFeedbackStore]:
 
 @asynccontextmanager
 async def get_experiment_store() -> AsyncIterator[ExperimentStore]:
-    """`ExperimentStore` for `experiments.canary`'s scheduled health check —
-    a background job with no ambient request session, same own-session
-    reasoning as `get_session_store`."""
+    """`ExperimentStore` for `experiments.canary`'s scheduled health check
+    and `api.chat_task`'s per-turn variant assignment — background paths with
+    no ambient request session, same own-session reasoning as
+    `get_session_store`."""
     async with new_session_factory()() as session:
         yield PostgresExperimentStore(session)
 

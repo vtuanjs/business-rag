@@ -12,12 +12,13 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from ai_gateway import GatewayError
 from api import app as app_module
+from api import runtime as runtime_module
 from api import service as service_module
 from status import emit_status
 
 
 async def _stream_chat_body(client, auth_headers, monkeypatch, fake_astream) -> str:
-    monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "astream", fake_astream)
     async with client.stream(
         "POST",
         "/chat/stream",
@@ -116,10 +117,11 @@ def test_emit_status_is_a_no_op_outside_a_graph_run():
 
 
 async def test_lifespan_swaps_chat_graph_to_a_postgres_checkpointer(monkeypatch):
-    """`chat_graph` starts life on an in-memory checkpointer (so the module
+    """The chat graph starts life on an in-memory checkpointer (so the module
     stays importable with no live Postgres — see the ASGITransport-based
     `client` fixture, which never runs `lifespan`); a real server run must
-    swap it for a Postgres-backed one so history survives restarts."""
+    swap it for a Postgres-backed one so history survives restarts. It lives
+    in `api.runtime` because the chat task needs it too (ADR 0020)."""
     calls = []
 
     class FakePool:
@@ -155,11 +157,11 @@ async def test_lifespan_swaps_chat_graph_to_a_postgres_checkpointer(monkeypatch)
     monkeypatch.setattr(app_module, "AsyncPostgresSaver", FakeSaver)
     monkeypatch.setattr(app_module, "ensure_bucket", fake_ensure_bucket)
     monkeypatch.setattr(app_module, "prewarm_embeddings", fake_prewarm_embeddings)
-    original_chat_graph = app_module.chat_graph
+    original_chat_graph = runtime_module.get_chat_graph()
 
     async with app_module.lifespan(app_module.app):
-        assert isinstance(app_module.chat_graph.checkpointer, FakeSaver)
-        assert app_module.chat_graph is not original_chat_graph
+        assert isinstance(runtime_module.get_chat_graph().checkpointer, FakeSaver)
+        assert runtime_module.get_chat_graph() is not original_chat_graph
 
     assert [c[0] for c in calls] == [
         "ensure_bucket",
@@ -211,8 +213,8 @@ async def test_a_user_cannot_read_another_users_chat_thread(client, monkeypatch)
     async def fake_aget_state(config):
         return FakeSnapshot()
 
-    monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
-    monkeypatch.setattr(app_module.chat_graph, "aget_state", fake_aget_state)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "astream", fake_astream)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "aget_state", fake_aget_state)
     async with client.stream(
         "POST", "/chat/stream", json={"message": "hi"}, headers=owner_headers
     ) as response:
@@ -233,7 +235,7 @@ async def test_get_chat_thread_returns_role_and_content(client, auth_headers, mo
     async def fake_astream(state, config, context=None, stream_mode=None):
         yield ("updates", {"chat": {"messages": [AIMessage(content="ok")]}})
 
-    monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "astream", fake_astream)
     async with client.stream(
         "POST", "/chat/stream", json={"message": "hi"}, headers=auth_headers
     ) as response:
@@ -251,7 +253,7 @@ async def test_get_chat_thread_returns_role_and_content(client, auth_headers, mo
     async def fake_aget_state(config):
         return FakeSnapshot()
 
-    monkeypatch.setattr(app_module.chat_graph, "aget_state", fake_aget_state)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "aget_state", fake_aget_state)
 
     response = await client.get(f"/chat/threads/{thread_id}", headers=auth_headers)
     messages = response.json()["messages"]
@@ -272,7 +274,7 @@ async def test_get_chat_thread_paginates_messages_scroll_up_style(
     async def fake_astream(state, config, context=None, stream_mode=None):
         yield ("updates", {"chat": {"messages": [AIMessage(content="ok")]}})
 
-    monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "astream", fake_astream)
     async with client.stream(
         "POST", "/chat/stream", json={"message": "hi"}, headers=auth_headers
     ) as response:
@@ -293,7 +295,7 @@ async def test_get_chat_thread_paginates_messages_scroll_up_style(
     async def fake_aget_state(config):
         return FakeSnapshot()
 
-    monkeypatch.setattr(app_module.chat_graph, "aget_state", fake_aget_state)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "aget_state", fake_aget_state)
 
     page1 = await client.get(f"/chat/threads/{thread_id}?limit=4", headers=auth_headers)
     body1 = page1.json()
@@ -340,8 +342,8 @@ async def _create_owned_thread(
 
         return FakeSnapshot()
 
-    monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
-    monkeypatch.setattr(app_module.chat_graph, "aget_state", fake_aget_state)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "astream", fake_astream)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "aget_state", fake_aget_state)
     async with client.stream(
         "POST", "/chat/stream", json={"message": reply}, headers=headers
     ) as response:
@@ -747,7 +749,7 @@ async def test_chat_stream_persists_image_path_not_base64(client, auth_headers, 
         captured_state["context"] = context
         yield ("updates", {"chat": {"messages": [AIMessage(content="I see a picture")]}})
 
-    monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "astream", fake_astream)
     async with client.stream(
         "POST",
         "/chat/stream",

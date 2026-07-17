@@ -7,7 +7,7 @@ there is no other per-message id in this repo."""
 
 from langchain_core.messages import AIMessage
 
-from api import app as app_module
+from api import runtime as runtime_module
 
 
 async def _register_and_login(client, email: str) -> dict:
@@ -21,7 +21,7 @@ async def _create_owned_thread(client, headers, monkeypatch, reply: str = "ok") 
     async def fake_astream(state, config, context=None, stream_mode=None):
         yield ("updates", {"chat": {"messages": [AIMessage(content=reply)]}})
 
-    monkeypatch.setattr(app_module.chat_graph, "astream", fake_astream)
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "astream", fake_astream)
     async with client.stream(
         "POST", "/chat/stream", json={"message": reply}, headers=headers
     ) as response:

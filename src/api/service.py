@@ -191,10 +191,14 @@ async def delete_chat_thread(
 async def build_chat_state_and_context(
     body: ChatRequest,
     object_store: ObjectStore,
-    current_user: User,
+    user_id: str,
     experiment_store: ExperimentStore,
     thread_id: str,
 ) -> tuple[RagState, RagContext, list[AppliedVariant]]:
+    """Build this turn's graph input. Takes a bare `user_id` rather than a
+    `User` because it only ever needed the id, and its caller is now the
+    chat task (`api.chat_task`), whose input deliberately carries no more of
+    the caller than that."""
     message_content = body.message
     if body.image_path:
         # Persisted history only ever gets the path (a few dozen bytes) —
@@ -213,7 +217,7 @@ async def build_chat_state_and_context(
     context = context.model_copy(
         update={
             "principal_ids": [
-                (DocumentAclPrincipalType.USER, str(current_user.id)),
+                (DocumentAclPrincipalType.USER, str(user_id)),
                 (DocumentAclPrincipalType.ROLE, AUTHENTICATED_ROLE_PRINCIPAL_ID),
             ]
         }
@@ -228,7 +232,7 @@ async def build_chat_state_and_context(
     # tagged with each variant (the join key results/canary analysis uses).
     # Best-effort inside `experiments` — never breaks a chat turn.
     assignments = await assign_running_experiments(
-        experiment_store, user_id=current_user.id, thread_id=thread_id
+        experiment_store, user_id=user_id, thread_id=thread_id
     )
     context = apply_overrides(context, [variant for variant, _ in assignments])
     applied = [applied for _, applied in assignments]
@@ -240,10 +244,10 @@ async def stream_chat_events(
     thread_id: str,
     state: RagState,
     context: RagContext,
-    current_user: User,
+    user_id: str,
     applied_variants: list[AppliedVariant] | None = None,
 ):
-    """Stream a chat reply over SSE.
+    """Generate one chat turn's events.
 
     Runs the full `chat` graph node (history, guardrails, memory, tool loop)
     keyed on `thread_id` — the client passes back the id from the first
@@ -257,12 +261,18 @@ async def stream_chat_events(
     streamed live as "status" events via the flow's `emit_status` — both
     ride the same LangGraph custom stream channel, distinguished by payload
     shape.
+
+    Yields the same `{"event", "data"}` shape sse-starlette wants, but no
+    longer goes straight to the client: this runs inside the chat task
+    (`api.chat_task`) on the embedded worker, which forwards each event over
+    Hatchet's stream for `api.app`'s route to re-frame as SSE. The `thread`
+    event is deliberately *not* emitted here — the route already knows the
+    thread id and sends it before subscribing, so it can't be lost to
+    Hatchet's "events published before a consumer attaches are dropped" rule.
     """
     thread_id_var.set(thread_id)
     config = {"configurable": {"thread_id": thread_id}, "callbacks": trace_callbacks()}
 
-    logger.debug("stream_chat_events: emitting thread event thread_id=%s", thread_id)
-    yield {"event": SSEEventType.THREAD, "data": thread_id}
     final_messages: list[BaseMessage] | None = None
     streamed_tokens = False
     try:
@@ -271,7 +281,7 @@ async def stream_chat_events(
         # conversation for the /admin sessions view.
         async with open_session(
             TraceSessionKind.CHAT,
-            user_id=current_user.id,
+            user_id=user_id,
             thread_id=thread_id,
             request_id=request_id_var.get(),
         ):

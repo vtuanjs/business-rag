@@ -19,7 +19,6 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -40,6 +39,8 @@ from orchestrator import embedded_worker
 from settings import get_settings
 from api import service
 from api.admin import router as admin_router
+from api.chat_task import chat_turn, stream_chat_via_orchestrator
+from api.runtime import get_chat_graph, set_chat_graph
 from api.documents import router as documents_router
 from api.platform import router as platform_router
 from api.schemas import (
@@ -57,13 +58,9 @@ from pkg.logging_utils import configure_app_logging
 from storages import (
     ChatFeedbackStore,
     ChatThreadStore,
-    ExperimentStore,
-    ObjectStore,
     User,
     get_chat_feedback_store,
     get_chat_thread_store,
-    get_experiment_store_dep,
-    get_object_store,
 )
 from storages.rustfs import ensure_bucket
 
@@ -88,8 +85,6 @@ logger = logging.getLogger(__name__)
 # `lifespan`) without a live Postgres connection. `lifespan` below recompiles
 # this with a Postgres-backed checkpointer under a real server, so chat
 # history survives process restarts instead of living only in memory.
-chat_graph = graph_builder.compile(checkpointer=InMemorySaver())
-
 # Every task the embedded worker executes (ADR 0020). Listed here, in the
 # composition root, rather than discovered by `orchestrator.worker` importing
 # the task modules itself — that would drag business-domain imports into a
@@ -104,12 +99,12 @@ WORKER_TASKS = [
     run_canary_check,
     run_daily_stats,
     run_drift_detection,
+    chat_turn,
 ]
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global chat_graph
     await ensure_bucket()
     # Load the embedding model now, not on the first request that routes a
     # tool or does a document search — construction loads weights (seconds)
@@ -135,7 +130,7 @@ async def lifespan(app: FastAPI):
     await pool.open()
     checkpointer = AsyncPostgresSaver(pool)
     await checkpointer.setup()
-    chat_graph = graph_builder.compile(checkpointer=checkpointer)
+    set_chat_graph(graph_builder.compile(checkpointer=checkpointer))
     # Best-effort: covers an eval run orphaned by a crash the broker itself
     # didn't survive (task_acks_late's redelivery only helps when the broker
     # does). A failure here (e.g. Redis unreachable) shouldn't block startup —
@@ -229,18 +224,14 @@ async def chat_stream(
     body: ChatRequest,
     current_user: User = Depends(get_current_user),
     chat_thread_store: ChatThreadStore = Depends(get_chat_thread_store),
-    object_store: ObjectStore = Depends(get_object_store),
-    experiment_store: ExperimentStore = Depends(get_experiment_store_dep),
 ) -> EventSourceResponse:
+    """Thread resolution (and its ownership check) stays on the request so a
+    caller still gets a 403/404 synchronously; the turn itself is dispatched
+    to the orchestrator and streamed back (ADR 0020). Building the state and
+    context moved into the task — it hydrates the image from `ObjectStore`
+    there, so the bytes never enter the queue (`api.chat_task`)."""
     thread_id = await service.resolve_chat_thread_id(body, current_user, chat_thread_store)
-    state, context, applied_variants = await service.build_chat_state_and_context(
-        body, object_store, current_user, experiment_store, thread_id
-    )
-    return EventSourceResponse(
-        service.stream_chat_events(
-            chat_graph, thread_id, state, context, current_user, applied_variants
-        )
-    )
+    return EventSourceResponse(stream_chat_via_orchestrator(thread_id, body, str(current_user.id)))
 
 
 @app.get("/chat/threads", response_model=ChatThreadPage)
@@ -251,7 +242,7 @@ async def list_chat_threads(
     chat_thread_store: ChatThreadStore = Depends(get_chat_thread_store),
 ) -> ChatThreadPage:
     return await service.list_chat_threads(
-        chat_graph, current_user, chat_thread_store, limit=limit, offset=offset
+        get_chat_graph(), current_user, chat_thread_store, limit=limit, offset=offset
     )
 
 
@@ -264,7 +255,7 @@ async def get_chat_thread(
     chat_thread_store: ChatThreadStore = Depends(get_chat_thread_store),
 ) -> ChatThreadDetail:
     return await service.get_chat_thread(
-        chat_graph, thread_id, current_user, chat_thread_store, limit=limit, before=before
+        get_chat_graph(), thread_id, current_user, chat_thread_store, limit=limit, before=before
     )
 
 
@@ -325,4 +316,4 @@ async def delete_chat_thread(
     current_user: User = Depends(get_current_user),
     chat_thread_store: ChatThreadStore = Depends(get_chat_thread_store),
 ) -> None:
-    await service.delete_chat_thread(chat_graph, thread_id, current_user, chat_thread_store)
+    await service.delete_chat_thread(get_chat_graph(), thread_id, current_user, chat_thread_store)
