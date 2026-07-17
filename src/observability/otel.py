@@ -119,40 +119,19 @@ def _otel_sample_rate() -> float:
 
 
 def _instrument_hatchet(provider: TracerProvider) -> None:
-    """Hand trace scaffolding to Hatchet (ADR 0021): its instrumentor emits
-    the task-lifecycle spans (`hatchet.start_step_run`, `hatchet.run_workflow`)
-    that become the trace root, propagates W3C context from producer to
-    consumer, and stamps `hatchet.*` attributes onto every child span — so a
+    """Hand trace scaffolding to Hatchet (ADR 0021) — its instrumentor makes
+    the task span the trace root and stamps `hatchet.*` onto child spans, so a
     turn's `@observe` spans and `model_attempt` nest under the task
     automatically instead of this module hand-rolling a parent tree.
 
-    Passes `orchestrator`'s own `ClientConfig` (the instrumentor otherwise
-    builds one from scratch, which needs a token) and hooks the same client
-    the tasks use. `enable_hatchet_otel_collector=False`: our own provider,
-    exporting to the Jaeger this repo already runs (`just up-obs`), not
-    Hatchet's collector. This is the one place `observability` reaches into
-    the orchestrator — a deliberate, narrow exception, the mirror of
-    `ai_gateway.gateway` importing `storages` for its cache.
+    Delegated to `orchestrator.instrument_otel` (the SDK call itself lives
+    there, so `hatchet_sdk` stays imported by `orchestrator` alone — the same
+    rule `ai_gateway` holds for provider SDKs). This is the one place
+    `observability` reaches into the orchestrator, the mirror of
+    `ai_gateway.gateway` importing `storages` for its cache."""
+    from orchestrator import instrument_otel
 
-    Skipped without a real token: no token means no engine, no worker, and
-    so no task spans to instrument — so this would only ever fail. Best-effort
-    regardless: if the instrumentor can't attach, usage/scores still record
-    and Jaeger just loses the task-boundary spans."""
-    from orchestrator import has_real_token
-    from orchestrator.client import hatchet
-
-    if not has_real_token():
-        return
-    try:
-        from hatchet_sdk.opentelemetry.instrumentor import HatchetInstrumentor
-
-        HatchetInstrumentor(
-            tracer_provider=provider,
-            config=hatchet.config,
-            enable_hatchet_otel_collector=False,
-        ).instrument()
-    except Exception:  # noqa: BLE001 — tracing must never break the app
-        logger.exception("failed to instrument hatchet; task-boundary spans unavailable")
+    instrument_otel(provider)
 
 
 def configure(

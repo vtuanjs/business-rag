@@ -24,6 +24,7 @@ cache), Hatchet is a hard requirement once anything is actually enqueued.
 
 import base64
 import json
+import logging
 
 from hatchet_sdk import ClientConfig, Hatchet
 
@@ -56,6 +57,40 @@ def has_real_token() -> bool:
     gates on this so a keyless dev/test process doesn't spawn a worker that
     can only ever fail to authenticate."""
     return bool(get_hatchet_settings().hatchet_client_token)
+
+
+def instrument_otel(tracer_provider) -> None:
+    """Attach Hatchet's OpenTelemetry instrumentor to `tracer_provider`
+    (ADR 0021). Lives here, not in `observability`, so `hatchet_sdk` stays
+    imported by this package alone (the same rule `ai_gateway` holds for
+    provider SDKs) — `observability.otel` calls this and never touches the
+    SDK itself.
+
+    The instrumentor emits the task-lifecycle spans that become the trace
+    root and stamps `hatchet.*` onto child spans, so `@observe` spans and
+    `model_attempt` nest under the task automatically. Passes this client's
+    own `config` (the instrumentor otherwise builds one, which needs a token)
+    and `enable_hatchet_otel_collector=False` (our provider exports to Jaeger,
+    not Hatchet's collector).
+
+    No-op without a real token: no token means no engine, no worker, no task
+    spans to instrument. Best-effort — a failure here must never break
+    tracing setup, so usage/scores still record and Jaeger just loses the
+    task-boundary spans."""
+    if not has_real_token():
+        return
+    try:
+        from hatchet_sdk.opentelemetry.instrumentor import HatchetInstrumentor
+
+        HatchetInstrumentor(
+            tracer_provider=tracer_provider,
+            config=hatchet.config,
+            enable_hatchet_otel_collector=False,
+        ).instrument()
+    except Exception:  # noqa: BLE001 — tracing setup must never break the app
+        logging.getLogger(__name__).exception(
+            "failed to instrument hatchet; task-boundary spans unavailable"
+        )
 
 
 def _build_config() -> ClientConfig:

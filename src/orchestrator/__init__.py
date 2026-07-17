@@ -26,7 +26,7 @@ from hatchet_sdk import (
     RateLimitDuration,
 )
 
-from orchestrator.client import has_real_token, hatchet
+from orchestrator.client import has_real_token, hatchet, instrument_otel
 from orchestrator.worker import embedded_worker
 
 __all__ = [
@@ -39,4 +39,5 @@ __all__ = [
     "embedded_worker",
     "has_real_token",
     "hatchet",
+    "instrument_otel",
 ]
