@@ -7,7 +7,6 @@ import RefreshControl from "../../../components/common/RefreshControl";
 import type { EvalRunStatus, EvalRunSummary } from "../../../lib/types";
 import { useEvalRuns } from "../_logic/useEvalRuns";
 import EvalRunDrawer from "./EvalRunDrawer";
-import SessionDrawer from "./SessionDrawer";
 
 const RUN_STATUS_COLORS: Record<EvalRunStatus, string> = {
   RUNNING: "gold",
@@ -65,16 +64,13 @@ function CaseCell({ caseIds }: { caseIds: string[] | null }) {
   );
 }
 
-// Run-level rollup for the Evaluation section (Langfuse's "Experiment runs").
-// One row per triggered eval run (ai_tutor.api.admin.list_eval_runs); clicking
-// a row opens EvalRunDrawer for the case-by-case breakdown, which in turn can
-// hand off to SessionDrawer for a single case's session — same peek-not-navigate
-// chain SpansTab uses (SpanDrawer -> SessionDrawer).
+// Run-level rollup for the Evaluation section. One row per triggered eval run
+// (api.admin.list_eval_runs); clicking a row opens EvalRunDrawer for the
+// case-by-case breakdown.
 export default function EvalRunsTab() {
   const { items, hasMore, total, loading, error, offset, pageSize, goToPage, reload } =
     useEvalRuns();
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const [openSessionId, setOpenSessionId] = useState<string | null>(null);
 
   const columns: ColumnsType<EvalRunSummary> = [
     {
@@ -181,15 +177,6 @@ export default function EvalRunsTab() {
         runId={selectedRunId}
         open={selectedRunId !== null}
         onClose={() => setSelectedRunId(null)}
-        onOpenSession={(sessionId) => {
-          setSelectedRunId(null);
-          setOpenSessionId(sessionId);
-        }}
-      />
-      <SessionDrawer
-        sessionId={openSessionId}
-        open={openSessionId !== null}
-        onClose={() => setOpenSessionId(null)}
       />
     </Flex>
   );

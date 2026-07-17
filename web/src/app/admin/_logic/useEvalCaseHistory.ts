@@ -3,7 +3,7 @@ import { getJSON } from "../../../lib/api";
 import type { EvalCaseHistoryEntry, EvalCaseHistoryResponse } from "../../../lib/types";
 
 // Preserves object identity for entries that haven't changed (same shape as
-// useSessionDetail's mergeById, keyed on run_id since entries have no `id`)
+// a mergeById-style merge, keyed on run_id since entries have no `id`)
 // so a background refresh only produces new array entries for runs that
 // actually changed rather than rebuilding the whole history table.
 function mergeEntries(
@@ -26,7 +26,7 @@ function mergeHistory(
 }
 
 // Loads one test case's full run history within a suite, for the case
-// detail drawer. Nullable params (mirrors useSessionDetail) so a caller can
+// detail drawer. Nullable params so a caller can
 // call this unconditionally before a case is selected. `loading` only
 // reflects the first fetch for a given case — once history is on screen,
 // `reload` (manual button or an auto-refresh timer) fetches quietly in the

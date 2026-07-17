@@ -1,5 +1,13 @@
 # 0010 — Daily partitioning + archive-then-drop for `trace_spans`/`trace_scores`
 
+> **Superseded by [ADR 0021](0021-app-db-keeps-usage-and-scores-jaeger-owns-spans.md).**
+> `trace_spans` was dropped (span waterfalls moved to Jaeger); the app DB now
+> keeps only `llm_usage` + `trace_scores`, whose growth is bounded by
+> `pg_partman`'s own partition drop rather than the archive-then-drop machinery
+> below. `observability/archive.py`, `archive_query.py`, and `just archive-traces`
+> no longer exist. This record is kept for the history of *why* the archiver
+> existed (unbounded per-span growth) — the premise itself is what 0021 removed.
+
 ## Context
 
 `trace_spans`/`trace_scores` (ADR 0008) write one row per finished OTel span/score, unbounded — every model attempt (including fallback retries), every tool call, and every `@observe`d flow method. There was no sampling, TTL, or pruning; row count grows with traffic forever. `TRACE_SAMPLE_RATE` (session-level sampling, drawn once in `observability.otel.open_session`) caps the *rate* of new growth, but does nothing about data already written, and a production deployment still wants bounded table size plus a cold-storage copy of old traces rather than outright loss.

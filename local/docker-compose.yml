@@ -23,6 +23,13 @@ services:
           -c pg_partman_bgw.role=rag \
           -c pg_partman_bgw.interval=3600 &
         PG_PID=$$!
+        # Hatchet gets its own database on this same server rather than a
+        # second Postgres container — its schema/lifecycle is fully separate
+        # from the app's (pg_partman, migrations), just co-located. Created
+        # once the server is up; `|| true` makes a restart with the db already
+        # present a no-op.
+        until pg_isready -U rag; do sleep 1; done
+        psql -U rag -c "CREATE DATABASE hatchet" 2>/dev/null || true
         wait $$PG_PID
     environment:
       POSTGRES_USER: rag
@@ -79,45 +86,28 @@ services:
   # Postgres as its queue (no RabbitMQ), instead of the six-service full stack
   # (engine/api/dashboard/migrate/setup-config/rabbitmq). It's documented as
   # being for "development and low-volume use-cases" — the same local stand-in
-  # framing the rest of this file already takes (see the `worker` service this
-  # replaced, and ADR 0010's note about k8s CronJobs). Production is expected
-  # to run the full stack or the Helm chart; nothing in `src/` depends on which
-  # of the two is on the other end of HATCHET_CLIENT_TOKEN.
+  # framing the rest of this file already takes. Production is expected to run
+  # the full stack or the Helm chart; nothing in `src/` depends on which of the
+  # two is on the other end of HATCHET_CLIENT_TOKEN.
   #
-  # Own Postgres rather than a second database in the `postgres` service above:
-  # that image is custom-built and tuned for the app (pg_partman preloaded, its
-  # bgw pinned to the `rag` role/db), and Hatchet's own migrations have no
-  # business sharing that lifecycle.
-  hatchet-postgres:
-    image: postgres:15.6
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: hatchet
-      POSTGRES_PASSWORD: hatchet
-      POSTGRES_DB: hatchet
-    ports:
-      - "5434:5432"
-    volumes:
-      - hatchetpgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U hatchet -d hatchet"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
+  # Uses the `hatchet` database created on the shared `postgres` server above
+  # (not a second Postgres container). Its schema is still fully isolated from
+  # the app's — a separate database, migrated by Hatchet itself — just
+  # co-located, so `just up` runs one Postgres, not two.
   hatchet:
     image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:latest
     restart: unless-stopped
     depends_on:
-      hatchet-postgres:
+      postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgres://hatchet:hatchet@hatchet-postgres:5432/hatchet
-      DATABASE_POSTGRES_HOST: hatchet-postgres
+      DATABASE_URL: postgres://rag:rag@postgres:5432/hatchet
+      DATABASE_POSTGRES_HOST: postgres
       DATABASE_POSTGRES_PORT: "5432"
-      DATABASE_POSTGRES_USERNAME: hatchet
-      DATABASE_POSTGRES_PASSWORD: hatchet
+      DATABASE_POSTGRES_USERNAME: rag
+      DATABASE_POSTGRES_PASSWORD: rag
       DATABASE_POSTGRES_DB_NAME: hatchet
+      DATABASE_POSTGRES_SSLMODE: disable
       # Must be reachable from the *worker*, which runs inside the backend
       # process — on the host under `just dev`, on the compose network under
       # `just up-app`. localhost:7077 is the host-published port below.
@@ -264,5 +254,4 @@ volumes:
   rustfslogs:
   redisdata:
   jaegerdata:
-  hatchetpgdata:
   hatchetconfig:

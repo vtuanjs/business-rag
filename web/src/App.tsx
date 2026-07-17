@@ -7,8 +7,6 @@ import LoginPage from "./app/login/page";
 import ChatPage from "./app/chat/page";
 import AdminLayout from "./app/admin/_ui/AdminLayout";
 import DashboardTab from "./app/admin/_ui/DashboardTab";
-import SpansTab from "./app/admin/_ui/SpansTab";
-import SessionsTab from "./app/admin/_ui/SessionsTab";
 import EvaluateTab from "./app/admin/_ui/EvaluateTab";
 import EvalRunsTab from "./app/admin/_ui/EvalRunsTab";
 import RetrievalEvalTab from "./app/admin/_ui/RetrievalEvalTab";
@@ -23,7 +21,6 @@ import KvCacheTab from "./app/admin/_ui/KvCacheTab";
 import SemanticCacheTab from "./app/admin/_ui/SemanticCacheTab";
 import DocumentsTab from "./app/admin/_ui/DocumentsTab";
 import KnowledgeGraphTab from "./app/admin/_ui/KnowledgeGraphTab";
-import ThreadDetailPage from "./app/admin/sessions/thread/page";
 import DatasetDetailPage from "./app/admin/datasets/detail/page";
 import { initAuth } from "./lib/auth";
 
@@ -55,9 +52,6 @@ export default function App() {
         >
           <Route index element={<Navigate to="dashboard" replace />} />
           <Route path="dashboard" element={<DashboardTab />} />
-          <Route path="spans" element={<SpansTab />} />
-          <Route path="thread" element={<SessionsTab />} />
-          <Route path="thread/:threadId" element={<ThreadDetailPage />} />
           <Route path="evaluate" element={<EvaluateTab />} />
           <Route path="evals/runs" element={<EvalRunsTab />} />
           <Route path="retrieval-evals" element={<RetrievalEvalTab />} />

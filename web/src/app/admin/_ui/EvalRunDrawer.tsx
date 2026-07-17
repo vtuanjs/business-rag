@@ -1,4 +1,4 @@
-import { Alert, Button, Descriptions, Drawer, Flex, Spin, Table, Tag, Typography } from "antd";
+import { Alert, Descriptions, Drawer, Flex, Spin, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import type { EvalCaseResultSummary, EvalRunStatus } from "../../../lib/types";
 import { useEvalRunDetail } from "../_logic/useEvalRunDetail";
@@ -10,20 +10,17 @@ const RUN_STATUS_COLORS: Record<EvalRunStatus, string> = {
   ERROR: "red",
 };
 
-// Side-panel "peek" for one eval run — same peek-not-navigate UX as
-// SpanDrawer/SessionDrawer. Shows the run's own metadata plus its per-case
-// results; clicking a case row with a session opens the full session via
-// `onOpenSession`, mirroring how SpanDrawer hands off to SessionDrawer.
+// Side-panel "peek" for one eval run — shows the run's own metadata plus its
+// per-case results. Each case's `session_id` is shown as a copyable id (the
+// full span waterfall lives in Jaeger now, keyed on that id — ADR 0021).
 export default function EvalRunDrawer({
   runId,
   open,
   onClose,
-  onOpenSession,
 }: {
   runId: string | null;
   open: boolean;
   onClose: () => void;
-  onOpenSession: (sessionId: string) => void;
 }) {
   const { detail, loading, error, reload } = useEvalRunDetail(runId, open);
 
@@ -56,12 +53,15 @@ export default function EvalRunDrawer({
     {
       title: "Session",
       dataIndex: "session_id",
-      width: 110,
+      width: 140,
       render: (value: string | null) =>
         value ? (
-          <Button type="link" style={{ padding: 0, height: "auto" }} onClick={() => onOpenSession(value)}>
-            View session
-          </Button>
+          <Typography.Text
+            copyable={{ text: value }}
+            style={{ fontFamily: "monospace", fontSize: 12 }}
+          >
+            {value.slice(0, 8)}…
+          </Typography.Text>
         ) : (
           <Typography.Text type="secondary">—</Typography.Text>
         ),

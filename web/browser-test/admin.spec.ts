@@ -3,10 +3,7 @@ import {
   installApiMocks,
   installDocumentMocks,
   installEvalMocks,
-  installSessionMocks,
-  installSpanMocks,
   mockEvalCaseStatus,
-  mockSession,
 } from "./fixtures/mocks";
 
 const ADMIN_USER = {
@@ -18,7 +15,6 @@ const ADMIN_USER = {
 
 test("admin sees the Admin nav and uploads a document", async ({ page }) => {
   await installApiMocks(page, { user: ADMIN_USER });
-  await installSpanMocks(page);
   await installDocumentMocks(page, { title: "Employee handbook", status: "PENDING" });
   await page.goto("/");
 
@@ -44,10 +40,8 @@ test("admin sees the Admin nav and uploads a document", async ({ page }) => {
   await expect(page.getByText("PENDING")).toBeVisible();
 });
 
-test("admin browses threads and triggers an eval run", async ({ page }) => {
+test("admin triggers an eval run", async ({ page }) => {
   await installApiMocks(page, { user: ADMIN_USER });
-  await installSpanMocks(page);
-  await installSessionMocks(page, [mockSession({ id: "sess-1", kind: "CHAT", thread_id: "thread-1" })]);
   await installEvalMocks(page, {
     suites: [
       {
@@ -63,18 +57,8 @@ test("admin browses threads and triggers an eval run", async ({ page }) => {
   });
   await page.goto("/admin");
 
-  // "Thread" lives inside the collapsible "Observability" SubMenu, and
-  // "Evaluations" inside "Evaluation" — open each before its child item is
-  // clickable.
-  await page.getByText("Observability").click();
-  await page.getByRole("menuitem", { name: "Thread" }).click();
-  await expect(page).toHaveURL(/\/admin\/thread$/);
-  await expect(page.getByText("thread-1")).toBeVisible();
-  await page.getByText("thread-1").click();
-  await expect(page).toHaveURL(/\/admin\/thread\/thread-1$/);
-  await expect(page.getByRole("heading", { name: "Thread" })).toBeVisible();
-  await page.getByRole("button", { name: "Back to list" }).click();
-
+  // "Evaluations" lives inside the collapsible "Evaluation" SubMenu — open it
+  // before its child item is clickable.
   await page.getByText("Evaluation", { exact: true }).click();
   await page.getByRole("menuitem", { name: "Evaluations" }).click();
   await expect(page).toHaveURL(/\/admin\/evaluate/);

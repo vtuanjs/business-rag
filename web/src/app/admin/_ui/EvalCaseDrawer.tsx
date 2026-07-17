@@ -16,25 +16,17 @@ const RUN_STATUS_COLORS: Record<EvalRunStatus, string> = {
 
 // One test case's full run history across every run of its suite — opened
 // from a row click in EvaluateTab's test-case-first list (list-drives-drawer
-// pattern, mirroring SessionDrawer, minus the resize machinery that's out of
-// scope here).
+// pattern).
 export default function EvalCaseDrawer({
   suiteId,
   caseId,
-  paused = false,
   onClose,
-  onOpenSession,
 }: {
   suiteId: string | null;
   caseId: string | null;
-  // True while a drawer above this one (e.g. SessionDrawer) is open on top of
-  // it — this drawer is no longer the thing on screen, so it should stop
-  // polling in the background rather than racing the drawer above it.
-  paused?: boolean;
   onClose: () => void;
-  onOpenSession: (sessionId: string) => void;
 }) {
-  const { detail, loading, error, reload } = useEvalCaseHistory(suiteId, caseId, !paused);
+  const { detail, loading, error, reload } = useEvalCaseHistory(suiteId, caseId, true);
   const { triggering, error: triggerError, trigger } = useEvalTrigger();
   const { reconcilingId, error: reconcileError, reconcile } = useEvalReconcile();
 
@@ -178,20 +170,6 @@ export default function EvalCaseDrawer({
           >
             {sessionId.slice(0, 8)}…
           </Typography.Text>
-        ) : (
-          <Typography.Text type="secondary">—</Typography.Text>
-        ),
-    },
-    {
-      title: "Session",
-      key: "session",
-      width: 90,
-      fixed: "right",
-      render: (_: unknown, entry: EvalCaseHistoryEntry) =>
-        entry.session_id ? (
-          <Button size="small" onClick={() => onOpenSession(entry.session_id!)}>
-            View
-          </Button>
         ) : (
           <Typography.Text type="secondary">—</Typography.Text>
         ),

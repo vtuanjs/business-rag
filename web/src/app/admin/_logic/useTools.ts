@@ -12,7 +12,7 @@ interface Filters {
 // Loads a page of the synced tool catalog (`just sync-tools`) for the Tools
 // tab, re-fetching whenever the domain/search filters or the page offset
 // change. Mirrors the backend's limit/offset + has_more contract
-// (api.admin.list_tools), same shape as useSessions. Read-only:
+// (api.admin.list_tools), same shape as the other admin list hooks. Read-only:
 // tools.TOOL_REGISTRY stays the runtime source of truth.
 export function useTools() {
   const [items, setItems] = useState<ToolSummary[]>([]);

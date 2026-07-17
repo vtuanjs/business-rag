@@ -22,3 +22,6 @@ Read the relevant record before reworking the area it covers.
 - [0016 — Drift detection](0016-drift-detection.md)
 - [0017 — Knowledge-graph retrieval (GraphRAG)](0017-graph-retrieval.md)
 - [0018 — Retrieval quality: query transformation, confidence gating, retrieval eval](0018-retrieval-quality-query-transformation-confidence-eval.md)
+- [0019 — Knowledge-base maintenance: staleness and supersession](0019-knowledge-base-maintenance-staleness-and-supersession.md)
+- [0020 — Hatchet orchestration replaces Celery; chat back-pressure](0020-hatchet-orchestration-replaces-celery.md)
+- [0021 — App DB keeps usage + scores; Jaeger owns span waterfalls](0021-app-db-keeps-usage-and-scores-jaeger-owns-spans.md) (supersedes 0010)

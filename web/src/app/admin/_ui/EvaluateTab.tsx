@@ -10,7 +10,6 @@ import { useEvalSuites } from "../_logic/useEvalSuites";
 import { useEvalCaseStatuses } from "../_logic/useEvalCaseStatuses";
 import { useEvalTrigger } from "../_logic/useEvalTrigger";
 import EvalCaseDrawer from "./EvalCaseDrawer";
-import SessionDrawer from "./SessionDrawer";
 
 const CASE_STATUS_COLORS: Record<EvalCaseStatusValue, string> = {
   NEVER_RUN: "default",
@@ -73,7 +72,6 @@ export default function EvaluateTab() {
   const [judgeModel, setJudgeModel] = useState<string | null>(null);
   const [selectedCaseIds, setSelectedCaseIds] = useState<string[]>([]);
   const [openCaseId, setOpenCaseId] = useState<string | null>(null);
-  const [openSessionId, setOpenSessionId] = useState<string | null>(null);
   // null = no cooldown in progress; otherwise seconds remaining until the
   // page reloads (see RUN_COOLDOWN_SECONDS).
   const [cooldown, setCooldown] = useState<number | null>(null);
@@ -261,19 +259,10 @@ export default function EvaluateTab() {
       <EvalCaseDrawer
         suiteId={suiteId}
         caseId={openCaseId}
-        paused={openSessionId !== null}
         onClose={() => {
           setOpenCaseId(null);
           reload();
         }}
-        onOpenSession={(sessionId) => {
-          setOpenSessionId(sessionId);
-        }}
-      />
-      <SessionDrawer
-        sessionId={openSessionId}
-        open={openSessionId !== null}
-        onClose={() => setOpenSessionId(null)}
       />
     </Flex>
   );

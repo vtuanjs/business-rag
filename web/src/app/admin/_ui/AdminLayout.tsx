@@ -2,7 +2,6 @@ import {
   ApartmentOutlined,
   ApiOutlined,
   CheckSquareOutlined,
-  ClockCircleOutlined,
   ClusterOutlined,
   CloudUploadOutlined,
   DashboardOutlined,
@@ -10,7 +9,6 @@ import {
   ExperimentOutlined,
   FileTextOutlined,
   LogoutOutlined,
-  NodeIndexOutlined,
   RadarChartOutlined,
   RollbackOutlined,
   ShareAltOutlined,
@@ -32,14 +30,6 @@ const { Sider, Content } = Layout;
 // rather than local state so a reload/deep link lands on the right item.
 const NAV_ITEMS: MenuProps["items"] = [
   { key: "/admin/dashboard", icon: <DashboardOutlined />, label: "Dashboard" },
-  {
-    key: "observability",
-    label: "Observability",
-    children: [
-      { key: "/admin/thread", icon: <ClockCircleOutlined />, label: "Thread" },
-      { key: "/admin/spans", icon: <NodeIndexOutlined />, label: "Spans" },
-    ],
-  },
   {
     key: "knowledge-base",
     label: "Knowledge base",

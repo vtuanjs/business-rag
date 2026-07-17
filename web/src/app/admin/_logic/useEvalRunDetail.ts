@@ -3,7 +3,7 @@ import { getJSON } from "../../../lib/api";
 import type { EvalCaseResultSummary, EvalRunDetail } from "../../../lib/types";
 
 // Preserves object identity for case results that haven't changed (same
-// shape as useSessionDetail's mergeById) so a background refresh — e.g. an
+// shape as the other detail hooks' mergeById) so a background refresh — e.g. an
 // auto-refresh timer watching a still-RUNNING run — only produces new array
 // entries for rows that actually changed, rather than rebuilding the whole
 // results table on every poll.
@@ -21,7 +21,7 @@ function mergeRunDetail(prev: EvalRunDetail | null, next: EvalRunDetail): EvalRu
 }
 
 // Loads one eval run's full detail (its case-by-case results) for the Run
-// drawer. Nullable `runId` (mirrors useSessionDetail/useEvalCaseHistory) so a
+// drawer. Nullable `runId` (mirrors useEvalCaseHistory) so a
 // caller can call this unconditionally before a row is selected. `loading`
 // only reflects the first fetch for a given run — once results are on
 // screen, `reload` fetches quietly in the background and merges the result.

@@ -1,5 +1,15 @@
 # 0008 — In-app observability on OpenTelemetry, not Langfuse
 
+> **Partly refocused by [ADR 0021](0021-app-db-keeps-usage-and-scores-jaeger-owns-spans.md).**
+> The decision to run observability on in-app OTel (rather than Langfuse) still
+> holds. What changed is the *storage* half: the app DB no longer stores span
+> waterfalls (`trace_spans` is gone; full spans go to Jaeger, sampled). It keeps
+> only `llm_usage` (token/cost) + `trace_scores` (quality), which must be
+> complete. Trace correlation is now Hatchet's `workflow_run_id`, not a
+> hand-rolled contextvar parent tree — which also resolves this ADR's note that
+> a per-span `Sampler` could leave a session with gaps (sampling now happens at
+> the export edge, per whole trace).
+
 ## Context
 
 The gateway emits rich per-call telemetry (`ai_gateway.tracing.CallEvent`:
