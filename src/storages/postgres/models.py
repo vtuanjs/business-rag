@@ -433,7 +433,21 @@ class DocumentFile(SQLModel, table=True):
     skip re-embedding an unchanged file. Each file's chunks/figures/entities
     carry both `document_id` (retrieval/ACL scope, shared with sibling files)
     and this row's id via `document_file_id` (provenance, so a single file can
-    be removed without touching its siblings)."""
+    be removed without touching its siblings).
+
+    `valid_from` is the caller-asserted *as-of* date of the content — when the
+    facts in it became true — deliberately distinct from `created_at` (when it
+    happened to be uploaded), since a policy uploaded today may well be last
+    year's. It is prefixed onto every chunk's `context_header`
+    (`ingestion.enrich`), which puts it in the *embedded* text and the
+    reranker's input, and surfaced next to each passage the model sees, so
+    "when was this true" is answerable from retrieval rather than guessed.
+
+    `superseded_by_id` points at the `DocumentFile` that replaced this one.
+    A superseded file is excluded from retrieval (`_not_superseded_filter`)
+    but its rows are retained, so an old citation stays resolvable and the
+    replacement history is auditable — the durable alternative to deleting
+    the old file on every correction."""
 
     __tablename__ = "document_files"
 
@@ -444,6 +458,8 @@ class DocumentFile(SQLModel, table=True):
     filename: str | None = Field(default=None)
     mime: str | None = Field(default=None)
     content_hash: str = Field(default="", index=True)
+    valid_from: date | None = Field(default=None, index=True)
+    superseded_by_id: str | None = Field(default=None, foreign_key="document_files.id", index=True)
     status: DocumentStatus = Field(
         default=DocumentStatus.PENDING,
         sa_column=Column(

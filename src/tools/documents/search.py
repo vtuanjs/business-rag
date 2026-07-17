@@ -8,6 +8,7 @@ was built.
 import asyncio
 import json
 from contextvars import ContextVar
+from datetime import date
 
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
@@ -30,7 +31,12 @@ from retrieval.fuse import FusedResult
 from retrieval.pipeline import retrieve_chunks
 from settings import RagSettings, get_settings
 from storages.postgres.models import SpanKind
-from storages.providers import get_chunk_store, get_document_store, get_entity_store
+from storages.providers import (
+    get_chunk_store,
+    get_document_file_store,
+    get_document_store,
+    get_entity_store,
+)
 from task_type import TaskType
 
 # The calling turn's ACL principals — `(principal_type, principal_id)` tuples
@@ -91,7 +97,24 @@ async def _document_titles(reranked: list[FusedResult]) -> dict[str, str]:
     return {doc.id: doc.title for doc in documents if doc is not None and doc.title}
 
 
-def _format_results(results: list[FusedResult], titles: dict[str, str]) -> str:
+async def _as_of_dates(reranked: list[FusedResult]) -> dict[str, date]:
+    """`valid_from` per `document_file_id` for the retrieved chunks, so each
+    citation can be dated. Keyed by file rather than document because sibling
+    files in one container can carry different as-of dates. Chunks predating
+    the multi-file split have no `document_file_id` and are simply undated."""
+    file_ids = {r.chunk.document_file_id for r in reranked if r.chunk.document_file_id}
+    if not file_ids:
+        return {}
+    async with get_document_file_store() as document_file_store:
+        files = await asyncio.gather(*(document_file_store.get(fid) for fid in file_ids))
+    return {f.id: f.valid_from for f in files if f is not None and f.valid_from is not None}
+
+
+def _format_results(
+    results: list[FusedResult],
+    titles: dict[str, str],
+    as_of: dict[str, date],
+) -> str:
     if not results:
         return "No relevant documents found."
     lines = []
@@ -101,7 +124,12 @@ def _format_results(results: list[FusedResult], titles: dict[str, str]) -> str:
         location = f"p.{chunk.page_no}" if chunk.page_no is not None else ""
         section = chunk.section_path or ""
         figure = f" (figure: {chunk.figure_key})" if chunk.figure_key else ""
-        header = ", ".join(part for part in (title, location, section) if part)
+        dated = as_of.get(chunk.document_file_id or "")
+        # The as-of date is already inside the embedded text via
+        # `context_header`, but that's never shown to the model — repeat it
+        # here so the model can date its answer and prefer newer sources.
+        when = f"as of {dated.isoformat()}" if dated else ""
+        header = ", ".join(part for part in (title, location, section, when) if part)
         lines.append(f"[{i}] {header}{figure}\n{chunk.text}")
     return "\n\n".join(lines)
 
@@ -197,6 +225,10 @@ async def _search(query: str) -> str:
             titles = await _document_titles(reranked)
         except Exception:  # noqa: BLE001 — a title lookup failure must not sink the search
             titles = {}
+        try:
+            as_of = await _as_of_dates(reranked)
+        except Exception:  # noqa: BLE001 — same: undated citations beat no answer
+            as_of = {}
         # Confidence gating: only a real cross-encoder pass yields a calibrated
         # top score to compare against the (optional) threshold.
         min_confidence = settings.retrieval_min_confidence
@@ -231,7 +263,7 @@ async def _search(query: str) -> str:
                 score_current_trace(
                     name=_RETRIEVAL_LOW_CONFIDENCE_SCORE, value=1.0, data_type="NUMERIC"
                 )
-        formatted = _format_results(reranked, titles)
+        formatted = _format_results(reranked, titles, as_of)
         if low_confidence:
             formatted = f"{_LOW_CONFIDENCE_NOTE}\n\n{formatted}"
         update_current_observation(output=formatted)

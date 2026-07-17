@@ -1,5 +1,10 @@
 import { useState } from "react";
-import { DeleteOutlined, HistoryOutlined, UploadOutlined } from "@ant-design/icons";
+import {
+  DeleteOutlined,
+  FileSearchOutlined,
+  HistoryOutlined,
+  UploadOutlined,
+} from "@ant-design/icons";
 import {
   Alert,
   Button,
@@ -21,6 +26,7 @@ import type { UploadFile } from "antd/es/upload/interface";
 import { useDocumentUpload } from "../_logic/useDocumentUpload";
 import { useIngestionTrace } from "../_logic/useIngestionTrace";
 import type { DocumentResponse } from "../../../lib/types";
+import DocumentChunksDrawer from "./DocumentChunksDrawer";
 import DocumentFilesDrawer from "./DocumentFilesDrawer";
 import SessionDrawer from "./SessionDrawer";
 
@@ -51,6 +57,7 @@ export default function DocumentsTab() {
   const [form] = Form.useForm<UploadFormValues>();
   const [traceDocumentId, setTraceDocumentId] = useState<string | null>(null);
   const [filesDocument, setFilesDocument] = useState<DocumentResponse | null>(null);
+  const [chunksDocument, setChunksDocument] = useState<DocumentResponse | null>(null);
   const { trace, loading: traceLoading } = useIngestionTrace(traceDocumentId);
 
   function closeTrace() {
@@ -147,9 +154,15 @@ export default function DocumentsTab() {
     {
       title: "",
       key: "actions",
-      width: 120,
+      width: 160,
       render: (_, document) => (
         <Flex>
+          <Button
+            type="text"
+            icon={<FileSearchOutlined />}
+            title="Inspect chunks"
+            onClick={() => setChunksDocument(document)}
+          />
           <Button
             type="text"
             icon={<HistoryOutlined />}
@@ -235,6 +248,7 @@ export default function DocumentsTab() {
       />
 
       <DocumentFilesDrawer document={filesDocument} onClose={() => setFilesDocument(null)} />
+      <DocumentChunksDrawer document={chunksDocument} onClose={() => setChunksDocument(null)} />
 
       <SessionDrawer
         sessionId={trace?.session?.id ?? null}

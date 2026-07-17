@@ -1,6 +1,8 @@
 """Tests for ai_gateway.embeddings — no real provider/network, everything
 stubbed by monkeypatching `build_embeddings_model`."""
 
+import time
+
 import pytest
 
 from ai_gateway import embeddings as embeddings_module
@@ -10,13 +12,16 @@ from ai_gateway.settings import Settings
 
 
 class FakeEmbeddingsClient:
+    # `embed_query` (sync), not `aembed_query`: `embed_text` deliberately calls
+    # the sync method inside a lock on a worker thread rather than letting
+    # LangChain's async wrapper dispatch it unguarded — see `_MODEL_LOCKS`.
     def __init__(self, vector=None, exc: Exception | None = None):
         self.vector = vector or [0.1, 0.2, 0.3]
         self.exc = exc
         self.calls = 0
         self.texts: list[str] = []
 
-    async def aembed_query(self, text: str) -> list[float]:
+    def embed_query(self, text: str) -> list[float]:
         self.calls += 1
         self.texts.append(text)
         if self.exc:
@@ -200,3 +205,62 @@ async def test_embed_text_uses_settings_default_chain_when_none_passed(monkeypat
     assert seen_model_ids == [
         Provider.HUGGINGFACE_EMBED.model_id("sentence-transformers/all-MiniLM-L6-v2")
     ]
+
+
+class TestConcurrencySafety:
+    """The cached client wraps one in-process model whose forward pass isn't
+    thread-safe (nomic-embed-text-v1.5 caches rotary embeddings by sequence
+    length on the module). Callers embed concurrently by design —
+    `retrieval.pipeline` gathers every channel in one `asyncio.gather` — and
+    `embed_text` swallows failures, so an unguarded race shows up as a silently
+    empty retrieval channel rather than an error. These pin the serialization."""
+
+    async def test_concurrent_calls_never_overlap_inside_the_model(self, monkeypatch):
+        import asyncio
+
+        overlapping = False
+        depth = 0
+
+        class ReentrancyDetectingClient:
+            def embed_query(self, text: str) -> list[float]:
+                nonlocal overlapping, depth
+                depth += 1
+                if depth > 1:
+                    overlapping = True
+                # Yield the GIL so a racing thread would interleave here if the
+                # lock weren't held.
+                time.sleep(0.01)
+                depth -= 1
+                return [float(len(text))]
+
+        client = ReentrancyDetectingClient()
+        monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: client)
+
+        results = await asyncio.gather(
+            *(
+                embed_text(f"query {'x' * i}", model_chain=["huggingface_embed:m"])
+                for i in range(8)
+            )
+        )
+
+        assert overlapping is False  # never two threads inside the model at once
+        assert all(r is not None for r in results)  # and none raced into a failure
+
+    async def test_distinct_models_do_not_block_each_other(self, monkeypatch):
+        # The lock is per model id, not global: two different models are
+        # independent objects and serializing across them would be needless.
+        clients = {
+            "huggingface_embed:a": FakeEmbeddingsClient(vector=[1.0]),
+            "huggingface_embed:b": FakeEmbeddingsClient(vector=[2.0]),
+        }
+        monkeypatch.setattr(
+            embeddings_module, "build_embeddings_model", lambda settings, mid: clients[mid]
+        )
+
+        a = await embed_text("x", model_chain=["huggingface_embed:a"])
+        b = await embed_text("y", model_chain=["huggingface_embed:b"])
+
+        assert (a, b) == ([1.0], [2.0])
+        assert embeddings_module._MODEL_LOCKS["huggingface_embed:a"] is not (
+            embeddings_module._MODEL_LOCKS["huggingface_embed:b"]
+        )

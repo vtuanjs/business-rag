@@ -920,6 +920,29 @@ def _principal_filter(
     return exists
 
 
+def _not_superseded_filter() -> Any:
+    """Excludes chunks whose `DocumentFile` has been superseded — the
+    retrieval half of `DocumentFile.superseded_by_id`. Correlated `EXISTS`
+    rather than a join (mirroring `_principal_filter`) so it composes with
+    whatever joins the caller already has and can't duplicate rows.
+
+    Unlike the ACL filter this fails *open*: a chunk with a NULL
+    `document_file_id` (ingested before the multi-file split) matches no
+    `document_files` row, so `NOT EXISTS` keeps it. That's deliberate — a
+    legacy chunk was never superseded by anything, and silently dropping
+    every pre-split chunk from retrieval would be a far worse failure than
+    retrieving one that nobody has marked stale."""
+    superseded = (
+        sa.select(DocumentFile.id)
+        .where(
+            DocumentFile.id == Chunk.document_file_id,
+            DocumentFile.superseded_by_id.is_not(None),
+        )
+        .exists()
+    )
+    return ~superseded
+
+
 class PostgresDocumentStore:
     """`storages.interface.DocumentStore` over the `documents` table."""
 
@@ -1085,6 +1108,43 @@ class PostgresDocumentFileStore:
         await self._session.refresh(document_file)
         return document_file
 
+    async def set_valid_from(
+        self, document_file_id: str, valid_from: date | None
+    ) -> DocumentFile | None:
+        """Sets the file's as-of date. Takes effect on retrieval only once the
+        file is re-ingested — the date is embedded into each chunk's
+        `context_header`, so the caller is expected to trigger a re-sync
+        (`ingestion.sync` will not skip it: `_content_hash` covers this
+        field)."""
+        document_file = await self._session.get(DocumentFile, document_file_id)
+        if document_file is None:
+            return None
+        document_file.valid_from = valid_from
+        document_file.updated_at = naive_utcnow()
+        self._session.add(document_file)
+        await self._session.commit()
+        await self._session.refresh(document_file)
+        return document_file
+
+    async def mark_superseded(
+        self, document_file_id: str, *, superseded_by_id: str
+    ) -> DocumentFile | None:
+        """Points a file at its replacement, excluding it from retrieval
+        (`_not_superseded_filter`) while retaining its rows. Rejects marking a
+        file as superseded by itself, which would silently remove it from
+        retrieval with no replacement — the FK can't express that."""
+        if document_file_id == superseded_by_id:
+            raise ValueError("a document file cannot supersede itself")
+        document_file = await self._session.get(DocumentFile, document_file_id)
+        if document_file is None:
+            return None
+        document_file.superseded_by_id = superseded_by_id
+        document_file.updated_at = naive_utcnow()
+        self._session.add(document_file)
+        await self._session.commit()
+        await self._session.refresh(document_file)
+        return document_file
+
     async def set_status(
         self,
         document_file_id: str,
@@ -1159,6 +1219,29 @@ class PostgresChunkStore:
             self._session.add(chunk)
         await self._session.commit()
 
+    async def list_for_document(
+        self,
+        document_id: str,
+        *,
+        document_file_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[Sequence[Chunk], int]:
+        where = [Chunk.document_id == document_id]
+        if document_file_id is not None:
+            where.append(Chunk.document_file_id == document_file_id)
+        total = await self._session.scalar(
+            sa.select(sa.func.count()).select_from(Chunk).where(*where)
+        )
+        result = await self._session.exec(
+            select(Chunk)
+            .where(*where)
+            .order_by(Chunk.document_file_id, Chunk.ordinal)
+            .offset(offset)
+            .limit(limit)
+        )
+        return result.all(), int(total or 0)
+
     async def dense_search(
         self,
         *,
@@ -1196,7 +1279,7 @@ class PostgresChunkStore:
         stmt = (
             sa.select(Chunk, dist)
             .join(Document, Document.id == Chunk.document_id)
-            .where(Chunk.embedding.is_not(None))
+            .where(Chunk.embedding.is_not(None), _not_superseded_filter())
         )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
@@ -1214,7 +1297,11 @@ class PostgresChunkStore:
         collection_id: str | None,
         principal_ids: Sequence[tuple[str, str]] | None,
     ) -> list[tuple[Chunk, float]]:
-        stmt = sa.select(Chunk, Document).join(Document, Document.id == Chunk.document_id)
+        stmt = (
+            sa.select(Chunk, Document)
+            .join(Document, Document.id == Chunk.document_id)
+            .where(_not_superseded_filter())
+        )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
         result = await self._session.exec(stmt)
@@ -1254,7 +1341,7 @@ class PostgresChunkStore:
         stmt = (
             sa.select(Chunk, rank)
             .join(Document, Document.id == Chunk.document_id)
-            .where(sa.column("tsv").op("@@")(tsquery))
+            .where(sa.column("tsv").op("@@")(tsquery), _not_superseded_filter())
         )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
@@ -1487,6 +1574,18 @@ class PostgresEntityStore:
             if (row.principal_type, row.principal_id) in wanted
         }
 
+    async def _superseded_file_ids(self) -> set[str]:
+        """The `document_files` rows that have been replaced. Resolved as a
+        set rather than a `_not_superseded_filter()` predicate on the final
+        chunk select because `_chunks_for_entities` truncates to `chunk_limit`
+        *before* fetching chunks — filtering afterwards would let superseded
+        chunks consume slots and silently shrink the graph channel's
+        contribution."""
+        result = await self._session.exec(
+            select(DocumentFile.id).where(DocumentFile.superseded_by_id.is_not(None))
+        )
+        return set(result.all())
+
     async def _expand_hops(
         self,
         seed_ids: list[str],
@@ -1640,16 +1739,25 @@ class PostgresEntityStore:
         ACL is re-applied here on `ChunkEntity.document_id` (not just at the
         seed step): cross-document expansion can reach an entity in a document
         the caller can't see, and its chunks must not leak. `principal_ids`
-        `None` means an unscoped/internal call — no filter."""
+        `None` means an unscoped/internal call — no filter.
+
+        Superseded files are dropped here too, so the graph channel can't
+        resurrect a stale chunk that `dense`/`sparse` already exclude — a hop
+        can reach an entity extracted from a replaced file. A link with a
+        NULL `document_file_id` (pre-multi-file) is kept, matching
+        `_not_superseded_filter`'s fail-open."""
         if not entity_ids:
             return []
         allowed_doc_ids = await self._allowed_document_ids(principal_ids)
+        superseded_file_ids = await self._superseded_file_ids()
         result = await self._session.exec(
             select(ChunkEntity).where(ChunkEntity.entity_id.in_(entity_ids))
         )
         best_by_chunk: dict[str, float] = {}
         for link in result.all():
             if allowed_doc_ids is not None and link.document_id not in allowed_doc_ids:
+                continue
+            if link.document_file_id is not None and link.document_file_id in superseded_file_ids:
                 continue
             score = seed_scores.get(link.entity_id, _GRAPH_EXPANSION_FLOOR)
             if score > best_by_chunk.get(link.chunk_id, -1.0):

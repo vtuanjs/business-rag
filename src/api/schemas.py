@@ -2,7 +2,7 @@
 split out so route signatures and the service-layer logic that fills them in
 (`api/service.py`) can both import the shapes without importing each other."""
 
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -83,18 +83,30 @@ class DocumentRequest(BaseModel):
     registers one or more already-uploaded files for ingestion. Each entry of
     `source_uris` is a `/files/<key>` path returned by `POST /files`, never
     raw bytes (mirrors the existing upload-then-reference convention, ADR
-    0005). A document can hold multiple files/sub-documents."""
+    0005). A document can hold multiple files/sub-documents.
+
+    `valid_from` is the content's as-of date (when its facts became true) —
+    applied to every file in this request, and distinct from the upload
+    timestamp. Omit it when the content isn't date-sensitive."""
 
     source_uris: list[str] = Field(min_length=1)
     title: str | None = None
     collection_id: str | None = None
+    valid_from: date | None = None
 
 
 class AddDocumentFilesRequest(BaseModel):
     """`POST /documents/{id}/files` body — adds one or more files
-    (sub-documents) to an existing document container and ingests them."""
+    (sub-documents) to an existing document container and ingests them.
+
+    `supersedes` marks an existing file in the same container as replaced by
+    the file(s) added here, once they have ingested — the durable correction
+    path: the old file stops being retrieved but its rows survive, so old
+    citations still resolve and the replacement is auditable."""
 
     source_uris: list[str] = Field(min_length=1)
+    valid_from: date | None = None
+    supersedes: str | None = None
 
 
 class RenameDocumentRequest(BaseModel):
@@ -106,6 +118,19 @@ class RenameDocumentFileRequest(BaseModel):
     (sub-document's) display title."""
 
     title: str = Field(min_length=1, max_length=MAX_DOCUMENT_TITLE_LENGTH)
+
+
+class SetValidFromRequest(BaseModel):
+    """`PUT /documents/{id}/files/{file_id}/valid-from` body — corrects one
+    file's as-of date. `null` clears it.
+
+    Deliberately its own endpoint rather than a field on the rename PATCH:
+    the date is part of every chunk's embedded text (`ingestion.enrich`), so
+    setting it re-runs the whole ingestion pipeline for that file in the
+    background. That's a real side effect and a real cost, and it should be
+    visible in the URL rather than buried in a rename body."""
+
+    valid_from: date | None = None
 
 
 class DocumentResponse(BaseModel):
@@ -134,6 +159,35 @@ class DocumentPage(BaseModel):
     total: int
 
 
+class ChunkResponse(BaseModel):
+    """One retrieval unit, for `/admin`'s read-only chunk inspector.
+
+    Carries `context_header` and `text` as separate fields because that split
+    is the whole point of looking: the header (as-of date + the enrich pass's
+    situating sentence) is what gets *embedded* and full-text indexed, while
+    `text` alone is what the model is shown. `embedding_present` rather than
+    the vector itself — a 768-dim float array per chunk is unreadable and
+    would dwarf the response; whether a chunk embedded at all is the actual
+    diagnostic."""
+
+    id: str
+    document_id: str
+    document_file_id: str | None
+    ordinal: int
+    text: str
+    context_header: str | None
+    page_no: int | None
+    section_path: str | None
+    figure_key: str | None
+    embedding_present: bool
+    created_at: datetime
+
+
+class ChunkPage(BaseModel):
+    items: list[ChunkResponse]
+    total: int
+
+
 class DocumentFileResponse(BaseModel):
     """One file (sub-document) within a document container — mirrors
     `storages.postgres.models.DocumentFile`."""
@@ -146,6 +200,8 @@ class DocumentFileResponse(BaseModel):
     mime: str | None
     status: str
     page_count: int | None
+    valid_from: date | None = None
+    superseded_by_id: str | None = None
     created_at: datetime
     updated_at: datetime
     latest_job_id: str | None = None

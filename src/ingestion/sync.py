@@ -1,5 +1,6 @@
 """The core per-file sync loop: sha256 `content_hash` (computed over
-`parsed.markdown()`, not raw bytes) → unchanged hash = skip entirely (zero
+`parsed.markdown()` plus the file's `valid_from` as-of date, not raw bytes)
+→ unchanged hash = skip entirely (zero
 embed calls); changed = update the `document_files` row + replace that file's
 child `chunks`/`figures`/`entities` via the `replace_for_document_file`
 methods (scoped to one file, so a sibling file in the same `Document`
@@ -12,6 +13,7 @@ silently degrade retrieval quality for the whole file."""
 import hashlib
 import logging
 from dataclasses import dataclass
+from datetime import date
 from typing import Awaitable, Callable
 
 from ai_gateway import AIGateway
@@ -57,8 +59,15 @@ class SyncResult:
     entity_count: int
 
 
-def _content_hash(markdown: str) -> str:
-    return hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+def _content_hash(markdown: str, valid_from: date | None) -> str:
+    """Covers the as-of date as well as the parsed text: `valid_from` is
+    prefixed onto every chunk's `context_header` (`ingestion.enrich`) and so
+    is part of what gets embedded. Hashing the markdown alone would let an
+    edited as-of date collide with the stored hash, skip the sync entirely,
+    and leave every chunk embedding the previous date with no way to fix it
+    short of re-uploading the file."""
+    payload = f"{markdown}\n\x00as_of:{valid_from.isoformat() if valid_from else ''}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 async def recompute_document_status(
@@ -151,7 +160,7 @@ async def sync_document_file(
     title = document_file.title
     parsed = parse(parse_path or source_uri)
     markdown = parsed.markdown()
-    content_hash = _content_hash(markdown)
+    content_hash = _content_hash(markdown, document_file.valid_from)
 
     if document_file.content_hash == content_hash and document_file.status == DocumentStatus.READY:
         return SyncResult(
@@ -172,7 +181,12 @@ async def sync_document_file(
 
     try:
         records = chunk(parsed)
-        records = await enrich(records, document_title=title or source_uri, gateway=gateway)
+        records = await enrich(
+            records,
+            document_title=title or source_uri,
+            valid_from=document_file.valid_from,
+            gateway=gateway,
+        )
         figures = await process_figures(
             parsed,
             records,

@@ -340,6 +340,17 @@ async def get_document_store() -> AsyncIterator[DocumentStore]:
 
 
 @asynccontextmanager
+async def get_document_file_store() -> AsyncIterator[DocumentFileStore]:
+    """`DocumentFileStore` for the `search_documents` tool — same own-session
+    reasoning as `get_chunk_store`. Distinct from `get_document_store`
+    because a retrieved chunk's as-of date (`DocumentFile.valid_from`) lives
+    on the *file*, not the container: sibling files in one document can carry
+    different dates."""
+    async with new_session_factory()() as session:
+        yield PostgresDocumentFileStore(session)
+
+
+@asynccontextmanager
 async def get_entity_store() -> AsyncIterator[EntityStore]:
     """`EntityStore` for the `search_documents` tool's graph-retrieval channel
     (ADR 0017) — same own-session reasoning as `get_chunk_store`: the graph

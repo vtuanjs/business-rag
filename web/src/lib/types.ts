@@ -95,6 +95,8 @@ export interface DocumentFileResponse {
   mime: string | null;
   status: DocumentStatus;
   page_count: number | null;
+  valid_from: string | null;
+  superseded_by_id: string | null;
   created_at: string;
   updated_at: string;
   latest_job_id: string | null;
@@ -102,6 +104,28 @@ export interface DocumentFileResponse {
 
 export interface DocumentFileListResponse {
   items: DocumentFileResponse[];
+}
+
+// api.schemas' ChunkResponse — the read-only chunk inspector
+// (`GET /admin/documents/{id}/chunks`). `context_header` is what gets
+// embedded and full-text indexed; `text` alone is what the model is shown.
+export interface ChunkResponse {
+  id: string;
+  document_id: string;
+  document_file_id: string | null;
+  ordinal: number;
+  text: string;
+  context_header: string | null;
+  page_no: number | null;
+  section_path: string | null;
+  figure_key: string | null;
+  embedding_present: boolean;
+  created_at: string;
+}
+
+export interface ChunkPage {
+  items: ChunkResponse[];
+  total: number;
 }
 
 // Knowledge graph types — mirror api.schemas' GraphNode/GraphEdge/

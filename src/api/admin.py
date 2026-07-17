@@ -24,6 +24,8 @@ from ai_gateway.circuit_breaker import BreakerDetail
 from ai_gateway.gateway import get_gateway
 from ai_gateway.settings import known_model_ids
 from api.schemas import (
+    ChunkPage,
+    ChunkResponse,
     CircuitBreakerListResponse,
     CircuitBreakerSummary,
     CriterionInfo,
@@ -116,6 +118,7 @@ from observability.archive_query import query_archived_scores, query_archived_sp
 from pkg.utils import naive_utcnow, uuid7
 from storages import (
     ChatThreadStore,
+    ChunkStore,
     CriteriaCatalogStore,
     DailyStatStore,
     DocumentStore,
@@ -152,6 +155,7 @@ from storages import (
     get_chat_thread_store,
     get_criteria_catalog_store_dep,
     get_daily_stat_store_dep,
+    get_chunk_store_dep,
     get_document_store_dep,
     get_drift_report_store_dep,
     get_embedding_cache_store_dep,
@@ -213,6 +217,9 @@ DEFAULT_EVAL_RUN_LIST_LIMIT = 20
 DEFAULT_EVAL_CASE_LIST_LIMIT = 20
 DEFAULT_SESSION_LIST_LIMIT = 20
 DEFAULT_SPAN_LIST_LIMIT = 50
+# Lower than the other list limits: a chunk row carries its full text, so a
+# page of them is orders of magnitude heavier than a page of span/eval rows.
+DEFAULT_CHUNK_LIST_LIMIT = 25
 DEFAULT_TOOL_LIST_LIMIT = 50
 DEFAULT_KV_CACHE_SCAN_COUNT = 20
 DEFAULT_SEMANTIC_CACHE_LIST_LIMIT = 20
@@ -988,6 +995,53 @@ async def get_document_ingestion_trace(
         return IngestionTraceResponse(job=job_response, session=None)
     detail = await session_detail_for(session, trace_store, object_store)
     return IngestionTraceResponse(job=job_response, session=detail)
+
+
+@router.get("/documents/{document_id}/chunks", response_model=ChunkPage)
+async def list_document_chunks(
+    document_id: str,
+    document_file_id: str | None = Query(None),
+    limit: int = Query(DEFAULT_CHUNK_LIST_LIMIT, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    document_store: DocumentStore = Depends(get_document_store_dep),
+    chunk_store: ChunkStore = Depends(get_chunk_store_dep),
+) -> ChunkPage:
+    """A document's chunks as actually indexed — what the chunker produced,
+    the `context_header` the enrich pass wrote, and whether each chunk
+    embedded. The inspection surface for "why did this answer retrieve
+    that?".
+
+    Read-only, deliberately (ADR 0019): a chunk is derived from its file and
+    is deleted/recreated wholesale on every re-ingest, so an edit here would
+    be silently discarded by the next sync — and editing `text` without
+    re-embedding would desync sparse (a generated `tsv` column) from dense
+    (an ORM-written vector), corrupting retrieval with nothing raised.
+    Corrections go upstream to the file."""
+    document = await document_store.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail=f"Document {document_id!r} not found")
+    chunks, total = await chunk_store.list_for_document(
+        document_id, document_file_id=document_file_id, limit=limit, offset=offset
+    )
+    return ChunkPage(
+        items=[
+            ChunkResponse(
+                id=chunk.id,
+                document_id=chunk.document_id,
+                document_file_id=chunk.document_file_id,
+                ordinal=chunk.ordinal,
+                text=chunk.text,
+                context_header=chunk.context_header,
+                page_no=chunk.page_no,
+                section_path=chunk.section_path,
+                figure_key=chunk.figure_key,
+                embedding_present=chunk.embedding is not None,
+                created_at=chunk.created_at,
+            )
+            for chunk in chunks
+        ],
+        total=total,
+    )
 
 
 def _acl_response(acl) -> DocumentAclResponse:

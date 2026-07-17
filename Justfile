@@ -230,6 +230,14 @@ eval model="" judge_model="" case="":
 # data/evals/retrieval/example.yaml. Toggle GRAPH_RETRIEVAL_ENABLED /
 # QUERY_EXPANSION_ENABLED etc. between runs to measure a change's effect.
 eval-retrieval dataset:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Re-source .env with auto-export so it wins over a stale DATABASE_URL
+    # lingering in the shell (same trap db-migrate guards against). Without
+    # this, every retrieval channel fails to reach Postgres, the harness
+    # swallows the per-channel errors, and the run reports 0.000 across every
+    # metric — an infra failure that reads exactly like terrible retrieval.
+    [ -f .env ] && { set -a; . ./.env; set +a; }
     HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
         uv run python -m evals.retrieval "{{dataset}}"
 

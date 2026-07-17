@@ -1,0 +1,52 @@
+# Labelled retrieval set for docs/ai.md (document "AI", 105 chunks).
+#
+# Labelling method: each query targets one section of the document, and the
+# label is the chunk id whose `section_path` IS that section. The anchor is the
+# document's own heading structure (from Docling), not the output of any
+# retrieval channel — so these labels don't bias the eval toward dense, sparse,
+# or graph. Chunk ids are corpus-specific: they are only valid for THIS
+# ingestion of docs/ai.md. Re-ingesting regenerates them (see the README note in
+# this directory's sibling docs).
+#
+# Review before trusting: a label says "this chunk is what a correct retrieval
+# must surface for this query". If you think another chunk also answers a query,
+# add its id — `relevant_chunk_ids` is a set, not a single answer.
+#
+# Run it:  just eval-retrieval data/evals/retrieval/ai-doc.yaml
+# Or import it in /admin -> Retrieval eval and A/B a config from the dashboard.
+
+- id: chunking-overlap
+  query: What chunking strategy and how much overlap should I use?
+  relevant_chunk_ids: [019f6eb2fe9075e7badd950fe4a02e66]
+
+- id: hybrid-search
+  query: How does hybrid search combine BM25 and dense retrieval?
+  relevant_chunk_ids: [019f6eb2ff7d7b29b734900d40eda0ea]
+
+- id: reranking
+  query: Why use a cross-encoder reranker after retrieval?
+  relevant_chunk_ids: [019f6eb2ffba754192b1985970c2aec7]
+
+- id: embedding-model-choice
+  query: How do I choose an embedding model for my corpus?
+  relevant_chunk_ids: [019f6eb2fed47b17bb7f7db5f3a1a4ca]
+
+- id: prompt-injection
+  query: How do I defend against prompt injection?
+  relevant_chunk_ids: [019f6eb2fd557270a177f1f549a06da4]
+
+- id: finetune-vs-rag
+  query: When should I fine-tune instead of using RAG or prompting?
+  relevant_chunk_ids: [019f6eb2fbab7931a623349f1d2c1ab3]
+
+- id: quantization
+  query: What is quantization and what does it cost me in quality?
+  relevant_chunk_ids: [019f6eb2fbe77e6eae6a0bd0e2ac8dcd]
+
+- id: context-window
+  query: What is the context window and why does a long prompt get slow?
+  relevant_chunk_ids: [019f6eb2fafb780f82399de37ee0ff7c]
+
+- id: context-engineering
+  query: How should I manage what goes into the context window?
+  relevant_chunk_ids: [019f6eb3007d7fb78f22c0fd24ae2042]

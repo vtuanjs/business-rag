@@ -607,6 +607,20 @@ class DocumentFileStore(Protocol):
 
     async def rename(self, document_file_id: str, title: str) -> DocumentFile | None: ...
 
+    async def set_valid_from(
+        self, document_file_id: str, valid_from: date | None
+    ) -> DocumentFile | None:
+        """Set the file's as-of date. Only reaches retrieval once the file is
+        re-ingested (the date is embedded via `Chunk.context_header`)."""
+        ...
+
+    async def mark_superseded(
+        self, document_file_id: str, *, superseded_by_id: str
+    ) -> DocumentFile | None:
+        """Point a file at its replacement: excluded from retrieval, rows
+        retained. Raises `ValueError` if a file would supersede itself."""
+        ...
+
     async def set_status(
         self,
         document_file_id: str,
@@ -637,6 +651,24 @@ class ChunkStore(Protocol):
     async def replace_for_document_file(
         self, document_file_id: str, chunks: Sequence[Chunk]
     ) -> None: ...
+
+    async def list_for_document(
+        self,
+        document_id: str,
+        *,
+        document_file_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[Sequence[Chunk], int]:
+        """A document's chunks in `(document_file_id, ordinal)` order, plus
+        the total — the read side of `/admin`'s chunk inspector. Paged
+        because a large document's chunks are far too many (and too big,
+        carrying full text) to serialize in one response.
+
+        Read-only by design: chunks are derived from their file and are
+        rewritten wholesale on every re-ingest, so there is no `update`
+        counterpart here (ADR 0019)."""
+        ...
 
     async def dense_search(
         self,

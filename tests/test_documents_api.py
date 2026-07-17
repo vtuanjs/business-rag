@@ -17,6 +17,7 @@ from storages.postgres.models import (
     EntityRelation,
     Figure,
     IngestionJob,
+    IngestionJobState,
     UploadedFile,
 )
 
@@ -78,6 +79,97 @@ async def test_ingest_file_in_background_passes_hydrated_parse_path(monkeypatch)
     assert captured["parse_path"] is not None
     assert not captured["parse_path"].startswith("/files/")
     assert captured["contents"] == b"# hello world"
+
+
+async def _run_background_ingest(monkeypatch, *, job_state, supersedes):
+    """Drives `_ingest_file_in_background` with `run_tracked_sync` stubbed to
+    a given outcome, returning the `mark_superseded` calls it made."""
+    marked: list[tuple] = []
+
+    class _FakeObjectStore:
+        async def get(self, key):
+            return b"# body", "text/markdown"
+
+    async def _fake_get_object_store():
+        return _FakeObjectStore()
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _FakeFileStore:
+        def __init__(self, _session):
+            pass
+
+        async def get(self, file_id):
+            return DocumentFile(id=file_id, document_id="doc", source_uri="/files/k.md")
+
+        async def mark_superseded(self, file_id, *, superseded_by_id):
+            marked.append((file_id, superseded_by_id))
+            return None
+
+    async def _fake_run_tracked_sync(**kwargs):
+        return IngestionJob(id="job", document_id="doc", document_file_id="new", state=job_state)
+
+    async def _noop_recompute(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(documents_module, "get_object_store", _fake_get_object_store)
+    monkeypatch.setattr(documents_module, "new_session_factory", lambda: lambda: _FakeSession())
+    monkeypatch.setattr(documents_module, "PostgresDocumentStore", lambda s: object())
+    monkeypatch.setattr(documents_module, "PostgresDocumentFileStore", _FakeFileStore)
+    monkeypatch.setattr(documents_module, "PostgresChunkStore", lambda s: object())
+    monkeypatch.setattr(documents_module, "PostgresFigureStore", lambda s: object())
+    monkeypatch.setattr(documents_module, "PostgresEntityStore", lambda s: object())
+    monkeypatch.setattr(documents_module, "PostgresIngestionJobStore", lambda s: object())
+    monkeypatch.setattr(documents_module, "run_tracked_sync", _fake_run_tracked_sync)
+    monkeypatch.setattr(documents_module, "recompute_document_status", _noop_recompute)
+
+    job = IngestionJob(id="job", document_id="doc", document_file_id="new")
+    await documents_module._ingest_file_in_background(
+        document_id="doc",
+        document_file_id="new",
+        source_uri="/files/k.md",
+        job=job,
+        supersedes=supersedes,
+    )
+    return marked
+
+
+async def test_supersession_is_applied_only_after_a_successful_ingest(monkeypatch):
+    marked = await _run_background_ingest(
+        monkeypatch, job_state=IngestionJobState.DONE, supersedes="old"
+    )
+    assert marked == [("old", "new")]
+
+
+async def test_failed_ingest_leaves_the_old_file_live(monkeypatch):
+    """A superseded file is excluded from retrieval immediately, so marking it
+    on a failed ingest would drop the document from the knowledge base with no
+    replacement in place — the stale answer is the lesser evil."""
+    marked = await _run_background_ingest(
+        monkeypatch, job_state=IngestionJobState.FAILED, supersedes="old"
+    )
+    assert marked == []
+
+
+async def test_add_files_rejects_an_unknown_supersedes_id(
+    client, admin_headers, db_session_factory
+):
+    async with db_session_factory() as session:
+        document = Document(id="doc-super", title="Doc", status=DocumentStatus.READY)
+        session.add(document)
+        await session.commit()
+
+    response = await client.post(
+        "/documents/doc-super/files",
+        json={"source_uris": ["/files/new-key"], "supersedes": "nope"},
+        headers=admin_headers,
+    )
+    assert response.status_code == 404
 
 
 async def _seed_document_with_children(db_session_factory, fake_object_store):

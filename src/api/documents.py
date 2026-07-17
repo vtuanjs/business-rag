@@ -9,6 +9,7 @@ client instead of leaving it undiscoverable until the job finishes."""
 
 import logging
 import tempfile
+from datetime import date
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
@@ -26,6 +27,7 @@ from api.schemas import (
     KnowledgeGraphResponse,
     RenameDocumentFileRequest,
     RenameDocumentRequest,
+    SetValidFromRequest,
 )
 from api.service import object_key_from_path
 from auth import get_current_admin, get_current_user
@@ -55,7 +57,7 @@ from storages import (
     get_ingestion_job_store_dep,
     get_uploaded_file_store,
 )
-from storages.postgres.models import IngestionJob
+from storages.postgres.models import IngestionJob, IngestionJobState
 from storages.postgres.session import new_session_factory
 from storages.postgres.store import (
     PostgresChunkStore,
@@ -104,6 +106,8 @@ def _document_file_response(
         mime=document_file.mime,
         status=document_file.status,
         page_count=document_file.page_count,
+        valid_from=document_file.valid_from,
+        superseded_by_id=document_file.superseded_by_id,
         created_at=document_file.created_at,
         updated_at=document_file.updated_at,
         latest_job_id=latest_job_id,
@@ -111,13 +115,25 @@ def _document_file_response(
 
 
 async def _ingest_file_in_background(
-    *, document_id: str, document_file_id: str, source_uri: str, job: IngestionJob
+    *,
+    document_id: str,
+    document_file_id: str,
+    source_uri: str,
+    job: IngestionJob,
+    supersedes: str | None = None,
 ) -> None:
     """Opens its own DB session (the triggering request has already returned)
     and hydrates the uploaded object's bytes into a temp file for Docling to
     parse (source_uri itself is a `/files/<key>` path, not a filesystem path).
     `job` was already created synchronously by the request handler — this only
-    runs the pipeline for one file and finishes it."""
+    runs the pipeline for one file and finishes it.
+
+    `supersedes` (an existing file id, pre-validated by the caller) is marked
+    replaced only *after* this file ingests successfully — never up-front. A
+    superseded file is excluded from retrieval immediately, so marking it
+    before its replacement is READY would open a window where neither is
+    retrievable, and a failed ingest would leave the knowledge base
+    permanently short a document."""
     object_store = await get_object_store()
     key = object_key_from_path(source_uri)
     try:
@@ -142,7 +158,7 @@ async def _ingest_file_in_background(
                     job.id, state="FAILED", error="document file no longer exists"
                 )
                 return
-            await run_tracked_sync(
+            finished = await run_tracked_sync(
                 document_file=document_file,
                 document_store=document_store,
                 document_file_store=document_file_store,
@@ -154,19 +170,34 @@ async def _ingest_file_in_background(
                 parse_path=tmp.name,
                 job=job,
             )
+            if supersedes and finished.state == IngestionJobState.DONE:
+                await document_file_store.mark_superseded(
+                    supersedes, superseded_by_id=document_file_id
+                )
+                await recompute_document_status(
+                    document_id,
+                    document_store=document_store,
+                    document_file_store=document_file_store,
+                )
 
 
 async def _register_files(
     *,
     document: Document,
     source_uris: list[str],
+    valid_from: date | None = None,
+    supersedes: str | None = None,
     background_tasks: BackgroundTasks,
     document_file_store: DocumentFileStore,
     ingestion_job_store: IngestionJobStore,
 ) -> list[tuple[DocumentFile, IngestionJob]]:
     """Creates a `DocumentFile` + tracking `IngestionJob` per source_uri and
     queues one background ingestion task each. Returns the (file, job) pairs
-    in request order."""
+    in request order. `valid_from` applies to every file in the batch.
+
+    `supersedes` is handed to the *last* file's task only, so the replaced
+    file is marked once — after the whole batch is in — rather than going
+    stale as soon as the first of several replacement files lands."""
     registered: list[tuple[DocumentFile, IngestionJob]] = []
     for source_uri in source_uris:
         document_file = await ensure_document_file(
@@ -174,6 +205,7 @@ async def _register_files(
             source_uri=source_uri,
             title=document.title,
             filename=Path(object_key_from_path(source_uri)).name,
+            valid_from=valid_from,
             document_file_store=document_file_store,
         )
         job = await create_pending_job(
@@ -187,6 +219,7 @@ async def _register_files(
             document_file_id=document_file.id,
             source_uri=source_uri,
             job=job,
+            supersedes=supersedes if source_uri == source_uris[-1] else None,
         )
         registered.append((document_file, job))
     return registered
@@ -229,6 +262,7 @@ async def create_document(
     registered = await _register_files(
         document=document,
         source_uris=body.source_uris,
+        valid_from=body.valid_from,
         background_tasks=background_tasks,
         document_file_store=document_file_store,
         ingestion_job_store=ingestion_job_store,
@@ -287,16 +321,38 @@ async def add_document_files(
 ) -> DocumentFileListResponse:
     """Adds one or more files (sub-documents) to an existing document and
     ingests them in the background. Admin-only — a `Document` carries no owner
-    to check against (same reasoning as rename/delete)."""
+    to check against (same reasoning as rename/delete).
+
+    With `supersedes`, this is the correction path: the named existing file is
+    marked replaced once the new file(s) ingest successfully, dropping out of
+    retrieval while its rows survive for audit."""
     user_id_var.set(str(current_user.id))
     document = await document_store.get(document_id)
     if document is None:
         raise HTTPException(status_code=404, detail=f"Document {document_id!r} not found")
     for source_uri in body.source_uris:
         object_key_from_path(source_uri)  # validates each path shape early, 400 on garbage
+    if body.supersedes is not None:
+        # Validated before any work is queued: a bad id discovered in the
+        # background task would leave the new file ingested and the stale one
+        # still live, with nothing surfaced to the caller.
+        superseded = await document_file_store.get(body.supersedes)
+        if superseded is None or superseded.document_id != document_id:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Document file {body.supersedes!r} not found on document {document_id!r}",
+            )
+        if body.supersedes in {
+            f.id
+            for f in await document_file_store.list_for_document(document_id)
+            if f.source_uri in set(body.source_uris)
+        }:
+            raise HTTPException(status_code=400, detail="a document file cannot supersede itself")
     registered = await _register_files(
         document=document,
         source_uris=body.source_uris,
+        valid_from=body.valid_from,
+        supersedes=body.supersedes,
         background_tasks=background_tasks,
         document_file_store=document_file_store,
         ingestion_job_store=ingestion_job_store,
@@ -362,6 +418,58 @@ async def rename_document_file(
             status_code=404, detail=f"File {file_id!r} not found on document {document_id!r}"
         )
     await document_file_store.rename(file_id, body.title)
+
+
+@router.put(
+    "/documents/{document_id}/files/{file_id}/valid-from",
+    response_model=IngestionJobResponse,
+    status_code=202,
+)
+async def set_document_file_valid_from(
+    document_id: str,
+    file_id: str,
+    body: SetValidFromRequest,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_admin),
+    document_file_store: DocumentFileStore = Depends(get_document_file_store_dep),
+    ingestion_job_store: IngestionJobStore = Depends(get_ingestion_job_store_dep),
+) -> IngestionJobResponse:
+    """Corrects one file's as-of date and re-ingests it. Admin-only, same
+    reasoning as `rename_document_file`. 404 if the file isn't on this
+    document.
+
+    Returns 202 with a tracking job rather than 204: the date is embedded
+    into every chunk's `context_header`, so it only reaches retrieval once
+    the file's chunks are rebuilt — a full re-parse/chunk/enrich/embed pass,
+    not a metadata write. `ingestion.sync`'s content-hash skip covers
+    `valid_from`, so this genuinely re-embeds instead of no-oping."""
+    user_id_var.set(str(current_user.id))
+    document_file = await document_file_store.get(file_id)
+    if document_file is None or document_file.document_id != document_id:
+        raise HTTPException(
+            status_code=404, detail=f"File {file_id!r} not found on document {document_id!r}"
+        )
+    await document_file_store.set_valid_from(file_id, body.valid_from)
+    job = await create_pending_job(
+        document_id=document_id,
+        document_file_id=file_id,
+        ingestion_job_store=ingestion_job_store,
+    )
+    background_tasks.add_task(
+        _ingest_file_in_background,
+        document_id=document_id,
+        document_file_id=file_id,
+        source_uri=document_file.source_uri,
+        job=job,
+    )
+    return IngestionJobResponse(
+        id=job.id,
+        document_id=job.document_id,
+        state=job.state,
+        error=job.error,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+    )
 
 
 @router.patch("/documents/{document_id}", status_code=204)

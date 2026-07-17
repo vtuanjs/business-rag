@@ -11,6 +11,7 @@ container (with its ACL) is separate from registering each file, and each
 file is ingested by its own tracked run."""
 
 import logging
+from datetime import date
 
 from ai_gateway import AIGateway
 from ingestion.sync import recompute_document_status, sync_document_file
@@ -76,10 +77,14 @@ async def ensure_document_file(
     source_uri: str,
     title: str | None,
     filename: str | None = None,
+    valid_from: date | None = None,
     document_file_store: DocumentFileStore,
 ) -> DocumentFile:
     """Creates a `DocumentFile` row (idempotent on `source_uri` — the same
-    upload registered twice reuses the existing file row)."""
+    upload registered twice reuses the existing file row, `valid_from`
+    included: correcting an existing file's as-of date goes through
+    `DocumentFileStore.set_valid_from`, which re-ingests, rather than being a
+    silent side effect of re-registering it)."""
     existing = await document_file_store.get_by_source_uri(source_uri)
     if existing is not None:
         return existing
@@ -90,6 +95,7 @@ async def ensure_document_file(
             source_uri=source_uri,
             title=title,
             filename=filename,
+            valid_from=valid_from,
             status=DocumentStatus.PENDING,
         )
     )
