@@ -1518,9 +1518,7 @@ class PostgresEntityStore:
             return []
         ranked = sorted(best_by_chunk.items(), key=lambda kv: kv[1], reverse=True)[:chunk_limit]
         chunk_ids = [cid for cid, _ in ranked]
-        chunk_rows = (
-            await self._session.exec(select(Chunk).where(Chunk.id.in_(chunk_ids)))
-        ).all()
+        chunk_rows = (await self._session.exec(select(Chunk).where(Chunk.id.in_(chunk_ids)))).all()
         by_id = {chunk.id: chunk for chunk in chunk_rows}
         return [(by_id[cid], score) for cid, score in ranked if cid in by_id]
 

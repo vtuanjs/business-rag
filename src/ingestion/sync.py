@@ -17,7 +17,12 @@ from typing import Awaitable, Callable
 from ai_gateway import AIGateway
 from ai_gateway.embeddings import embed_text
 from ingestion.chunk import ChunkRecord, chunk_document
-from ingestion.entities import build_entity_rows, embed_entities, extract_entities, link_chunk_entities
+from ingestion.entities import (
+    build_entity_rows,
+    embed_entities,
+    extract_entities,
+    link_chunk_entities,
+)
 from ingestion.enrich import enrich_chunks
 from ingestion.figures import extract_figures
 from ingestion.parse import ParsedDocument, parse_document

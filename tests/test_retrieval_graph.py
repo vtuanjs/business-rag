@@ -33,9 +33,7 @@ async def _seed_graph(session, *, with_acl: bool = False) -> None:
             )
         )
     for ordinal, cid in ((0, "chunk-ada"), (1, "chunk-acme"), (2, "chunk-zebra")):
-        session.add(
-            Chunk(id=cid, document_id="doc-1", ordinal=ordinal, text=f"text {ordinal}")
-        )
+        session.add(Chunk(id=cid, document_id="doc-1", ordinal=ordinal, text=f"text {ordinal}"))
     entities = [
         Entity(id="e-ada", document_id="doc-1", name="Ada", type="PERSON", embedding=[1.0, 0.0]),
         Entity(id="e-acme", document_id="doc-1", name="Acme", type="ORG", embedding=[0.0, 1.0]),
@@ -122,10 +120,16 @@ async def test_graph_search_replace_round_trips_chunk_entities(sqlite_session_fa
 
         store = PostgresEntityStore(session)
         entity = Entity(
-            id="e1", document_id="doc-1", document_file_id="f1", name="Ada", type="PERSON",
+            id="e1",
+            document_id="doc-1",
+            document_file_id="f1",
+            name="Ada",
+            type="PERSON",
             embedding=[1.0, 0.0],
         )
-        link = ChunkEntity(entity_id="e1", chunk_id="c0", document_id="doc-1", document_file_id="f1")
+        link = ChunkEntity(
+            entity_id="e1", chunk_id="c0", document_id="doc-1", document_file_id="f1"
+        )
         await store.replace_for_document_file("f1", [entity], [], [link])
 
         results = await store.graph_search(embedding=[1.0, 0.0], entity_limit=1, hops=hops)
