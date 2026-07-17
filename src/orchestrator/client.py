@@ -29,9 +29,6 @@ from hatchet_sdk import ClientConfig, Hatchet
 
 from settings import get_hatchet_settings
 
-_DEFAULT_GRPC_ADDRESS = "localhost:7077"
-_DEFAULT_SERVER_URL = "http://localhost:8080"
-
 
 def _b64(payload: dict) -> str:
     return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
@@ -39,13 +36,15 @@ def _b64(payload: dict) -> str:
 
 def _dev_token() -> str:
     """A syntactically valid, cryptographically meaningless JWT pointing at
-    the local compose engine. Never accepted by a real engine — it only has
-    to survive `ClientConfig`'s claim decoding so imports work offline."""
+    the local compose engine (addresses from `HatchetSettings`). Never
+    accepted by a real engine — it only has to survive `ClientConfig`'s claim
+    decoding so imports work offline."""
+    settings = get_hatchet_settings()
     header = _b64({"alg": "HS256", "typ": "JWT"})
     claims = _b64(
         {
-            "server_url": _DEFAULT_SERVER_URL,
-            "grpc_broadcast_address": _DEFAULT_GRPC_ADDRESS,
+            "server_url": settings.hatchet_dev_server_url,
+            "grpc_broadcast_address": settings.hatchet_dev_grpc_address,
             "sub": "local-dev",
         }
     )

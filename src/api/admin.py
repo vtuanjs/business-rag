@@ -60,8 +60,6 @@ from api.schemas import (
     EvalRunSummary,
     EvalSuiteSummary,
     GrantDocumentAclRequest,
-    IngestionJobResponse,
-    IngestionTraceResponse,
     KVCacheEntrySummary,
     KVCachePage,
     PromptDetail,
@@ -74,15 +72,9 @@ from api.schemas import (
     RetrievalEvalRunPage,
     RetrievalEvalRunSummary,
     RetrievalEvalSuiteSummary,
-    ScoreSummary,
     SemanticCacheEntryDetail,
     SemanticCacheEntryPage,
     SemanticCacheEntrySummary,
-    SessionDetail,
-    SessionPage,
-    SessionSummary,
-    SpanPage,
-    SpanSummary,
     ToolDetail,
     ToolDomainDetail,
     ToolDomainSummary,
@@ -118,7 +110,6 @@ from finetune.jobs import create_finetune_job
 from finetune.tasks import FineTuneJobInput, run_finetune_job_task
 from auth import get_current_admin
 from observability.alerts import send_alert
-from observability.archive_query import query_archived_scores, query_archived_spans
 from pkg.utils import naive_utcnow, uuid7
 from storages import (
     ChatThreadStore,
@@ -136,8 +127,6 @@ from storages import (
     ExperimentStatus,
     ExperimentStore,
     FineTuneJobStore,
-    IngestionJobStore,
-    ObjectStore,
     PromptCatalogStore,
     RetrievalEvalCaseRow,
     RetrievalEvalCatalogStore,
@@ -146,11 +135,8 @@ from storages import (
     RetrievalEvalSuite,
     SemanticCacheEntry,
     SessionStore,
-    SpanKind,
     ToolCatalogStore,
     ToolDomainCatalogStore,
-    TraceSession,
-    TraceSessionKind,
     TraceStore,
     TrainingExampleStatus,
     TrainingExampleStore,
@@ -167,8 +153,6 @@ from storages import (
     get_eval_run_store_dep,
     get_experiment_store_dep,
     get_finetune_job_store_dep,
-    get_ingestion_job_store_dep,
-    get_object_store,
     get_prompt_catalog_store_dep,
     get_retrieval_eval_catalog_store_dep,
     get_retrieval_eval_run_store_dep,
@@ -219,8 +203,6 @@ _RETRIEVAL_RUN_NOT_FOUND = HTTPException(
 
 DEFAULT_EVAL_RUN_LIST_LIMIT = 20
 DEFAULT_EVAL_CASE_LIST_LIMIT = 20
-DEFAULT_SESSION_LIST_LIMIT = 20
-DEFAULT_SPAN_LIST_LIMIT = 50
 # Lower than the other list limits: a chunk row carries its full text, so a
 # page of them is orders of magnitude heavier than a page of span/eval rows.
 DEFAULT_CHUNK_LIST_LIMIT = 25
@@ -835,179 +817,6 @@ async def get_dashboard_stats(
     return DashboardStatsResponse(range_days=range_days, days=points, totals=totals, models=models)
 
 
-def _with_aggregate(summary: SessionSummary, aggregate: dict | None) -> SessionSummary:
-    """Overlay real span/cost/token totals (computed live from `trace_spans`)
-    onto a `SessionSummary` built from `TraceSession`'s own roll-up columns,
-    which are always `None`/`0` — see `TraceStore.aggregate_for_sessions`."""
-    if aggregate is None:
-        return summary.model_copy(update={"span_count": 0})
-    return summary.model_copy(update=aggregate)
-
-
-@router.get("/sessions", response_model=SessionPage)
-async def list_sessions(
-    kind: TraceSessionKind | None = Query(None),
-    user_id: int | None = Query(None),
-    thread_id: str | None = Query(None),
-    limit: int = Query(DEFAULT_SESSION_LIST_LIMIT, ge=1, le=100),
-    offset: int = Query(0, ge=0),
-    session_store: SessionStore = Depends(get_session_store_dep),
-    trace_store: TraceStore = Depends(get_trace_store_dep),
-) -> SessionPage:
-    rows, has_more, total = await session_store.list(
-        kind=kind,
-        user_id=user_id,
-        thread_id=thread_id,
-        limit=limit,
-        offset=offset,
-    )
-    aggregates = await trace_store.aggregate_for_sessions([row.id for row in rows])
-    items = [
-        _with_aggregate(
-            SessionSummary.model_validate(row, from_attributes=True),
-            aggregates.get(row.id),
-        )
-        for row in rows
-    ]
-    return SessionPage(items=items, has_more=has_more, total=total)
-
-
-def _str_or_none(row: dict, key: str) -> str | None:
-    value = row.get(key)
-    return value if value not in (None, "") else None
-
-
-def _span_summary_from_archive_row(row: dict, *, thread_id: str | None) -> SpanSummary:
-    attributes = row.get("attributes")
-    return SpanSummary(
-        id=row["id"],
-        session_id=row["session_id"],
-        thread_id=thread_id,
-        parent_id=_str_or_none(row, "parent_id"),
-        name=row["name"],
-        kind=row["kind"],
-        model_id=_str_or_none(row, "model_id"),
-        provider=_str_or_none(row, "provider"),
-        outcome=_str_or_none(row, "outcome"),
-        input_tokens=int(row["input_tokens"]) if _str_or_none(row, "input_tokens") else None,
-        output_tokens=int(row["output_tokens"]) if _str_or_none(row, "output_tokens") else None,
-        cost_usd=float(row["cost_usd"]) if _str_or_none(row, "cost_usd") else None,
-        ttft_ms=float(row["ttft_ms"]) if _str_or_none(row, "ttft_ms") else None,
-        duration_ms=float(row["duration_ms"]) if _str_or_none(row, "duration_ms") else None,
-        error=_str_or_none(row, "error"),
-        attributes=json.loads(attributes) if attributes else {},
-        started_at=row["started_at"],
-    )
-
-
-def _score_summary_from_archive_row(row: dict) -> ScoreSummary:
-    return ScoreSummary(
-        id=row["id"],
-        session_id=row["session_id"],
-        span_id=_str_or_none(row, "span_id"),
-        name=row["name"],
-        data_type=row["data_type"],
-        value_num=float(row["value_num"]) if _str_or_none(row, "value_num") else None,
-        value_str=_str_or_none(row, "value_str"),
-        comment=_str_or_none(row, "comment"),
-        created_at=row["created_at"],
-    )
-
-
-async def session_detail_for(
-    session: TraceSession, trace_store: TraceStore, object_store: ObjectStore
-) -> SessionDetail:
-    """Builds the full span/score waterfall for an already-looked-up
-    session — shared by `GET /sessions/{id}` and
-    `GET /documents/{id}/ingestion-trace`, which both resolve to a
-    `TraceSession` row through different lookup paths but render it
-    identically."""
-    session_id = session.id
-    base_summary = SessionSummary.model_validate(session, from_attributes=True)
-
-    if session.archived_at is not None:
-        # Its trace_spans/trace_scores partition was already exported+
-        # dropped (ADR 0010) — read the session's rows back out of the
-        # day's Parquet archive in RustFS via DuckDB instead.
-        span_rows = (
-            await query_archived_spans(object_store, session.archive_key, session_id)
-            if session.archive_key
-            else []
-        )
-        score_rows = (
-            await query_archived_scores(object_store, session.archive_key, session_id)
-            if session.archive_key
-            else []
-        )
-        return SessionDetail(
-            **base_summary.model_dump(),
-            spans=[
-                _span_summary_from_archive_row(row, thread_id=session.thread_id)
-                for row in span_rows
-            ],
-            scores=[_score_summary_from_archive_row(row) for row in score_rows],
-        )
-
-    spans = await trace_store.spans_for_session(session_id)
-    scores = await trace_store.scores_for_session(session_id)
-    aggregates = await trace_store.aggregate_for_sessions([session_id])
-    summary = _with_aggregate(base_summary, aggregates.get(session_id))
-    return SessionDetail(
-        **summary.model_dump(),
-        spans=[
-            SpanSummary.model_validate(row, from_attributes=True).model_copy(
-                update={"thread_id": session.thread_id}
-            )
-            for row in spans
-        ],
-        scores=[ScoreSummary.model_validate(row, from_attributes=True) for row in scores],
-    )
-
-
-@router.get("/sessions/{session_id}", response_model=SessionDetail)
-async def get_session_detail(
-    session_id: str,
-    session_store: SessionStore = Depends(get_session_store_dep),
-    trace_store: TraceStore = Depends(get_trace_store_dep),
-    object_store: ObjectStore = Depends(get_object_store),
-) -> SessionDetail:
-    session = await session_store.get(session_id)
-    if session is None:
-        raise _SESSION_NOT_FOUND
-    return await session_detail_for(session, trace_store, object_store)
-
-
-@router.get("/documents/{document_id}/ingestion-trace", response_model=IngestionTraceResponse)
-async def get_document_ingestion_trace(
-    document_id: str,
-    ingestion_job_store: IngestionJobStore = Depends(get_ingestion_job_store_dep),
-    session_store: SessionStore = Depends(get_session_store_dep),
-    trace_store: TraceStore = Depends(get_trace_store_dep),
-    object_store: ObjectStore = Depends(get_object_store),
-) -> IngestionTraceResponse:
-    """The trace for a document's latest (re)ingestion run, resolved via
-    `IngestionJob.trace_session_id` — empty, not 404, for a document never
-    ingested or whose run predates this feature/had tracing disabled."""
-    job = await ingestion_job_store.get_latest_for_document(document_id)
-    if job is None:
-        return IngestionTraceResponse(job=None, session=None)
-    job_response = IngestionJobResponse(
-        id=job.id,
-        document_id=job.document_id,
-        state=job.state,
-        error=job.error,
-        started_at=job.started_at,
-        finished_at=job.finished_at,
-    )
-    if job.trace_session_id is None:
-        return IngestionTraceResponse(job=job_response, session=None)
-    session = await session_store.get(job.trace_session_id)
-    if session is None:
-        return IngestionTraceResponse(job=job_response, session=None)
-    detail = await session_detail_for(session, trace_store, object_store)
-    return IngestionTraceResponse(job=job_response, session=detail)
-
-
 @router.get("/documents/{document_id}/chunks", response_model=ChunkPage)
 async def list_document_chunks(
     document_id: str,
@@ -1114,28 +923,6 @@ async def revoke_document_acl(
     if not any(row.id == acl_id for row in rows):
         raise _ACL_NOT_FOUND
     await document_store.revoke_acl(acl_id)
-
-
-@router.get("/spans", response_model=SpanPage)
-async def list_spans(
-    kind: SpanKind | None = Query(None),
-    limit: int = Query(DEFAULT_SPAN_LIST_LIMIT, ge=1, le=200),
-    offset: int = Query(0, ge=0),
-    trace_store: TraceStore = Depends(get_trace_store_dep),
-) -> SpanPage:
-    """Flat, cross-session observation list — Langfuse's "Tracing" table.
-    One row per span (chat_reply, tool_call, a model attempt, ...), not per
-    trace/session; `SpanSummary.session_id` links a row back to its trace
-    (`GET /admin/sessions/{id}`)."""
-    rows, has_more = await trace_store.list_spans(kind=kind, limit=limit, offset=offset)
-    thread_ids = await trace_store.thread_ids_for_sessions([row.session_id for row in rows])
-    items = [
-        SpanSummary.model_validate(row, from_attributes=True).model_copy(
-            update={"thread_id": thread_ids.get(row.session_id)}
-        )
-        for row in rows
-    ]
-    return SpanPage(items=items, has_more=has_more)
 
 
 CIRCUIT_BREAKER_ALERT_STATE = "open"

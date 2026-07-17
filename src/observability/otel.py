@@ -1,25 +1,33 @@
-"""OpenTelemetry-backed observability seam — the in-app replacement for
-`ai_tutor.langfuse_utils` (ADR 0008, `docs/tracing-in-admin.md`).
+"""OpenTelemetry-backed observability seam (ADR 0008, refocused by ADR 0021).
 
-Instrumentation speaks the vendor-neutral OTel API; the default (and today
-only) exporter is `PostgresSpanProcessor`, which writes finished spans into
-`trace_spans` via the `storages.TraceStore` Protocol (plus a `cost_usd`
-`trace_scores` row derived from any `MODEL_ATTEMPT` span's `cost_usd`
-attribute — `ai_gateway.tracing.OtelTracer` emits that attribute but cannot
-call `score_current_trace` itself without importing this package).
-`score_current_trace` writes every other score directly into `trace_scores`
-— same split as `TraceStore.add_spans`/`add_scores`.
+Instrumentation speaks the vendor-neutral OTel API. There are two sinks, and
+the split between them is the whole design:
 
-Same keyless-is-free contract `langfuse_utils` held: nothing is configured
-unless `OTEL_TRACING_ENABLED` is truthy, so the test suite and local dev run
-fully offline. Every public function is best-effort — a tracing failure must
-never break the call it's observing.
+- **This app's Postgres** gets only what has to be *complete*:
+  `UsageSpanProcessor` distils each `MODEL_ATTEMPT` span into an `llm_usage`
+  row (tokens/cost/latency, the source for `/admin/stats`, `daily_stats` and
+  drift's cost/latency signals) plus a derived `cost_usd` score, and each
+  `EMBEDDING_FAILURE` span into an `embedding_failed` score.
+  `score_current_trace` writes every other score directly into
+  `trace_scores`. Never sampled — a 10% sample of spend is not a number
+  anyone can act on, and drift compares a 7-day window to a 21-day baseline.
+- **Jaeger** (any OTLP collector) gets the full span waterfall, sampled at
+  `OTEL_SAMPLE_RATE` (default 10%). Span trees are a debugging tool, and
+  this keeps them out of the request path and out of this database — see
+  `UsageSpanProcessor`'s docstring for what that cost before.
 
-`observe`/`score_current_trace`/`update_current_span`/
-`update_current_observation`/`trace_callbacks` mirror `langfuse_utils`'
-function shapes so call sites (`tutor_flow.py`, `tools/router.py`,
-`api/service.py`, `evals/runner.py`) change only their import line once
-they're repointed (P4).
+Session correlation is Hatchet's (`HatchetInstrumentor`): work runs as a
+task, so `hatchet.start_step_run` is the trace root and `workflow_run_id`
+the id that resolves in both Jaeger and the Hatchet dashboard. `open_session`
+therefore no longer hand-rolls a parent tree — it records the `TraceSession`
+row the scores/usage hang off, adopting Hatchet's run id when there is one
+and falling back to a generated id for the entry points that aren't tasks
+(`just eval`, `just ingest`).
+
+Same keyless-is-free contract as ever: nothing is configured unless
+`OTEL_TRACING_ENABLED` is truthy, so the test suite and local dev run fully
+offline. Every public function is best-effort — a tracing failure must never
+break the call it's observing.
 """
 
 import asyncio
@@ -27,7 +35,6 @@ import functools
 import inspect
 import logging
 import os
-import random
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
@@ -46,18 +53,24 @@ from ai_gateway.tracing import SPAN_KIND_ATTR
 from pkg.utils import naive_utcnow, redact_pii, uuid7
 from storages.interface import SessionStore, TraceStore
 from storages.postgres.models import (
+    LlmUsage,
     ScoreType,
     SpanKind,
     TraceScore,
     TraceSession,
     TraceSessionKind,
-    TraceSpan,
 )
 
 logger = logging.getLogger(__name__)
 
 _ENV_FLAG = "OTEL_TRACING_ENABLED"
-_SAMPLE_RATE_ENV = "TRACE_SAMPLE_RATE"
+_SAMPLE_RATE_ENV = "OTEL_SAMPLE_RATE"
+# Traces are for debugging, and a chat turn's tree is large; 10% is enough to
+# characterise behaviour without paying to store every one. Deliberately
+# *not* applied to llm_usage/trace_scores (ADR 0021).
+_DEFAULT_OTEL_SAMPLE_RATE = 0.1
+# Stamped onto every span inside a step-run by HatchetInstrumentor.
+_HATCHET_RUN_ID_ATTR = "hatchet.workflow_run_id"
 _OTLP_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _TRACER_NAME = "ai_tutor"
 _SESSION_ATTR = "ai_tutor.session_id"
@@ -87,22 +100,59 @@ def tracing_enabled() -> bool:
     return _enabled()
 
 
-def _sample_rate() -> float:
-    """Fraction of sessions to capture, in `[0.0, 1.0]`. Unset or unparsable
-    defaults to `1.0` (capture everything) — same fail-open stance as every
-    other best-effort function in this module."""
+def _otel_sample_rate() -> float:
+    """Fraction of *traces* to export to Jaeger, in `[0.0, 1.0]`. Unset or
+    unparsable defaults to `_DEFAULT_OTEL_SAMPLE_RATE` — same fail-open
+    stance as every other best-effort function in this module.
+
+    Applies to the OTLP export only. `llm_usage`/`trace_scores` are written
+    for every session regardless: this knob trades away debugging detail,
+    never billing or quality data (ADR 0021)."""
     raw = os.environ.get(_SAMPLE_RATE_ENV)
     if raw is None:
-        return 1.0
+        return _DEFAULT_OTEL_SAMPLE_RATE
     try:
         rate = float(raw)
     except ValueError:
-        return 1.0
+        return _DEFAULT_OTEL_SAMPLE_RATE
     return min(max(rate, 0.0), 1.0)
 
 
-def _should_sample() -> bool:
-    return random.random() < _sample_rate()
+def _instrument_hatchet(provider: TracerProvider) -> None:
+    """Hand trace scaffolding to Hatchet (ADR 0021): its instrumentor emits
+    the task-lifecycle spans (`hatchet.start_step_run`, `hatchet.run_workflow`)
+    that become the trace root, propagates W3C context from producer to
+    consumer, and stamps `hatchet.*` attributes onto every child span — so a
+    turn's `@observe` spans and `model_attempt` nest under the task
+    automatically instead of this module hand-rolling a parent tree.
+
+    Passes `orchestrator`'s own `ClientConfig` (the instrumentor otherwise
+    builds one from scratch, which needs a token) and hooks the same client
+    the tasks use. `enable_hatchet_otel_collector=False`: our own provider,
+    exporting to the Jaeger this repo already runs (`just up-obs`), not
+    Hatchet's collector. This is the one place `observability` reaches into
+    the orchestrator — a deliberate, narrow exception, the mirror of
+    `ai_gateway.gateway` importing `storages` for its cache.
+
+    Skipped without a real token: no token means no engine, no worker, and
+    so no task spans to instrument — so this would only ever fail. Best-effort
+    regardless: if the instrumentor can't attach, usage/scores still record
+    and Jaeger just loses the task-boundary spans."""
+    from orchestrator import has_real_token
+    from orchestrator.client import hatchet
+
+    if not has_real_token():
+        return
+    try:
+        from hatchet_sdk.opentelemetry.instrumentor import HatchetInstrumentor
+
+        HatchetInstrumentor(
+            tracer_provider=provider,
+            config=hatchet.config,
+            enable_hatchet_otel_collector=False,
+        ).instrument()
+    except Exception:  # noqa: BLE001 — tracing must never break the app
+        logger.exception("failed to instrument hatchet; task-boundary spans unavailable")
 
 
 def configure(
@@ -146,30 +196,84 @@ def configure(
     _trace_store_factory = trace_store_factory
     _session_store_factory = session_store_factory
 
+    # Provider sampler is ALWAYS_ON (the default) on purpose: the sampler
+    # decides whether a span is *recorded at all*, and a non-recording span
+    # never fires `on_end` — so sampling here would silently drop that
+    # fraction of `llm_usage`/`trace_scores` too, exactly the billing/quality
+    # data ADR 0021 says must be complete. Sampling is instead applied only to
+    # the OTLP/Jaeger export (`_add_otlp_span_processor`), so every span still
+    # reaches `UsageSpanProcessor` while only a fraction ships to Jaeger.
     provider = TracerProvider(resource=Resource.create({"service.name": _TRACER_NAME}))
-    provider.add_span_processor(PostgresSpanProcessor(trace_store_factory))
+    provider.add_span_processor(UsageSpanProcessor(trace_store_factory))
     _add_otlp_span_processor(provider)
     _provider = provider
     trace.set_tracer_provider(provider)
+    _instrument_hatchet(provider)
 
 
 def _add_otlp_span_processor(provider: TracerProvider) -> None:
-    """Additionally export every span to an OTLP collector (e.g. Jaeger,
-    `local/docker-compose.yml`'s `jaeger` service) when
-    `OTEL_EXPORTER_OTLP_ENDPOINT` is set — purely additive to
-    `PostgresSpanProcessor`, which stays the source of truth for `/admin`'s
-    session/span browsing, `cost_usd` scoring, and the ADR 0010 archiver;
-    this gives an operator a standard trace-visualization UI (Jaeger's
-    waterfall/search) alongside that, with zero change to what `/admin`
-    reads. No-op — same keyless-is-free contract as `_ENV_FLAG` above — if
-    unset, so tests and local dev never try to reach a collector."""
+    """Export spans to an OTLP collector (Jaeger, `local/docker-compose.yml`'s
+    `jaeger` service) when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Since ADR
+    0021 this is the *only* place a full span waterfall exists — `/admin` no
+    longer has one to read. No-op — same keyless-is-free contract as
+    `_ENV_FLAG` above — if unset, so tests and local dev never try to reach a
+    collector; the `llm_usage`/`trace_scores` writes are unaffected either
+    way."""
     endpoint = os.environ.get(_OTLP_ENDPOINT_ENV)
     if not endpoint:
         return
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
+    provider.add_span_processor(
+        _TraceSampledProcessor(
+            BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)),
+            rate=_otel_sample_rate(),
+        )
+    )
+
+
+# 2^64 — `trace_id`'s low 64 bits, the space the ratio decision is drawn from
+# (mirrors OTel's own `TraceIdRatioBased`). A trace exports iff those bits
+# fall under `rate * 2^64`.
+_TRACE_ID_SPACE = 1 << 64
+
+
+class _TraceSampledProcessor(_SpanProcessor):
+    """Forwards a fraction of *traces* to the wrapped exporter, decided
+    deterministically from `trace_id` so a whole trace is exported or dropped
+    together — never half a waterfall in Jaeger (ADR 0021).
+
+    This sits at the export edge rather than on the provider's sampler on
+    purpose: the sampler gates whether a span is recorded at all, which would
+    also drop `llm_usage`/`trace_scores`. Here every span is still recorded
+    and handed to `UsageSpanProcessor`; only the copy bound for Jaeger is
+    thinned. The trace-id-hash decision matches what a provider-level
+    `TraceIdRatioBased` would have chosen, so a Hatchet task and its whole
+    subtree (sharing one trace_id via context propagation) agree."""
+
+    def __init__(self, inner: _SpanProcessor, *, rate: float) -> None:
+        self._inner = inner
+        self._bound = int(rate * _TRACE_ID_SPACE)
+
+    def _keep(self, span: ReadableSpan) -> bool:
+        ctx = span.context
+        if ctx is None:
+            return False
+        return (ctx.trace_id & (_TRACE_ID_SPACE - 1)) < self._bound
+
+    def on_start(self, span: Span, parent_context: object | None = None) -> None:
+        return None
+
+    def on_end(self, span: ReadableSpan) -> None:
+        if self._keep(span):
+            self._inner.on_end(span)
+
+    def shutdown(self) -> None:
+        self._inner.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self._inner.force_flush(timeout_millis)
 
 
 def _ensure_configured() -> TracerProvider | None:
@@ -205,22 +309,34 @@ def _run_best_effort(coro: Awaitable[None]) -> None:
     loop.create_task(_safe())
 
 
-class PostgresSpanProcessor(_SpanProcessor):
-    """Writes each finished span into `trace_spans` via `TraceStore`, plus a
-    derived `cost_usd` `TraceScore` for `MODEL_ATTEMPT` spans (the exporter
-    equivalent of what `LangfuseCostTracer` used to score directly —
-    `ai_gateway.tracing.OtelTracer` cannot call `score_current_trace` itself
-    without importing this package). A span attributes to whichever session id
-    is live: either stamped on it directly (`observe()`-created spans) or,
-    for spans `ai_gateway`'s `OtelTracer` creates with no knowledge of this
-    module, read from `_current_session_id` at `on_end` time — safe because
-    `on_end` fires synchronously in the same coroutine/task context that
-    `span.end()` was called from, and Python's `contextvars` propagate
-    through nested `await`s within one task. A span with no session either
-    way (nothing opened one in this call's context) is dropped rather than
-    written with a null FK — `TraceSpan.session_id` is required, and until
-    `api.service` opens a root session per request (P4.2), no
-    caller sets it."""
+class UsageSpanProcessor(_SpanProcessor):
+    """Distils each finished span into the two things this database still
+    keeps (ADR 0021): an `llm_usage` row per `MODEL_ATTEMPT`, and the derived
+    scores `ai_gateway` can't write itself (`cost_usd`, `embedding_failed` —
+    `ai_gateway.tracing.OtelTracer` sets the attributes but must not import
+    this package).
+
+    **Every other span kind is ignored here** and exists only in Jaeger. That
+    is the point of this class replacing `PostgresSpanProcessor`: the old one
+    wrote one INSERT+commit *per span* — every tool call, every `@observe`d
+    flow method — on the hot path of every chat turn, and ADR 0010 then built
+    daily partitioning plus Parquet-to-RustFS archival plus DuckDB read-back
+    purely to contain the growth that caused. Span waterfalls are a debugging
+    tool; Jaeger is a better one, and it isn't in the request path.
+
+    What's kept is what has to be *complete* rather than merely
+    representative: tokens/cost (billing, `daily_stats`, drift's
+    cost-per-attempt) and quality scores (drift, experiment results). Those
+    are written whatever the trace sample rate — only the OTLP export to
+    Jaeger samples (`_sampler`).
+
+    A span attributes to whichever session id is live: stamped on it directly
+    (`observe()`-created spans) or read from `_current_session_id` at
+    `on_end` time for spans `ai_gateway` creates with no knowledge of this
+    module — safe because `on_end` fires synchronously in the same
+    coroutine/task context `span.end()` was called from, and `contextvars`
+    propagate through nested `await`s within one task. A span with no session
+    either way is dropped rather than written with a null FK."""
 
     def __init__(self, trace_store_factory: TraceStoreFactory):
         self._trace_store_factory = trace_store_factory
@@ -233,14 +349,25 @@ class PostgresSpanProcessor(_SpanProcessor):
         session_id = attrs.get(_SESSION_ATTR) or _current_session_id.get()
         if not session_id:
             return
-        row = _span_to_row(span, session_id, attrs)
+        kind = _span_kind(attrs)
+        if kind not in (SpanKind.MODEL_ATTEMPT, SpanKind.EMBEDDING_FAILURE):
+            return
+        span_id = f"{span.context.span_id:016x}" if span.context else uuid7()
+        usage = (
+            _usage_row(span, span_id, session_id, attrs) if kind is SpanKind.MODEL_ATTEMPT else None
+        )
         # A span is one kind or the other, never both, so the first match wins.
-        score = _cost_score(row, attrs) or _embedding_failed_score(row, attrs)
-        _run_best_effort(self._write(row, score))
+        score = _cost_score(span_id, session_id, attrs, kind) or _embedding_failed_score(
+            span_id, session_id, attrs, kind
+        )
+        _run_best_effort(self._write(usage, score))
 
-    async def _write(self, row: TraceSpan, score: TraceScore | None) -> None:
+    async def _write(self, usage: LlmUsage | None, score: TraceScore | None) -> None:
+        if usage is None and score is None:
+            return
         async with self._trace_store_factory() as store:
-            await store.add_spans([row])
+            if usage is not None:
+                await store.add_usage([usage])
             if score is not None:
                 await store.add_scores([score])
 
@@ -251,53 +378,14 @@ class PostgresSpanProcessor(_SpanProcessor):
         return True
 
 
-def _cost_score(row: TraceSpan, attrs: dict) -> TraceScore | None:
-    if row.kind != SpanKind.MODEL_ATTEMPT:
-        return None
-    cost = attrs.get("cost_usd")
-    if cost is None:
-        return None
-    return TraceScore(
-        id=uuid7(),
-        session_id=row.session_id,
-        span_id=row.id,
-        name=COST_SCORE,
-        data_type=ScoreType.NUMERIC,
-        value_num=float(cost),
-        comment=row.model_id,
-    )
+def _span_kind(attrs: dict) -> SpanKind:
+    try:
+        return SpanKind(attrs.get(SPAN_KIND_ATTR, SpanKind.FLOW_METHOD.value))
+    except ValueError:
+        return SpanKind.FLOW_METHOD
 
 
-def _embedding_failed_score(row: TraceSpan, attrs: dict) -> TraceScore | None:
-    """Turn an `EMBEDDING_FAILURE` span (emitted by `ai_gateway.embeddings`)
-    into a score, the same exporter-side derivation `_cost_score` does — and for
-    the same reason: `ai_gateway` can't call `score_current_trace` itself.
-
-    Worth scoring rather than leaving as just a span: `embed_text` swallows the
-    error and its callers degrade to an empty retrieval channel, so without a
-    score a broken embedder is indistinguishable from a query that legitimately
-    matched nothing. CATEGORICAL on the model id so a dashboard can slice by
-    which model is failing."""
-    if row.kind != SpanKind.EMBEDDING_FAILURE:
-        return None
-    return TraceScore(
-        id=uuid7(),
-        session_id=row.session_id,
-        span_id=row.id,
-        name=EMBEDDING_FAILED_SCORE,
-        data_type=ScoreType.CATEGORICAL,
-        value_str=row.model_id,
-        # The emitter reports the cause as an attribute (already PII-redacted),
-        # not as span status — `_span_to_row` only fills `row.error` from status.
-        comment=attrs.get("error"),
-    )
-
-
-def _span_to_row(span: ReadableSpan, session_id: str, attrs: dict) -> TraceSpan:
-    error = None
-    if span.status.status_code == StatusCode.ERROR and span.status.description:
-        error = redact_pii(span.status.description)[0]
-
+def _usage_row(span: ReadableSpan, span_id: str, session_id: str, attrs: dict) -> LlmUsage:
     duration_ms = None
     if span.start_time and span.end_time:
         duration_ms = (span.end_time - span.start_time) / 1_000_000
@@ -307,21 +395,9 @@ def _span_to_row(span: ReadableSpan, session_id: str, attrs: dict) -> TraceSpan:
         if span.start_time
         else None
     )
-
-    kind_value = attrs.get(SPAN_KIND_ATTR, SpanKind.FLOW_METHOD.value)
-    try:
-        kind = SpanKind(kind_value)
-    except ValueError:
-        kind = SpanKind.FLOW_METHOD
-
-    span_id = f"{span.context.span_id:016x}" if span.context else uuid7()
-
-    return TraceSpan(
+    return LlmUsage(
         id=span_id,
         session_id=session_id,
-        parent_id=f"{span.parent.span_id:016x}" if span.parent else None,
-        name=span.name,
-        kind=kind,
         model_id=attrs.get("model_id"),
         provider=attrs.get("provider"),
         outcome=attrs.get("outcome"),
@@ -330,23 +406,80 @@ def _span_to_row(span: ReadableSpan, session_id: str, attrs: dict) -> TraceSpan:
         cost_usd=attrs.get("cost_usd"),
         ttft_ms=attrs.get("ttft_ms"),
         duration_ms=duration_ms,
-        error=error,
-        attributes={k: v for k, v in attrs.items() if k not in _RESERVED_ATTRS},
         **({"started_at": started_at} if started_at else {}),
+    )
+
+
+def _cost_score(span_id: str, session_id: str, attrs: dict, kind: SpanKind) -> TraceScore | None:
+    if kind is not SpanKind.MODEL_ATTEMPT:
+        return None
+    cost = attrs.get("cost_usd")
+    if cost is None:
+        return None
+    return TraceScore(
+        id=uuid7(),
+        session_id=session_id,
+        span_id=span_id,
+        name=COST_SCORE,
+        data_type=ScoreType.NUMERIC,
+        value_num=float(cost),
+        comment=attrs.get("model_id"),
+    )
+
+
+def _embedding_failed_score(
+    span_id: str, session_id: str, attrs: dict, kind: SpanKind
+) -> TraceScore | None:
+    """Turn an `EMBEDDING_FAILURE` span (emitted by `ai_gateway.embeddings`)
+    into a score, the same exporter-side derivation `_cost_score` does — and for
+    the same reason: `ai_gateway` can't call `score_current_trace` itself.
+
+    Worth scoring rather than leaving as just a span: `embed_text` swallows the
+    error and its callers degrade to an empty retrieval channel, so without a
+    score a broken embedder is indistinguishable from a query that legitimately
+    matched nothing. CATEGORICAL on the model id so a dashboard can slice by
+    which model is failing."""
+    if kind is not SpanKind.EMBEDDING_FAILURE:
+        return None
+    return TraceScore(
+        id=uuid7(),
+        session_id=session_id,
+        span_id=span_id,
+        name=EMBEDDING_FAILED_SCORE,
+        data_type=ScoreType.CATEGORICAL,
+        value_str=attrs.get("model_id"),
+        # The emitter reports the cause as an attribute (already PII-redacted).
+        comment=attrs.get("error"),
     )
 
 
 def set_current_session(session_id: str | None) -> object:
     """Bind `session_id` onto the current context so spans started within it
     (and `score_current_trace` calls) attribute to that session. Returns the
-    `contextvars.Token` for `reset_current_session`. Used by
-    `api.service` to open a root session per graph invocation (P4.2)
-    and directly by tests."""
+    `contextvars.Token` for `reset_current_session`."""
     return _current_session_id.set(session_id)
 
 
 def reset_current_session(token: object) -> None:
     _current_session_id.reset(token)  # type: ignore[arg-type]
+
+
+def _hatchet_run_id() -> str | None:
+    """The id of the Hatchet task this code is running inside, if any.
+
+    `HatchetInstrumentor`'s span processor stamps `hatchet.*` onto every span
+    created within a step-run context (ADR 0021), so reading it off the
+    current span is how a session adopts the run id without `observability`
+    importing `orchestrator`. Returns `None` for the entry points that aren't
+    tasks — `just eval`, `just ingest` — which is why the caller still needs
+    a generated-id fallback."""
+    span = trace.get_current_span()
+    context = span.get_span_context() if span else None
+    if not context or not context.is_valid:
+        return None
+    attributes = getattr(span, "attributes", None) or {}
+    run_id = attributes.get(_HATCHET_RUN_ID_ATTR)
+    return str(run_id) if run_id else None
 
 
 @asynccontextmanager
@@ -358,39 +491,36 @@ async def open_session(
     request_id: str | None = None,
     eval_run_id: str | None = None,
 ) -> AsyncIterator[str | None]:
-    """Open a root `trace_sessions` row for one logical interaction (a
-    chat/hint/solution graph invocation — `api.service`; or one eval case run
-    — `evals.runner._score_case`, `kind=EVAL`, `user_id=None`,
-    `eval_run_id` set when the case ran as part of an admin-triggered
-    `EvalRun`) and bind it as the current session for the `async with` block,
-    so every span/
-    score produced inside — by `observe()`, by `ai_gateway`'s `OtelTracer`,
-    by `score_current_trace` — attributes to it. Yields `None` (a no-op)
-    when tracing isn't configured or opening/closing the session fails —
-    best-effort, same as every other function here: a tracing outage must
-    never block the request it's wrapping. Roll-up aggregates
-    (`total_cost_usd`/`total_tokens`/`span_count`) are left `None`/`0` on
-    close deliberately, not just left over from an earlier cut: spans/scores
-    are written by fire-and-forget background tasks that may still be in
-    flight when the session closes, so a `finish()`-time count is never
-    reliable. `/admin` doesn't read these columns — `GET /admin/sessions*`
-    computes the same aggregates live from `trace_spans`
-    (`TraceStore.aggregate_for_sessions`, a `SUM`/`COUNT ... GROUP BY
-    session_id` query) at read time instead, once every write has long since
-    landed.
+    """Open a root `trace_sessions` row for one logical interaction (a chat
+    turn — `api.chat_task`; or one eval case run — `evals.runner._score_case`,
+    `kind=EVAL`, `user_id=None`, `eval_run_id` set when the case ran as part
+    of an admin-triggered `EvalRun`) and bind it as the current session for
+    the `async with` block, so every usage row/score produced inside — by
+    `ai_gateway`'s `OtelTracer`, by `score_current_trace` — attributes to it.
 
-    Sampled per-session, not per-span: `TRACE_SAMPLE_RATE` (`[0.0, 1.0]`,
-    default `1.0`) is drawn once here, before the session row exists. An
-    unsampled call yields `None` — the same no-op path as tracing being
-    disabled entirely — so no `trace_sessions` row is created and no span/
-    score produced inside the block attributes anywhere (nothing sets
-    `_current_session_id`, and `PostgresSpanProcessor.on_end` drops any span
-    with no session bound). Deciding once here, rather than per-span via an
-    OTel `Sampler`, matters because spans in this app attribute to a session
-    through `_current_session_id` — a contextvar — not through OTel's
-    trace/parent mechanism, so a `Sampler` keyed on `trace_id` could sample
-    some spans of a session in and others out, leaving a session with gaps.
-    This way a session is always all-or-nothing."""
+    The session id is Hatchet's `workflow_run_id` when the caller is running
+    inside a task, so one id resolves in Jaeger *and* the Hatchet dashboard
+    *and* this database; otherwise a generated `uuid7()` (ADR 0021).
+
+    Yields `None` (a no-op) when tracing isn't configured or opening/closing
+    the session fails — best-effort, same as every other function here: a
+    tracing outage must never block the request it's wrapping. Roll-up
+    aggregates (`total_cost_usd`/`total_tokens`/`span_count`) are left
+    `None`/`0` on close deliberately: usage rows are written by
+    fire-and-forget background tasks that may still be in flight when the
+    session closes, so a `finish()`-time count is never reliable. `/admin`
+    computes the same aggregates live from `llm_usage`
+    (`TraceStore.aggregate_for_sessions`) at read time instead, once every
+    write has long since landed.
+
+    **Not sampled.** It used to be, per-session, because a span attributed to
+    its session through a contextvar rather than OTel's parent tree, so an
+    OTel `Sampler` could have left a session with gaps. Both halves of that
+    changed (ADR 0021): Hatchet's instrumentation gives a real parent tree, so
+    a `ParentBased` sampler on the OTLP exporter is coherent by construction;
+    and what lands here now is billing and quality data, which has to be
+    complete to be worth anything. Sampling applies to the Jaeger export only
+    (`_otel_sample_rate`)."""
     if not _enabled():
         yield None
         return
@@ -399,15 +529,13 @@ async def open_session(
     if factory is None:
         yield None
         return
-    if not _should_sample():
-        yield None
-        return
 
     session_id: str | None = None
     try:
         async with factory() as store:
             row = await store.create(
                 TraceSession(
+                    **({"id": run_id} if (run_id := _hatchet_run_id()) else {}),
                     kind=kind,
                     user_id=user_id,
                     thread_id=thread_id,

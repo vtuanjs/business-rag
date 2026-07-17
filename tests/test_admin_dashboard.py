@@ -1,6 +1,6 @@
 """API tests for the `/admin` dashboard surface (`api.admin.get_dashboard_stats`):
 the admin gate, the `range` window (1d/7d/30d), and the union of pre-computed
-`daily_stats` historical rows with today's live `trace_spans`/`trace_sessions`/
+`daily_stats` historical rows with today's live `llm_usage`/`trace_sessions`/
 `chat_thread_owners` aggregation. Rows are seeded directly through the shared
 in-memory session, same pattern as `test_admin_traces.py`."""
 
@@ -10,7 +10,7 @@ import pytest
 
 from pkg.utils import naive_utcnow
 from storages import TraceSessionKind
-from tests.factories import make_daily_stat, make_trace_session, make_trace_span
+from tests.factories import make_daily_stat, make_llm_usage, make_trace_session
 
 TODAY = naive_utcnow().date()
 
@@ -31,9 +31,9 @@ async def _seed_session(session_factory, **overrides) -> str:
         return row.id
 
 
-async def _seed_span(session_factory, *, session_id: str, **overrides) -> str:
+async def _seed_usage(session_factory, *, session_id: str, **overrides) -> str:
     async with session_factory() as session:
-        row = make_trace_span(session_id=session_id, **overrides)
+        row = make_llm_usage(session_id=session_id, **overrides)
         session.add(row)
         await session.commit()
         return row.id
@@ -95,11 +95,9 @@ async def test_dashboard_stats_unions_historical_daily_stats_with_live_today(
     )
 
     session_id = await _seed_session(db_session_factory, kind=TraceSessionKind.CHAT)
-    await _seed_span(
+    await _seed_usage(
         db_session_factory,
         session_id=session_id,
-        name="model_attempt",
-        kind="MODEL_ATTEMPT",
         model_id="openrouter:openai/gpt-4o",
         provider="openrouter",
         outcome="success",
@@ -132,7 +130,7 @@ async def test_dashboard_stats_unions_historical_daily_stats_with_live_today(
     assert model["output_tokens"] == 55
     assert model["cost_usd"] == pytest.approx(0.012)
     # The seeded historical `daily_stats` row predates success_calls/error_calls
-    # and carries neither key — only today's live span (outcome="success")
+    # and carries neither key — only today's live usage row (outcome="success")
     # contributes to the merged total.
     assert model["success_calls"] == 1
     assert model["error_calls"] == 0

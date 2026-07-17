@@ -42,6 +42,7 @@ from storages.postgres.models import (
     FineTuneJob,
     FineTuneJobStatus,
     IngestionJob,
+    LlmUsage,
     JobCheckpoint,
     EvalCaseResult,
     EvalCaseRow,
@@ -56,7 +57,6 @@ from storages.postgres.models import (
     RetrievalEvalRun,
     RetrievalEvalSuite,
     SemanticCacheEntry,
-    SpanKind,
     SuiteCaseStatuses,
     SyncedCriterion,
     SyncedPrompt,
@@ -64,7 +64,6 @@ from storages.postgres.models import (
     TraceScore,
     TraceSession,
     TraceSessionKind,
-    TraceSpan,
     UploadedFile,
     User,
 )
@@ -1887,26 +1886,6 @@ class PostgresSessionStore:
     async def get(self, session_id: str) -> TraceSession | None:
         return await self._session.get(TraceSession, session_id)
 
-    async def stamp_archived(
-        self,
-        *,
-        started_after: datetime,
-        started_before: datetime,
-        archive_key: str,
-        archived_at: datetime,
-    ) -> int:
-        stmt = (
-            sa.update(TraceSession)
-            .where(
-                TraceSession.started_at >= started_after,
-                TraceSession.started_at < started_before,
-            )
-            .values(archived_at=archived_at, archive_key=archive_key)
-        )
-        result = await self._session.exec(stmt)
-        await self._session.commit()
-        return result.rowcount
-
     async def count_created_between(
         self, *, started_after: datetime, started_before: datetime
     ) -> int:
@@ -1968,16 +1947,16 @@ class PostgresJobCheckpointStore:
 
 
 class PostgresTraceStore:
-    """`trace_spans`/`trace_scores` persistence — see
+    """`llm_usage`/`trace_scores` persistence — see
     `storages.interface.TraceStore`."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def add_spans(self, spans: Sequence[TraceSpan]) -> None:
-        if not spans:
+    async def add_usage(self, rows: Sequence[LlmUsage]) -> None:
+        if not rows:
             return
-        self._session.add_all(list(spans))
+        self._session.add_all(list(rows))
         await self._session.commit()
 
     async def add_scores(self, scores: Sequence[TraceScore]) -> None:
@@ -1985,14 +1964,6 @@ class PostgresTraceStore:
             return
         self._session.add_all(list(scores))
         await self._session.commit()
-
-    async def spans_for_session(self, session_id: str) -> Sequence[TraceSpan]:
-        result = await self._session.exec(
-            select(TraceSpan)
-            .where(TraceSpan.session_id == session_id)
-            .order_by(TraceSpan.started_at)
-        )
-        return list(result.all())
 
     async def scores_for_session(self, session_id: str) -> Sequence[TraceScore]:
         result = await self._session.exec(
@@ -2002,51 +1973,23 @@ class PostgresTraceStore:
         )
         return list(result.all())
 
-    async def list_spans(
-        self,
-        *,
-        kind: SpanKind | None = None,
-        limit: int,
-        offset: int,
-    ) -> tuple[Sequence[TraceSpan], bool]:
-        # Newest first; fetch one extra to answer `has_more` without a
-        # COUNT(*), same pattern as `PostgresSessionStore.list`. Flat across
-        # every session — the Langfuse "Tracing" table is an observation
-        # list, not a trace list.
-        stmt = select(TraceSpan)
-        if kind is not None:
-            stmt = stmt.where(TraceSpan.kind == kind)
-        result = await self._session.exec(
-            stmt.order_by(sa.desc(TraceSpan.started_at)).limit(limit + 1).offset(offset)
-        )
-        rows = result.all()
-        return rows[:limit], len(rows) > limit
-
-    async def thread_ids_for_sessions(self, session_ids: Sequence[str]) -> dict[str, str | None]:
-        if not session_ids:
-            return {}
-        result = await self._session.exec(
-            select(TraceSession.id, TraceSession.thread_id).where(TraceSession.id.in_(session_ids))
-        )
-        return dict(result.all())
-
     async def aggregate_for_sessions(self, session_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
         if not session_ids:
             return {}
-        tokens_expr = sa.func.coalesce(TraceSpan.input_tokens, 0) + sa.func.coalesce(
-            TraceSpan.output_tokens, 0
+        tokens_expr = sa.func.coalesce(LlmUsage.input_tokens, 0) + sa.func.coalesce(
+            LlmUsage.output_tokens, 0
         )
         result = await self._session.exec(
             select(
-                TraceSpan.session_id,
-                sa.func.count(TraceSpan.id),
-                sa.func.sum(TraceSpan.cost_usd),
+                LlmUsage.session_id,
+                sa.func.count(LlmUsage.id),
+                sa.func.sum(LlmUsage.cost_usd),
                 sa.func.sum(
                     sa.case(
                         (
                             sa.or_(
-                                TraceSpan.input_tokens.is_not(None),
-                                TraceSpan.output_tokens.is_not(None),
+                                LlmUsage.input_tokens.is_not(None),
+                                LlmUsage.output_tokens.is_not(None),
                             ),
                             tokens_expr,
                         ),
@@ -2054,16 +1997,16 @@ class PostgresTraceStore:
                     )
                 ),
             )
-            .where(TraceSpan.session_id.in_(session_ids))
-            .group_by(TraceSpan.session_id)
+            .where(LlmUsage.session_id.in_(session_ids))
+            .group_by(LlmUsage.session_id)
         )
         return {
             session_id: {
-                "span_count": span_count,
+                "call_count": call_count,
                 "total_cost_usd": total_cost,
                 "total_tokens": total_tokens,
             }
-            for session_id, span_count, total_cost, total_tokens in result.all()
+            for session_id, call_count, total_cost, total_tokens in result.all()
         }
 
     async def session_ids_for_score(
@@ -2126,10 +2069,9 @@ class PostgresTraceStore:
         # store keeps the percentile out of the query. Volumes here are one
         # window of model-attempt spans, well within a single fetch.
         result = await self._session.exec(
-            select(TraceSpan.duration_ms, TraceSpan.outcome).where(
-                TraceSpan.started_at >= started_after,
-                TraceSpan.started_at < started_before,
-                TraceSpan.kind == SpanKind.MODEL_ATTEMPT,
+            select(LlmUsage.duration_ms, LlmUsage.outcome).where(
+                LlmUsage.started_at >= started_after,
+                LlmUsage.started_at < started_before,
             )
         )
         return self._latency_stats(result.all())
@@ -2155,9 +2097,8 @@ class PostgresTraceStore:
         if not session_ids:
             return {"count": 0, "error_rate": 0.0, "avg_duration_ms": 0.0, "p95_duration_ms": 0.0}
         result = await self._session.exec(
-            select(TraceSpan.duration_ms, TraceSpan.outcome).where(
-                TraceSpan.session_id.in_(session_ids),
-                TraceSpan.kind == SpanKind.MODEL_ATTEMPT,
+            select(LlmUsage.duration_ms, LlmUsage.outcome).where(
+                LlmUsage.session_id.in_(session_ids),
             )
         )
         return self._latency_stats(result.all())
@@ -2166,19 +2107,19 @@ class PostgresTraceStore:
         self, *, started_after: datetime, started_before: datetime
     ) -> dict[str, Any]:
         base = select(
-            TraceSpan.model_id,
-            TraceSpan.provider,
-            sa.func.coalesce(sa.func.sum(TraceSpan.input_tokens), 0),
-            sa.func.coalesce(sa.func.sum(TraceSpan.output_tokens), 0),
-            sa.func.coalesce(sa.func.sum(TraceSpan.cost_usd), 0.0),
-            sa.func.coalesce(sa.func.sum(sa.case((TraceSpan.outcome == "success", 1), else_=0)), 0),
-            sa.func.coalesce(sa.func.sum(sa.case((TraceSpan.outcome != "success", 1), else_=0)), 0),
+            LlmUsage.model_id,
+            LlmUsage.provider,
+            sa.func.coalesce(sa.func.sum(LlmUsage.input_tokens), 0),
+            sa.func.coalesce(sa.func.sum(LlmUsage.output_tokens), 0),
+            sa.func.coalesce(sa.func.sum(LlmUsage.cost_usd), 0.0),
+            sa.func.coalesce(sa.func.sum(sa.case((LlmUsage.outcome == "success", 1), else_=0)), 0),
+            sa.func.coalesce(sa.func.sum(sa.case((LlmUsage.outcome != "success", 1), else_=0)), 0),
         ).where(
-            TraceSpan.started_at >= started_after,
-            TraceSpan.started_at < started_before,
-            TraceSpan.model_id.is_not(None),
+            LlmUsage.started_at >= started_after,
+            LlmUsage.started_at < started_before,
+            LlmUsage.model_id.is_not(None),
         )
-        result = await self._session.exec(base.group_by(TraceSpan.model_id, TraceSpan.provider))
+        result = await self._session.exec(base.group_by(LlmUsage.model_id, LlmUsage.provider))
         rows = result.all()
 
         models = [

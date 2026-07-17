@@ -1,7 +1,20 @@
-"""Tests for `observability.otel` — the OTel-backed observability
-seam (ADR 0008). No real Postgres/network: spans/scores are written through
-`PostgresTraceStore` on the in-memory SQLite fixture, same as
-`test_trace_store.py`."""
+"""Tests for `observability.otel` — the OTel observability seam (ADR 0008,
+refocused by ADR 0021).
+
+Two sinks, tested against two fixtures:
+
+- **This app's Postgres** keeps only what has to be complete — `llm_usage`
+  (one row per model attempt) and `trace_scores`. Written through
+  `PostgresTraceStore` on the in-memory SQLite fixture, same as
+  `test_trace_store.py`. `@observe` business spans and the full waterfall are
+  *not* here any more.
+- **Jaeger** (OTLP) gets the full span tree. `in_memory_spans` installs an
+  `InMemorySpanExporter` alongside the real processors so the span
+  names/kinds/attributes/parent-linkage that used to be asserted against
+  Postgres can still be asserted — against the sink they actually go to now.
+
+No real Postgres/network in either case.
+"""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -10,6 +23,8 @@ import opentelemetry.trace as otel_trace_api
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool as lc_tool
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.util._once import Once
 
 from agents.context import RagContext
@@ -19,7 +34,6 @@ from evals.runner import EvalCase, run_golden_set
 from observability import otel
 from storages.postgres.models import SpanKind, TraceSession, TraceSessionKind
 from storages.postgres.store import PostgresSessionStore, PostgresTraceStore
-from tools import TOOL_REGISTRY
 
 
 @lc_tool("query_business_data")
@@ -66,7 +80,7 @@ class ScriptedGateway:
 
 
 async def _drain_background_writes(before: set):
-    """`otel._run_best_effort` schedules span/score writes as fire-and-forget
+    """`otel._run_best_effort` schedules usage/score writes as fire-and-forget
     tasks (`on_end` can't be awaited) — this awaits whatever new tasks
     appeared since `before` (a snapshot of `asyncio.all_tasks()`), so a test
     can deterministically wait for them to land instead of racing a fixed
@@ -77,22 +91,18 @@ async def _drain_background_writes(before: set):
 
 
 def _reset_global_tracer_provider() -> None:
-    """`otel.configure()` now registers its provider as OTel's process-global
-    one (`trace.set_tracer_provider`) so `ai_gateway.tracing.OtelTracer`'s
-    default `get_tracer()` can find it — but the OTel SDK only honors the
-    *first* `set_tracer_provider` call per process (later calls just log a
-    warning and no-op). Reset the SDK's own globals between tests too, or
-    only the first test to call `configure()` would ever actually register,
-    and every later test's spans would silently bind to that first test's
-    (by-then-closed) store."""
+    """`otel.configure()` registers its provider as OTel's process-global one
+    (`trace.set_tracer_provider`) so `ai_gateway.tracing.OtelTracer`'s default
+    `get_tracer()` can find it — but the OTel SDK only honors the *first*
+    `set_tracer_provider` call per process. Reset the SDK's own globals
+    between tests, or only the first test to call `configure()` would ever
+    register."""
     otel_trace_api._TRACER_PROVIDER = None
     otel_trace_api._TRACER_PROVIDER_SET_ONCE = Once()
 
 
 @pytest.fixture(autouse=True)
 def _reset_otel_state():
-    """Every test starts from a clean slate — `configure()` mutates module
-    globals, and a stale provider from a previous test must not leak."""
     otel._provider = None
     otel._trace_store_factory = None
     otel._session_store_factory = None
@@ -132,16 +142,31 @@ async def session_row(sqlite_session_factory):
 
 
 @pytest.fixture
+def in_memory_spans():
+    """Capture the full span tree the OTLP/Jaeger export would receive.
+
+    Since ADR 0021 the span waterfall is not in Postgres — but it's still
+    built, and still what an operator debugs from in Jaeger. Installing an
+    `InMemorySpanExporter` as an extra processor (`configure()` must have run
+    first) lets a test assert the same span names/kinds/attributes/parent
+    linkage that used to be asserted against `trace_spans`."""
+    exporter = InMemorySpanExporter()
+
+    def _attach() -> InMemorySpanExporter:
+        otel._provider.add_span_processor(SimpleSpanProcessor(exporter))
+        return exporter
+
+    return _attach
+
+
+@pytest.fixture
 async def file_sqlite_session_factory(tmp_path):
-    """A file-backed (not in-memory/`StaticPool`) SQLite engine — needed only
-    by the session-assembly test below, which has a foreground reader and a
-    fire-and-forget background writer (`otel._run_best_effort`) genuinely
-    concurrently open sessions against the same database. `StaticPool`
-    (`conftest.sqlite_engine`) funnels every session through one shared
-    connection object, which isn't safe for that kind of true concurrent
-    access (unlike a real Postgres connection pool, which each store's
-    `factory()` call is modeled on); a file-backed DB gives each session its
-    own connection, serialized by SQLite's own file locking instead."""
+    """A file-backed SQLite engine — the session-assembly tests have a
+    foreground reader and a fire-and-forget background writer
+    (`otel._run_best_effort`) genuinely concurrently open sessions against the
+    same database, which `StaticPool` (`conftest.sqlite_engine`, one shared
+    connection) isn't safe for. A file-backed DB gives each session its own
+    connection, serialized by SQLite's own file locking."""
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     from sqlmodel import SQLModel
     from sqlmodel.ext.asyncio.session import AsyncSession
@@ -206,31 +231,72 @@ class TestDisabledIsNoop:
         assert otel.trace_callbacks() == []
 
 
-class TestOtlpSpanProcessorWiring:
-    """`observability.otel._add_otlp_span_processor` — additive Jaeger/OTLP
-    export alongside the always-on `PostgresSpanProcessor`, gated on
-    `OTEL_EXPORTER_OTLP_ENDPOINT`."""
+class TestSpanProcessorWiring:
+    """`configure()` always installs `UsageSpanProcessor`; the OTLP/Jaeger
+    export is additive, gated on `OTEL_EXPORTER_OTLP_ENDPOINT`
+    (`_add_otlp_span_processor`)."""
 
     def test_no_otlp_processor_when_endpoint_unset(self, monkeypatch, sqlite_trace_store_factory):
         monkeypatch.delenv(otel._OTLP_ENDPOINT_ENV, raising=False)
         otel.configure(trace_store_factory=sqlite_trace_store_factory)
         processors = otel._provider._active_span_processor._span_processors
         assert len(processors) == 1
-        assert isinstance(processors[0], otel.PostgresSpanProcessor)
+        assert isinstance(processors[0], otel.UsageSpanProcessor)
 
     def test_adds_otlp_processor_when_endpoint_set(self, monkeypatch, sqlite_trace_store_factory):
-        from opentelemetry.sdk.trace.export import BatchSpanProcessor
-
         monkeypatch.setenv(otel._OTLP_ENDPOINT_ENV, "http://localhost:4318")
         otel.configure(trace_store_factory=sqlite_trace_store_factory)
         processors = otel._provider._active_span_processor._span_processors
         assert len(processors) == 2
-        assert isinstance(processors[0], otel.PostgresSpanProcessor)
-        assert isinstance(processors[1], BatchSpanProcessor)
+        assert isinstance(processors[0], otel.UsageSpanProcessor)
+        # The OTLP export is wrapped in the per-trace sampling filter, so usage
+        # stays 100% while Jaeger only gets a fraction (ADR 0021).
+        assert isinstance(processors[1], otel._TraceSampledProcessor)
 
 
-class TestEnabledWritesSpansAndScores:
-    async def test_observed_span_lands_in_store(
+class TestUsageAndScoresWritten:
+    """What the app DB keeps: `llm_usage` for model attempts, `trace_scores`
+    for everything `score_current_trace` emits. `@observe` business spans are
+    deliberately *not* written here (ADR 0021) — they go to Jaeger only."""
+
+    async def test_model_attempt_lands_in_llm_usage(
+        self, monkeypatch, sqlite_trace_store_factory, session_row
+    ):
+        from ai_gateway.tracing import CallEvent, OtelTracer
+
+        monkeypatch.setenv(otel._ENV_FLAG, "1")
+        otel.configure(trace_store_factory=sqlite_trace_store_factory)
+
+        # Default construction, as get_gateway() uses — resolves the tracer
+        # through the global provider configure() registered.
+        tracer = OtelTracer()
+        token = otel.set_current_session(session_row.id)
+        before = asyncio.all_tasks()
+        try:
+            tracer.on_attempt(
+                CallEvent(
+                    model_id="openrouter:openai/gpt-4o",
+                    provider="openrouter",
+                    outcome="success",
+                    input_tokens=10,
+                    output_tokens=5,
+                    cost_usd=0.001,
+                )
+            )
+            await _drain_background_writes(before)
+        finally:
+            otel.reset_current_session(token)
+
+        async with sqlite_trace_store_factory() as store:
+            agg = await store.aggregate_for_sessions([session_row.id])
+            scores = await store.scores_for_session(session_row.id)
+
+        assert agg[session_row.id]["call_count"] == 1
+        assert agg[session_row.id]["total_cost_usd"] == pytest.approx(0.001)
+        # The cost score is derived exporter-side from the same attempt.
+        assert any(s.name == "cost_usd" and s.value_num == pytest.approx(0.001) for s in scores)
+
+    async def test_observe_business_span_writes_no_usage_row(
         self, monkeypatch, sqlite_trace_store_factory, session_row
     ):
         monkeypatch.setenv(otel._ENV_FLAG, "1")
@@ -250,55 +316,8 @@ class TestEnabledWritesSpansAndScores:
             otel.reset_current_session(token)
 
         async with sqlite_trace_store_factory() as store:
-            rows = await store.spans_for_session(session_row.id)
-        assert len(rows) == 1
-        assert rows[0].kind == SpanKind.TOOL
-        assert rows[0].name.endswith("do_work")
-
-    async def test_nested_spans_link_parent_to_child_via_span_id(
-        self, monkeypatch, sqlite_trace_store_factory, session_row
-    ):
-        monkeypatch.setenv(otel._ENV_FLAG, "1")
-        otel.configure(trace_store_factory=sqlite_trace_store_factory)
-
-        token = otel.set_current_session(session_row.id)
-        before = asyncio.all_tasks()
-        try:
-
-            @otel.observe(name="child", kind=SpanKind.TOOL)
-            def child():
-                return "done"
-
-            @otel.observe(name="parent")
-            def parent():
-                return child()
-
-            assert parent() == "done"
-            await _drain_background_writes(before)
-        finally:
-            otel.reset_current_session(token)
-
-        async with sqlite_trace_store_factory() as store:
-            rows = await store.spans_for_session(session_row.id)
-        parent_row = next(r for r in rows if r.name == "parent")
-        child_row = next(r for r in rows if r.name == "child")
-        assert parent_row.id is not None
-        assert child_row.parent_id == parent_row.id
-
-    async def test_span_without_session_is_dropped(self, monkeypatch, sqlite_trace_store_factory):
-        monkeypatch.setenv(otel._ENV_FLAG, "1")
-        otel.configure(trace_store_factory=sqlite_trace_store_factory)
-
-        @otel.observe()
-        def do_work():
-            return "done"
-
-        before = asyncio.all_tasks()
-        assert do_work() == "done"
-        await _drain_background_writes(before)
-        # No session bound — nothing to assert against a specific id, but
-        # this must not raise and must not create an orphan row anywhere
-        # reachable; covered by the drop check in on_end via code review.
+            agg = await store.aggregate_for_sessions([session_row.id])
+        assert agg == {}  # a TOOL span is not a model attempt — nothing in llm_usage
 
     async def test_score_current_trace_lands_in_store(
         self, monkeypatch, sqlite_trace_store_factory, session_row
@@ -331,12 +350,11 @@ class TestEnabledWritesSpansAndScores:
 class TestEmbeddingFailureIsReported:
     """`ai_gateway.embeddings.embed_text` never raises — a failed embed degrades
     to an empty retrieval channel, which reads as "nothing matched" rather than
-    a fault. It therefore reports the failure as an `EMBEDDING_FAILURE` span,
-    which this exporter turns into an `embedding_failed` score (the same
-    ai_gateway-emits / observability-derives split as `cost_usd`, since
-    `ai_gateway` must not import `observability`)."""
+    a fault. It reports the failure as an `EMBEDDING_FAILURE` span, which this
+    exporter turns into an `embedding_failed` score (the same
+    ai_gateway-emits / observability-derives split as `cost_usd`)."""
 
-    async def test_failed_embed_lands_as_span_and_score(
+    async def test_failed_embed_lands_as_score(
         self, monkeypatch, sqlite_trace_store_factory, session_row
     ):
         from ai_gateway import embeddings as embeddings_module
@@ -361,12 +379,7 @@ class TestEmbeddingFailureIsReported:
         assert result is None  # still degrades rather than raising
 
         async with sqlite_trace_store_factory() as store:
-            spans = await store.spans_for_session(session_row.id)
             scores = await store.scores_for_session(session_row.id)
-
-        assert [s.kind for s in spans] == [SpanKind.EMBEDDING_FAILURE]
-        assert spans[0].model_id == "huggingface_embed:nomic-ai/nomic-embed-text-v1.5"
-        assert spans[0].outcome == "failure"
 
         assert len(scores) == 1
         assert scores[0].name == "embedding_failed"
@@ -374,11 +387,11 @@ class TestEmbeddingFailureIsReported:
         assert scores[0].value_str == "huggingface_embed:nomic-ai/nomic-embed-text-v1.5"
         assert "tensor a (75)" in (scores[0].comment or "")
 
-    async def test_successful_embed_emits_no_span(
+    async def test_successful_embed_emits_no_score(
         self, monkeypatch, sqlite_trace_store_factory, session_row
     ):
         # Failures only: an embed runs per query per retrieval channel (and per
-        # chunk while ingesting), so spanning successes would swamp the trace.
+        # chunk while ingesting), so scoring successes would swamp the data.
         from ai_gateway import embeddings as embeddings_module
 
         class _Fake:
@@ -401,18 +414,15 @@ class TestEmbeddingFailureIsReported:
             otel.reset_current_session(token)
 
         async with sqlite_trace_store_factory() as store:
-            spans = await store.spans_for_session(session_row.id)
-        assert spans == []
+            scores = await store.scores_for_session(session_row.id)
+        assert scores == []
 
 
 class TestGlobalTracerProviderWiring:
-    """Regression coverage for the bug where `ai_gateway.tracing.OtelTracer`'s
-    spans (`model_attempt`/`cache_hit`) never reached `trace_spans`:
-    `configure()` built a `TracerProvider` but never registered it as OTel's
-    process-global one, so `OtelTracer`'s default `get_tracer()` (a
-    standalone package — it can't import this module to get the provider
-    directly) resolved to the ambient no-op provider and silently dropped
-    every span it created."""
+    """`configure()` must register its provider as OTel's process-global one,
+    or `ai_gateway.tracing.OtelTracer`'s default `get_tracer()` (a standalone
+    package that can't import this module) resolves to the ambient no-op
+    provider and silently drops every `model_attempt` span it creates."""
 
     async def test_configure_registers_the_global_tracer_provider(
         self, monkeypatch, sqlite_trace_store_factory
@@ -421,59 +431,46 @@ class TestGlobalTracerProviderWiring:
         otel.configure(trace_store_factory=sqlite_trace_store_factory)
         assert otel_trace_api.get_tracer_provider() is otel._provider
 
-    async def test_ai_gateway_otel_tracer_spans_land_in_store(
-        self, monkeypatch, sqlite_trace_store_factory, session_row
-    ):
-        from ai_gateway.tracing import CallEvent, OtelTracer
 
+class TestSpanTreeExportedToJaeger:
+    """The full span waterfall no longer lives in Postgres (ADR 0021), but it
+    is still built and shipped to Jaeger — asserted here against an in-memory
+    OTLP sink. This preserves the coverage that used to run against
+    `trace_spans`: nested spans link parent→child, and tool-routing metadata
+    lands on the right span."""
+
+    async def test_nested_observe_spans_link_parent_to_child(
+        self, monkeypatch, sqlite_trace_store_factory, in_memory_spans
+    ):
         monkeypatch.setenv(otel._ENV_FLAG, "1")
         otel.configure(trace_store_factory=sqlite_trace_store_factory)
+        exporter = in_memory_spans()
 
-        # Same default construction `get_gateway()` uses — no explicit
-        # tracer, so it resolves through the global lookup this test exists
-        # to verify.
-        tracer = OtelTracer()
-        token = otel.set_current_session(session_row.id)
-        before = asyncio.all_tasks()
-        try:
-            tracer.on_attempt(
-                CallEvent(
-                    model_id="openrouter:openai/gpt-4o",
-                    provider="openrouter",
-                    outcome="success",
-                    input_tokens=10,
-                    output_tokens=5,
-                    cost_usd=0.001,
-                )
-            )
-            await _drain_background_writes(before)
-        finally:
-            otel.reset_current_session(token)
+        @otel.observe(name="child", kind=SpanKind.TOOL)
+        def child():
+            return "done"
 
-        async with sqlite_trace_store_factory() as store:
-            rows = await store.spans_for_session(session_row.id)
-        assert len(rows) == 1
-        assert rows[0].kind == SpanKind.MODEL_ATTEMPT
-        assert rows[0].model_id == "openrouter:openai/gpt-4o"
-        assert rows[0].cost_usd == pytest.approx(0.001)
+        @otel.observe(name="parent")
+        def parent():
+            return child()
 
+        assert parent() == "done"
 
-class TestToolRoutingSpanMetadata:
-    """Regression coverage for the vector-search-candidates trace gap: Layer
-    1a/Layer 2 (`tools.router.ToolRouter`) only ever showed the
-    final domain/tool pick, never what the embedding search actually
-    returned as candidates before Layer 1b confirmed (or rejected) one."""
+        spans = {s.name: s for s in exporter.get_finished_spans()}
+        assert "parent" in spans and "child" in spans
+        assert spans["child"].parent.span_id == spans["parent"].context.span_id
 
-    async def test_domain_and_tool_candidates_land_on_the_current_span(
-        self, monkeypatch, sqlite_trace_store_factory, session_row
+    async def test_tool_routing_candidates_land_on_the_router_spans(
+        self, monkeypatch, sqlite_trace_store_factory, in_memory_spans
     ):
         from modules.router import RouterOutput
-        from tools.router import ToolRouter
         from tests.test_tool_router import ScriptedGateway as RouterScriptedGateway
         from tests.test_tool_router import _stub_layers
+        from tools.router import ToolRouter
 
         monkeypatch.setenv(otel._ENV_FLAG, "1")
         otel.configure(trace_store_factory=sqlite_trace_store_factory)
+        exporter = in_memory_spans()
         _stub_layers(
             monkeypatch,
             domain_candidates=["business_data"],
@@ -483,53 +480,28 @@ class TestToolRoutingSpanMetadata:
             [RouterOutput(reasoning="r", domain_id="business_data", confidence=0.9)]
         )
 
-        @otel.observe(name="tool_routing_test")
-        async def run():
-            return await ToolRouter(gateway=gw).select_tools(query="how many orders?")
-
-        token = otel.set_current_session(session_row.id)
-        before = asyncio.all_tasks()
-        try:
-            selection = await run()
-            await _drain_background_writes(before)
-        finally:
-            otel.reset_current_session(token)
-
+        selection = await ToolRouter(gateway=gw).select_tools(query="how many orders?")
         assert selection.domain_matched is True
 
-        async with sqlite_trace_store_factory() as store:
-            spans = await store.spans_for_session(session_row.id)
-        # `ToolRouter.select_tools` now carries its own
-        # `@observe(kind=SpanKind.ROUTING)` span, so the metadata lands there
-        # (the innermost active span), not on the outer `tool_routing_test`
-        # wrapper span this test builds around the call.
-        span = next(s for s in spans if s.name == "select_tools")
-        assert span.kind == SpanKind.ROUTING
-        assert span.attributes["metadata.router_domain_id"] == "business_data"
-        assert span.attributes["metadata.router_confidence"] == "0.9"
-
-        # Layer 1a's own span (`_retrieve_domain_candidates` carries its own
-        # `@observe(kind=SpanKind.AI_TOOL_DOMAIN_EXEMPLARS)` now), not the
-        # outer span — the vector-search candidates it surfaces are logged
-        # where the lookup actually happened.
-        domain_span = next(s for s in spans if s.name == "tool_domain_retrieval")
-        assert domain_span.kind == SpanKind.AI_TOOL_DOMAIN_EXEMPLARS
-        assert domain_span.attributes["metadata.domain_candidates"] == "['business_data']"
-
-        # Layer 2 (`_retrieve`) now carries its own
-        # `@observe(kind=SpanKind.AI_TOOL_EXEMPLARS)` span too.
-        tool_span = next(s for s in spans if s.name == "tool_exemplar_retrieval")
-        assert tool_span.kind == SpanKind.AI_TOOL_EXEMPLARS
-        assert tool_span.attributes["metadata.tool_candidates"] == "['query_business_data']"
+        spans = {s.name: s for s in exporter.get_finished_spans()}
+        assert spans["select_tools"].attributes["metadata.router_domain_id"] == "business_data"
+        assert spans["select_tools"].attributes["metadata.router_confidence"] == "0.9"
+        assert (
+            spans["tool_domain_retrieval"].attributes["metadata.domain_candidates"]
+            == "['business_data']"
+        )
+        assert (
+            spans["tool_exemplar_retrieval"].attributes["metadata.tool_candidates"]
+            == "['query_business_data']"
+        )
 
 
 class TestSessionAssembly:
-    """A live flow run (through `open_session`, exactly as
-    `api.service.invoke_graph`/`stream_chat_events` use it) produces
-    one `trace_sessions` row with child spans and scores — the end-to-end
-    path `observe()`/`score_current_trace` were built for."""
+    """A live flow run through `open_session` (as `api.chat_task` uses it)
+    produces one `trace_sessions` row and its scores. Spans go to Jaeger, not
+    the store, so this asserts the session + scores only (ADR 0021)."""
 
-    async def test_chat_flow_run_produces_one_session_with_spans_and_scores(
+    async def test_chat_flow_run_produces_one_session_with_scores(
         self, monkeypatch, file_trace_store_factory, file_session_store_factory
     ):
         monkeypatch.setenv(otel._ENV_FLAG, "1")
@@ -550,7 +522,6 @@ class TestSessionAssembly:
         await _drain_background_writes(before)
 
         async with file_trace_store_factory() as store:
-            spans = await store.spans_for_session(session_id)
             scores = await store.scores_for_session(session_id)
         async with file_session_store_factory() as store:
             session = await store.get(session_id)
@@ -558,42 +529,7 @@ class TestSessionAssembly:
         assert session is not None
         assert session.kind == TraceSessionKind.CHAT
         assert session.ended_at is not None
-        assert any("chat_reply" in s.name for s in spans)
         assert any(sc.name == "prompt_version" for sc in scores)
-
-    async def test_chat_tool_call_span_stamps_tool_name_and_io(
-        self, monkeypatch, file_trace_store_factory, file_session_store_factory
-    ):
-        """A tool-call span must be renamed off the generic `@observe`
-        default to identify which tool actually ran (`RagFlow.
-        _execute_tool`), with the raw args/result attached as input/output —
-        the trace-waterfall gap `admin` sessions previously had no visibility
-        into (a span literally named "tool_call" with no attributes)."""
-        monkeypatch.setenv(otel._ENV_FLAG, "1")
-        otel.configure(
-            trace_store_factory=file_trace_store_factory,
-            session_store_factory=file_session_store_factory,
-        )
-        monkeypatch.setitem(TOOL_REGISTRY, "query_business_data", _fake_query_business_data)
-
-        gateway = ScriptedGateway([tool_call_message(), AIMessage(content="There were 42 orders.")])
-        state = RagState(messages=[HumanMessage(content="How many orders were placed?")])
-        context = RagContext(chat_tool_names=["query_business_data"])
-        flow = RagFlow(state, context, gateway=gateway)
-
-        before = asyncio.all_tasks()
-        async with otel.open_session(TraceSessionKind.CHAT) as session_id:
-            await flow.chat_reply()
-        await _drain_background_writes(before)
-
-        async with file_trace_store_factory() as store:
-            spans = await store.spans_for_session(session_id)
-
-        tool_span = next(s for s in spans if s.kind == SpanKind.TOOL)
-        assert tool_span.name == "tool_call:query_business_data"
-        assert tool_span.attributes["metadata.tool_name"] == "query_business_data"
-        assert "orders" in tool_span.attributes["input"]
-        assert tool_span.attributes["output"] == "42 rows for orders"
 
 
 class TestEvalCaseSessions:
@@ -635,10 +571,6 @@ class TestEvalCaseSessions:
         assert session.user_id is None
         assert session.eval_run_id == "run-123"
 
-        async with file_trace_store_factory() as store:
-            spans = await store.spans_for_session(session_id)
-        assert any(s.name == "eval:chat-case" for s in spans)
-
     async def test_disabled_tracing_leaves_session_id_none(self, monkeypatch):
         monkeypatch.delenv(otel._ENV_FLAG, raising=False)
         gateway = ScriptedGateway([AIMessage(content="Refunds are allowed within 30 days.")])
@@ -652,66 +584,66 @@ class TestEvalCaseSessions:
         assert results[0].session_id is None
 
 
-class TestSessionSampling:
-    """`TRACE_SAMPLE_RATE` is drawn once per `open_session()` call, before
-    the session row exists — a session is always all-or-nothing, never a
-    partial trace."""
+class TestOtelSampling:
+    """`OTEL_SAMPLE_RATE` gates the OTLP/Jaeger export only (ADR 0021).
+    Crucially it does *not* gate session creation any more — `llm_usage` and
+    `trace_scores` must be complete, so `open_session` opens a row regardless
+    of the sample rate."""
 
-    async def test_unset_rate_defaults_to_full_capture(self, monkeypatch):
+    def test_unset_rate_defaults_to_ten_percent(self, monkeypatch):
         monkeypatch.delenv(otel._SAMPLE_RATE_ENV, raising=False)
-        assert otel._sample_rate() == 1.0
+        assert otel._otel_sample_rate() == otel._DEFAULT_OTEL_SAMPLE_RATE
 
-    async def test_rate_is_clamped_to_valid_range(self, monkeypatch):
+    def test_rate_is_clamped_to_valid_range(self, monkeypatch):
         monkeypatch.setenv(otel._SAMPLE_RATE_ENV, "5")
-        assert otel._sample_rate() == 1.0
+        assert otel._otel_sample_rate() == 1.0
         monkeypatch.setenv(otel._SAMPLE_RATE_ENV, "-1")
-        assert otel._sample_rate() == 0.0
+        assert otel._otel_sample_rate() == 0.0
 
-    async def test_unparsable_rate_defaults_to_full_capture(self, monkeypatch):
+    def test_unparsable_rate_defaults(self, monkeypatch):
         monkeypatch.setenv(otel._SAMPLE_RATE_ENV, "not-a-float")
-        assert otel._sample_rate() == 1.0
+        assert otel._otel_sample_rate() == otel._DEFAULT_OTEL_SAMPLE_RATE
 
-    async def test_rate_of_one_always_opens_a_session(
+    async def test_session_opens_regardless_of_sample_rate(
         self, monkeypatch, sqlite_trace_store_factory, sqlite_session_store_factory
     ):
         monkeypatch.setenv(otel._ENV_FLAG, "1")
-        monkeypatch.setenv(otel._SAMPLE_RATE_ENV, "1.0")
+        monkeypatch.setenv(otel._SAMPLE_RATE_ENV, "0.0")
         otel.configure(
             trace_store_factory=sqlite_trace_store_factory,
             session_store_factory=sqlite_session_store_factory,
         )
 
+        # Even at 0% trace export, the session (and so its billing/quality
+        # rows) must still be recorded.
         async with otel.open_session(TraceSessionKind.CHAT) as session_id:
             assert session_id is not None
 
-    async def test_rate_of_zero_never_opens_a_session(
+
+class TestHatchetRunIdAdoption:
+    """`open_session` adopts Hatchet's `workflow_run_id` as the session id
+    when running inside a task, so one id resolves in Jaeger, the Hatchet
+    dashboard, and this database (ADR 0021); a generated id otherwise."""
+
+    async def test_uses_generated_id_outside_a_task(
         self, monkeypatch, sqlite_trace_store_factory, sqlite_session_store_factory
     ):
         monkeypatch.setenv(otel._ENV_FLAG, "1")
-        monkeypatch.setenv(otel._SAMPLE_RATE_ENV, "0.0")
         otel.configure(
             trace_store_factory=sqlite_trace_store_factory,
             session_store_factory=sqlite_session_store_factory,
         )
-
         async with otel.open_session(TraceSessionKind.CHAT) as session_id:
-            assert session_id is None
+            assert session_id is not None  # a uuid7, not a hatchet run id
 
-    async def test_dropped_session_leaves_no_current_session_bound(
+    async def test_adopts_the_hatchet_run_id_when_present(
         self, monkeypatch, sqlite_trace_store_factory, sqlite_session_store_factory
     ):
         monkeypatch.setenv(otel._ENV_FLAG, "1")
-        monkeypatch.setenv(otel._SAMPLE_RATE_ENV, "0.0")
         otel.configure(
             trace_store_factory=sqlite_trace_store_factory,
             session_store_factory=sqlite_session_store_factory,
         )
-
-        async with otel.open_session(TraceSessionKind.CHAT):
-
-            @otel.observe()
-            def do_work():
-                return "done"
-
-            assert do_work() == "done"
-            assert otel._current_session_id.get() is None
+        monkeypatch.setattr(otel, "_hatchet_run_id", lambda: "wf-run-abc")
+        async with otel.open_session(TraceSessionKind.CHAT) as session_id:
+            assert session_id == "wf-run-abc"

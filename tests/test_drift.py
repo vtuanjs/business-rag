@@ -7,7 +7,7 @@ from datetime import date, datetime
 import pytest
 
 from observability.drift import METRIC_SPECS, MetricSpec, compute_drift, evaluate_metric
-from storages import SpanKind, TraceSpan
+from storages import LlmUsage
 from storages.postgres import PostgresDriftReportStore, PostgresTraceStore
 
 
@@ -39,12 +39,10 @@ def test_metric_specs_cover_expected_signals():
     assert {"retrieval_confidence", "error_rate", "p95_latency_ms", "feedback_down_rate"} <= names
 
 
-def _span(span_id: str, when: datetime, outcome: str) -> TraceSpan:
-    return TraceSpan(
-        id=span_id,
-        session_id=f"sess-{span_id}",
-        name="attempt",
-        kind=SpanKind.MODEL_ATTEMPT,
+def _usage(usage_id: str, when: datetime, outcome: str) -> LlmUsage:
+    return LlmUsage(
+        id=usage_id,
+        session_id=f"sess-{usage_id}",
         model_id="openai:gpt-4o",
         provider="openai",
         outcome=outcome,
@@ -59,9 +57,9 @@ async def test_compute_drift_flags_error_rate_spike(sqlite_session_factory, monk
     async with sqlite_session_factory() as session:
         trace_store = PostgresTraceStore(session)
         # Baseline window (all healthy), recent window (all failing).
-        baseline = [_span(f"b{i}", datetime(2026, 1, 5, 12), "success") for i in range(5)]
-        recent = [_span(f"r{i}", datetime(2026, 1, 14, 12), "failure") for i in range(5)]
-        await trace_store.add_spans(baseline + recent)
+        baseline = [_usage(f"b{i}", datetime(2026, 1, 5, 12), "success") for i in range(5)]
+        recent = [_usage(f"r{i}", datetime(2026, 1, 14, 12), "failure") for i in range(5)]
+        await trace_store.add_usage(baseline + recent)
 
     report = await compute_drift(date(2026, 1, 15))
     assert report.date == "20260115"

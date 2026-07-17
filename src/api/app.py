@@ -33,7 +33,7 @@ from experiments.tasks import run_canary_check
 from feedback.tasks import harvest_all, run_harvest
 from finetune import resync_finetuned_models
 from finetune.tasks import run_finetune_job_task
-from observability.scheduler import run_daily_stats_if_due, run_drift_if_due, run_if_due
+from observability.scheduler import run_daily_stats_if_due, run_drift_if_due
 from observability.tasks import run_daily_stats, run_drift_detection
 from orchestrator import embedded_worker
 from settings import get_settings
@@ -80,11 +80,6 @@ configure_app_logging(
 logger = logging.getLogger(__name__)
 
 
-# Compiled eagerly with an in-memory checkpointer so the module stays
-# importable (and testable via httpx.ASGITransport, which never runs
-# `lifespan`) without a live Postgres connection. `lifespan` below recompiles
-# this with a Postgres-backed checkpointer under a real server, so chat
-# history survives process restarts instead of living only in memory.
 # Every task the embedded worker executes (ADR 0020). Listed here, in the
 # composition root, rather than discovered by `orchestrator.worker` importing
 # the task modules itself — that would drag business-domain imports into a
@@ -145,23 +140,18 @@ async def lifespan(app: FastAPI):
         await reconcile_stale_retrieval_eval_runs()
     except Exception:  # noqa: BLE001 — best-effort, must not block startup
         logger.exception("retrieval eval run reconciliation failed at startup")
-    # Catch-up check for trace archival (ADR 0010) — Celery Beat
-    # (`observability.tasks`, `local/docker-compose.yml`'s `trace-archiver`
-    # service; a k8s CronJob in production) owns the recurring daily
-    # schedule, so this is only here to cover Beat/its container having
-    # been down over a scheduled 00:00 fire. Same claim-then-complete
-    # entry point Beat's own task calls (`observability.scheduler.run_if_due`),
-    # so the two triggers can't double-run the same day. Best-effort, same
-    # reasoning as eval reconciliation above.
-    try:
-        await run_if_due()
-    except Exception:  # noqa: BLE001 — best-effort, must not block startup
-        logger.exception("trace archive catch-up check failed at startup")
-    # Same catch-up reasoning as trace archival above, for the daily-stats
-    # rollup job (`observability.daily_stats`) — Celery Beat owns the
-    # recurring schedule, this covers a missed 00:00 fire, and
+    # Catch-up check for the daily-stats rollup (`observability.daily_stats`)
+    # — the Hatchet cron (`observability.tasks`) owns the recurring 00:00
+    # schedule, so this only covers the engine (or this deployment) having
+    # been down over a scheduled fire. Both call the same claim-then-complete
+    # entry point, so the two triggers can't double-run the same day, and
     # `run_daily_stats_if_due` itself backfills every missed day in its
-    # window, not just the most recent one.
+    # window, not just the most recent one. Best-effort, same reasoning as
+    # eval reconciliation above.
+    #
+    # (There is no trace-archive catch-up any more: the archiver is gone with
+    # `trace_spans`, and retention is pg_partman's own partition drop —
+    # ADR 0021 supersedes ADR 0010.)
     try:
         await run_daily_stats_if_due()
     except Exception:  # noqa: BLE001 — best-effort, must not block startup
@@ -173,7 +163,7 @@ async def lifespan(app: FastAPI):
     except Exception:  # noqa: BLE001 — best-effort, must not block startup
         logger.exception("drift detection catch-up check failed at startup")
     # Daily training-data harvest catch-up (ADR 0015) — idempotent, so
-    # running here plus Beat plus an admin trigger just re-confirms rows.
+    # running here plus the cron plus an admin trigger just re-confirms rows.
     try:
         await harvest_all()
     except Exception:  # noqa: BLE001 — best-effort, must not block startup

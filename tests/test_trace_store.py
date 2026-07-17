@@ -1,5 +1,10 @@
 """Tests for PostgresSessionStore / PostgresTraceStore — in-memory SQLite,
-no real Postgres, same rule the rest of the storage-layer tests follow."""
+no real Postgres, same rule the rest of the storage-layer tests follow.
+
+Since ADR 0021 this store keeps only `llm_usage` (one row per model attempt)
+and `trace_scores`; full span waterfalls live in Jaeger, so there is no
+`add_spans`/`spans_for_session`/`list_spans` here any more.
+"""
 
 from datetime import datetime
 
@@ -7,12 +12,11 @@ import pytest
 
 from pkg.utils import naive_utcnow
 from storages.postgres.models import (
+    LlmUsage,
     ScoreType,
-    SpanKind,
     TraceScore,
     TraceSession,
     TraceSessionKind,
-    TraceSpan,
 )
 from storages.postgres.store import PostgresSessionStore, PostgresTraceStore
 
@@ -35,12 +39,23 @@ async def _new_session(store, *, kind=TraceSessionKind.CHAT, user_id=7):
     )
 
 
+def _usage(session_id: str, **overrides) -> LlmUsage:
+    fields = {
+        "id": overrides.pop("id", None) or f"usage-{session_id}",
+        "session_id": session_id,
+        "model_id": "openrouter:openai/gpt-4o",
+        "provider": "openrouter",
+        "outcome": "success",
+    }
+    fields.update(overrides)
+    return LlmUsage(**fields)
+
+
 class TestSessionLifecycle:
     async def test_create_persists_and_defaults(self, sessions):
         row = await _new_session(sessions)
         assert row.id
         assert row.kind == TraceSessionKind.CHAT
-        assert row.span_count == 0
         assert row.ended_at is None
 
     async def test_finish_denormalizes_rollups(self, sessions):
@@ -55,7 +70,6 @@ class TestSessionLifecycle:
         refetched = await sessions.get(row.id)
         assert refetched.total_cost_usd == pytest.approx(0.0123)
         assert refetched.total_tokens == 456
-        assert refetched.span_count == 3
         assert refetched.ended_at is not None
 
     async def test_finish_missing_session_is_noop(self, sessions):
@@ -67,45 +81,6 @@ class TestSessionLifecycle:
             total_tokens=None,
             span_count=0,
         )
-
-
-class TestStampArchived:
-    """`stamp_archived` — bulk-marks sessions archived by `started_at` range,
-    the write path `observability.archive` (ADR 0010) uses after verifying a
-    day's `trace_spans`/`trace_scores` partitions are safely exported."""
-
-    async def test_stamps_only_sessions_within_range(self, sessions):
-        in_range = await sessions.create(
-            TraceSession(kind=TraceSessionKind.CHAT, started_at=datetime(2026, 6, 1, 12, 0, 0))
-        )
-        out_of_range = await sessions.create(
-            TraceSession(kind=TraceSessionKind.CHAT, started_at=datetime(2026, 6, 2, 0, 0, 1))
-        )
-
-        stamped = await sessions.stamp_archived(
-            started_after=datetime(2026, 6, 1, 0, 0, 0),
-            started_before=datetime(2026, 6, 2, 0, 0, 0),
-            archive_key="trace_archive/2026-06-01",
-            archived_at=datetime(2026, 6, 5, 0, 0, 0),
-        )
-        assert stamped == 1
-
-        refetched_in_range = await sessions.get(in_range.id)
-        assert refetched_in_range.archived_at == datetime(2026, 6, 5, 0, 0, 0)
-        assert refetched_in_range.archive_key == "trace_archive/2026-06-01"
-
-        refetched_out_of_range = await sessions.get(out_of_range.id)
-        assert refetched_out_of_range.archived_at is None
-        assert refetched_out_of_range.archive_key is None
-
-    async def test_no_sessions_in_range_returns_zero(self, sessions):
-        stamped = await sessions.stamp_archived(
-            started_after=datetime(2099, 1, 1),
-            started_before=datetime(2099, 1, 2),
-            archive_key="trace_archive/2099-01-01",
-            archived_at=datetime(2099, 1, 2),
-        )
-        assert stamped == 0
 
 
 class TestSessionList:
@@ -132,40 +107,28 @@ class TestSessionList:
         assert total == 1
 
 
-class TestSpansAndScores:
-    async def test_add_and_read_back_spans(self, sessions, traces):
+class TestUsageAndScores:
+    async def test_add_and_aggregate_usage(self, sessions, traces):
         session = await _new_session(sessions)
-        await traces.add_spans(
+        await traces.add_usage(
             [
-                TraceSpan(
-                    id="span-model-attempt",
-                    session_id=session.id,
-                    name="openrouter:openai/gpt-4o",
-                    kind=SpanKind.MODEL_ATTEMPT,
-                    model_id="openrouter:openai/gpt-4o",
-                    provider="openrouter",
-                    outcome="success",
+                _usage(
+                    session.id,
+                    id="usage-1",
                     input_tokens=100,
                     output_tokens=20,
                     cost_usd=0.002,
                     duration_ms=850.0,
-                ),
-                TraceSpan(
-                    id="span-chat-reply",
-                    session_id=session.id,
-                    name="chat_reply",
-                    kind=SpanKind.FLOW_METHOD,
-                ),
+                )
             ]
         )
-        rows = await traces.spans_for_session(session.id)
-        assert {r.kind for r in rows} == {SpanKind.MODEL_ATTEMPT, SpanKind.FLOW_METHOD}
-        attempt = next(r for r in rows if r.kind == SpanKind.MODEL_ATTEMPT)
-        assert attempt.cost_usd == pytest.approx(0.002)
-        assert attempt.attributes == {}
+        agg = (await traces.aggregate_for_sessions([session.id]))[session.id]
+        assert agg["call_count"] == 1
+        assert agg["total_cost_usd"] == pytest.approx(0.002)
+        assert agg["total_tokens"] == 120
 
-    async def test_add_empty_spans_is_noop(self, traces):
-        await traces.add_spans([])  # must not raise or commit anything
+    async def test_add_empty_usage_is_noop(self, traces):
+        await traces.add_usage([])  # must not raise or commit anything
 
     async def test_add_and_read_back_scores(self, sessions, traces):
         session = await _new_session(sessions)
@@ -191,67 +154,6 @@ class TestSpansAndScores:
         numeric = next(r for r in rows if r.name == "cost_usd")
         assert numeric.value_num == pytest.approx(0.002)
 
-    async def test_list_spans_flat_across_sessions_newest_first(self, sessions, traces):
-        a = await _new_session(sessions)
-        b = await _new_session(sessions)
-        await traces.add_spans(
-            [
-                TraceSpan(
-                    id="span-a", session_id=a.id, name="chat_reply", kind=SpanKind.FLOW_METHOD
-                ),
-                TraceSpan(id="span-b", session_id=b.id, name="tool_call", kind=SpanKind.TOOL),
-            ]
-        )
-        rows, has_more = await traces.list_spans(limit=10, offset=0)
-        assert {r.session_id for r in rows} == {a.id, b.id}
-        assert has_more is False
-
-    async def test_list_spans_filters_by_kind(self, sessions, traces):
-        session = await _new_session(sessions)
-        await traces.add_spans(
-            [
-                TraceSpan(
-                    id="span-flow",
-                    session_id=session.id,
-                    name="chat_reply",
-                    kind=SpanKind.FLOW_METHOD,
-                ),
-                TraceSpan(
-                    id="span-tool", session_id=session.id, name="tool_call", kind=SpanKind.TOOL
-                ),
-            ]
-        )
-        rows, _ = await traces.list_spans(kind=SpanKind.TOOL, limit=10, offset=0)
-        assert len(rows) == 1
-        assert rows[0].kind == SpanKind.TOOL
-
-    async def test_list_spans_paginates(self, sessions, traces):
-        session = await _new_session(sessions)
-        await traces.add_spans(
-            [
-                TraceSpan(
-                    id=f"span-{i}",
-                    session_id=session.id,
-                    name=f"span-{i}",
-                    kind=SpanKind.FLOW_METHOD,
-                )
-                for i in range(3)
-            ]
-        )
-        rows, has_more = await traces.list_spans(limit=2, offset=0)
-        assert len(rows) == 2
-        assert has_more is True
-
-    async def test_thread_ids_for_sessions_maps_each_session_to_its_thread(self, sessions, traces):
-        a = await _new_session(sessions)
-        b = await _new_session(sessions, kind=TraceSessionKind.EVAL)
-
-        result = await traces.thread_ids_for_sessions([a.id, b.id])
-        assert result == {a.id: "t-1", b.id: "t-1"}
-
-    async def test_thread_ids_for_sessions_empty_input_returns_empty_dict(self, traces):
-        assert await traces.thread_ids_for_sessions([]) == {}
-
     async def test_scores_scoped_to_session(self, sessions, traces):
         a = await _new_session(sessions)
         b = await _new_session(sessions)
@@ -264,82 +166,35 @@ class TestSpansAndScores:
         )
         assert await traces.scores_for_session(b.id) == []
 
-    async def test_aggregate_for_sessions_sums_cost_and_tokens_counts_all_spans(
-        self, sessions, traces
-    ):
+    async def test_aggregate_for_sessions_sums_cost_and_tokens(self, sessions, traces):
         session = await _new_session(sessions)
-        await traces.add_spans(
+        await traces.add_usage(
             [
-                TraceSpan(
-                    id="span-attempt-1",
-                    session_id=session.id,
-                    name="model_attempt",
-                    kind=SpanKind.MODEL_ATTEMPT,
-                    input_tokens=100,
-                    output_tokens=20,
-                    cost_usd=0.002,
-                ),
-                TraceSpan(
-                    id="span-attempt-2",
-                    session_id=session.id,
-                    name="model_attempt",
-                    kind=SpanKind.MODEL_ATTEMPT,
-                    input_tokens=50,
-                    output_tokens=10,
-                    cost_usd=0.001,
-                ),
-                TraceSpan(
-                    id="span-flow",
-                    session_id=session.id,
-                    name="chat_reply",
-                    kind=SpanKind.FLOW_METHOD,
-                ),
+                _usage(session.id, id="u1", input_tokens=100, output_tokens=20, cost_usd=0.002),
+                _usage(session.id, id="u2", input_tokens=50, output_tokens=10, cost_usd=0.001),
             ]
         )
 
-        aggregates = await traces.aggregate_for_sessions([session.id])
-
-        agg = aggregates[session.id]
-        assert agg["span_count"] == 3
+        agg = (await traces.aggregate_for_sessions([session.id]))[session.id]
+        assert agg["call_count"] == 2
         assert agg["total_cost_usd"] == pytest.approx(0.003)
         assert agg["total_tokens"] == 180
 
-    async def test_aggregate_for_sessions_none_when_no_span_carries_a_value(self, sessions, traces):
+    async def test_aggregate_for_sessions_none_when_no_row_carries_a_value(self, sessions, traces):
         session = await _new_session(sessions)
-        await traces.add_spans(
-            [
-                TraceSpan(
-                    id="span-flow",
-                    session_id=session.id,
-                    name="chat_reply",
-                    kind=SpanKind.FLOW_METHOD,
-                )
-            ]
-        )
+        await traces.add_usage([_usage(session.id, id="u1")])  # no tokens/cost
 
-        aggregates = await traces.aggregate_for_sessions([session.id])
-
-        agg = aggregates[session.id]
-        assert agg["span_count"] == 1
+        agg = (await traces.aggregate_for_sessions([session.id]))[session.id]
+        assert agg["call_count"] == 1
         assert agg["total_cost_usd"] is None
         assert agg["total_tokens"] is None
 
     async def test_aggregate_for_sessions_scoped_to_requested_ids(self, sessions, traces):
         a = await _new_session(sessions)
         b = await _new_session(sessions)
-        await traces.add_spans(
-            [
-                TraceSpan(
-                    id="span-a", session_id=a.id, name="chat_reply", kind=SpanKind.FLOW_METHOD
-                ),
-                TraceSpan(
-                    id="span-b", session_id=b.id, name="chat_reply", kind=SpanKind.FLOW_METHOD
-                ),
-            ]
-        )
+        await traces.add_usage([_usage(a.id, id="ua"), _usage(b.id, id="ub")])
 
         aggregates = await traces.aggregate_for_sessions([a.id])
-
         assert set(aggregates) == {a.id}
 
     async def test_aggregate_for_sessions_empty_ids_returns_empty_dict(self, traces):
@@ -352,13 +207,11 @@ class TestAggregateTokensForRange:
 
     async def test_sums_overall_and_breaks_down_by_model(self, sessions, traces):
         session = await _new_session(sessions)
-        await traces.add_spans(
+        await traces.add_usage(
             [
-                TraceSpan(
-                    id="span-a",
-                    session_id=session.id,
-                    name="openrouter:openai/gpt-4o",
-                    kind=SpanKind.MODEL_ATTEMPT,
+                _usage(
+                    session.id,
+                    id="u-a",
                     model_id="openrouter:openai/gpt-4o",
                     provider="openrouter",
                     outcome="success",
@@ -367,11 +220,9 @@ class TestAggregateTokensForRange:
                     cost_usd=0.002,
                     started_at=datetime(2026, 6, 1, 5, 0, 0),
                 ),
-                TraceSpan(
-                    id="span-a2",
-                    session_id=session.id,
-                    name="openrouter:openai/gpt-4o",
-                    kind=SpanKind.MODEL_ATTEMPT,
+                _usage(
+                    session.id,
+                    id="u-a2",
                     model_id="openrouter:openai/gpt-4o",
                     provider="openrouter",
                     outcome="failure",
@@ -380,11 +231,9 @@ class TestAggregateTokensForRange:
                     cost_usd=0.0,
                     started_at=datetime(2026, 6, 1, 5, 30, 0),
                 ),
-                TraceSpan(
-                    id="span-b",
-                    session_id=session.id,
-                    name="groq:llama-3.1-8b",
-                    kind=SpanKind.MODEL_ATTEMPT,
+                _usage(
+                    session.id,
+                    id="u-b",
                     model_id="groq:llama-3.1-8b",
                     provider="groq",
                     outcome="success",
@@ -392,13 +241,6 @@ class TestAggregateTokensForRange:
                     output_tokens=10,
                     cost_usd=0.0,
                     started_at=datetime(2026, 6, 1, 6, 0, 0),
-                ),
-                TraceSpan(
-                    id="span-c",
-                    session_id=session.id,
-                    name="chat_reply",
-                    kind=SpanKind.FLOW_METHOD,
-                    started_at=datetime(2026, 6, 1, 7, 0, 0),
                 ),
             ]
         )
@@ -426,29 +268,21 @@ class TestAggregateTokensForRange:
         assert models["groq:llama-3.1-8b"]["success_calls"] == 1
         assert models["groq:llama-3.1-8b"]["error_calls"] == 0
 
-    async def test_excludes_spans_outside_range(self, sessions, traces):
+    async def test_excludes_rows_outside_range(self, sessions, traces):
         session = await _new_session(sessions)
-        await traces.add_spans(
+        await traces.add_usage(
             [
-                TraceSpan(
-                    id="span-in",
-                    session_id=session.id,
-                    name="openrouter:openai/gpt-4o",
-                    kind=SpanKind.MODEL_ATTEMPT,
-                    model_id="openrouter:openai/gpt-4o",
-                    provider="openrouter",
+                _usage(
+                    session.id,
+                    id="u-in",
                     input_tokens=10,
                     output_tokens=5,
                     cost_usd=0.001,
                     started_at=datetime(2026, 6, 1, 12, 0, 0),
                 ),
-                TraceSpan(
-                    id="span-out",
-                    session_id=session.id,
-                    name="openrouter:openai/gpt-4o",
-                    kind=SpanKind.MODEL_ATTEMPT,
-                    model_id="openrouter:openai/gpt-4o",
-                    provider="openrouter",
+                _usage(
+                    session.id,
+                    id="u-out",
                     input_tokens=999,
                     output_tokens=999,
                     cost_usd=9.0,
@@ -465,7 +299,7 @@ class TestAggregateTokensForRange:
         assert result["total_input_tokens"] == 10
         assert len(result["models"]) == 1
 
-    async def test_no_spans_in_range_returns_zeros(self, traces):
+    async def test_no_rows_in_range_returns_zeros(self, traces):
         result = await traces.aggregate_tokens_for_range(
             started_after=datetime(2099, 1, 1),
             started_before=datetime(2099, 1, 2),

@@ -4,12 +4,11 @@ same boilerplate row."""
 from pkg.utils import uuid7
 from storages import (
     DailyStat,
+    LlmUsage,
     ScoreType,
-    SpanKind,
     TraceScore,
     TraceSession,
     TraceSessionKind,
-    TraceSpan,
 )
 
 
@@ -19,18 +18,21 @@ def make_trace_session(**overrides) -> TraceSession:
     return TraceSession(**fields)
 
 
-def make_trace_span(*, session_id: str, **overrides) -> TraceSpan:
-    # `TraceSpan.id` has no default (it's OTel's own span id in production,
-    # set by `_span_to_row`) — tests that don't care about parent/child
-    # linkage just need a unique value here.
+def make_llm_usage(*, session_id: str, **overrides) -> LlmUsage:
+    # `LlmUsage.id` has no default (it's OTel's own span id in production,
+    # set by `UsageSpanProcessor`) — tests that don't care just need a
+    # unique value. Defaults describe a successful model attempt, since
+    # that's what a row represents (the old FLOW_METHOD span kind is gone —
+    # only model attempts land in `llm_usage` now).
     fields = {
         "id": uuid7(),
         "session_id": session_id,
-        "name": "flow_method",
-        "kind": SpanKind.FLOW_METHOD,
+        "model_id": "openai:gpt-4o",
+        "provider": "openai",
+        "outcome": "success",
     }
     fields.update(overrides)
-    return TraceSpan(**fields)
+    return LlmUsage(**fields)
 
 
 def make_trace_score(*, session_id: str, **overrides) -> TraceScore:

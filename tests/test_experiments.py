@@ -21,7 +21,7 @@ from storages import (
     ExperimentStatus,
     ScoreType,
     TraceScore,
-    TraceSpan,
+    LlmUsage,
 )
 from storages.postgres import PostgresExperimentStore, PostgresTraceStore
 
@@ -190,13 +190,14 @@ async def test_experiment_results_aggregates_tagged_sessions(sqlite_session_fact
                 ),
             ]
         )
-        await trace_store.add_spans(
+        await trace_store.add_usage(
             [
-                TraceSpan(
-                    id="span-1",
+                LlmUsage(
+                    id="usage-1",
                     session_id="s1",
-                    name="attempt",
-                    kind="MODEL_ATTEMPT",
+                    model_id="openai:gpt-4o",
+                    provider="openai",
+                    outcome="success",
                     cost_usd=0.02,
                 )
             ]

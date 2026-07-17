@@ -341,6 +341,13 @@ class HatchetSettings(BaseSettings):
     # engine broadcasts — e.g. the containerized backend under `just up-app`
     # (hatchet:7077 on the compose network, not the token's localhost:7077).
     hatchet_client_host_port: str = ""
+    # Engine gRPC + dashboard/API addresses baked into the fabricated local-dev
+    # token (`orchestrator.client._dev_token`) when HATCHET_CLIENT_TOKEN is
+    # unset. Only ever used offline — a real token carries its own address in
+    # its claims — but kept in env so it tracks the compose engine
+    # (`local/docker-compose.yml`'s hatchet-lite) rather than being hardcoded.
+    hatchet_dev_grpc_address: str = "localhost:7077"
+    hatchet_dev_server_url: str = "http://localhost:8888"
     # Chat turns one user may start per minute. The one-turn-at-a-time rule
     # is a separate, deliberately non-configurable concurrency key — 0 here
     # would be a kill switch, not a relaxation. Admin-triggered eval runs are

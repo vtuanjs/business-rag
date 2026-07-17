@@ -112,16 +112,6 @@ def _no_real_tool_routing_by_default(monkeypatch):
     monkeypatch.setattr("tools.router.embed_text", _no_embedding)
 
 
-@pytest.fixture(autouse=True)
-def _isolate_trace_archive_cache(tmp_path, monkeypatch):
-    """`observability.archive_query` caches downloaded archive Parquet files
-    on local disk keyed by `(table, day)` (ADR 0010) — real filesystem
-    state that would otherwise leak between tests using the same day/table
-    (e.g. one test's seeded archive blob getting served to a different
-    test's "no archive present" case). Point it at a fresh per-test dir."""
-    monkeypatch.setattr("observability.archive_query._CACHE_DIR", tmp_path / "trace_archive_cache")
-
-
 @pytest.fixture
 async def sqlite_engine():
     """In-memory SQLite engine with every table created — the storage-layer

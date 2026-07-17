@@ -41,6 +41,7 @@ from storages.postgres.models import (
     FeedbackRating,
     Figure,
     IngestionJob,
+    LlmUsage,
     RefreshToken,
     RetrievalEvalCaseResult,
     RetrievalEvalCaseRow,
@@ -49,14 +50,12 @@ from storages.postgres.models import (
     TrainingExample,
     TrainingExampleStatus,
     SemanticCacheEntry,
-    SpanKind,
     SyncedCriterion,
     SyncedPrompt,
     SyncedPromptVersion,
     TraceScore,
     TraceSession,
     TraceSessionKind,
-    TraceSpan,
     UploadedFile,
     User,
 )
@@ -824,22 +823,6 @@ class SessionStore(Protocol):
 
     async def get(self, session_id: str) -> TraceSession | None: ...
 
-    async def stamp_archived(
-        self,
-        *,
-        started_after: datetime,
-        started_before: datetime,
-        archive_key: str,
-        archived_at: datetime,
-    ) -> int:
-        """Bulk-mark every session in `[started_after, started_before)` as
-        archived — called by `observability.archive` (ADR 0010) once it has
-        verified that day's `trace_spans`/`trace_scores` partitions are
-        safely exported to RustFS and dropped, so `/admin`'s session detail
-        stops querying rows that no longer exist. Returns the row count
-        stamped."""
-        ...
-
     async def count_created_between(
         self, *, started_after: datetime, started_before: datetime
     ) -> int:
@@ -876,47 +859,29 @@ class JobCheckpointStore(Protocol):
 
 
 class TraceStore(Protocol):
-    """Contract for `trace_spans`/`trace_scores`. `add_spans`/`add_scores` are
-    the OTel Postgres exporter's bulk write path; the `*_for_session` reads
-    back a session's waterfall for `/admin`. Kept separate from `SessionStore`
-    so the exporter can append spans without touching session lifecycle.
-    `list_spans` backs the flat, cross-session observation list (Langfuse's
-    "Tracing" table — one row per span, not per session)."""
+    """Contract for `llm_usage`/`trace_scores` — the two things this database
+    keeps of a traced interaction now that span waterfalls live in Jaeger
+    instead (ADR 0021). `add_usage`/`add_scores` are the OTel exporter's write
+    path. Kept separate from `SessionStore` so the exporter can append usage
+    without touching session lifecycle."""
 
-    async def add_spans(self, spans: Sequence[TraceSpan]) -> None: ...
+    async def add_usage(self, rows: Sequence[LlmUsage]) -> None: ...
 
     async def add_scores(self, scores: Sequence[TraceScore]) -> None: ...
 
-    async def spans_for_session(self, session_id: str) -> Sequence[TraceSpan]: ...
-
     async def scores_for_session(self, session_id: str) -> Sequence[TraceScore]: ...
 
-    async def list_spans(
-        self,
-        *,
-        kind: SpanKind | None = None,
-        limit: int,
-        offset: int,
-    ) -> tuple[Sequence[TraceSpan], bool]: ...
-
-    async def thread_ids_for_sessions(self, session_ids: Sequence[str]) -> dict[str, str | None]:
-        """`{session_id: thread_id}` for each id in `session_ids` — batched
-        lookup so the flat span list (`list_spans`) can show a span's owning
-        thread without an N+1 query per row."""
-        ...
-
     async def aggregate_for_sessions(self, session_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
-        """`{session_id: {"span_count": int, "total_cost_usd": float | None,
+        """`{session_id: {"call_count": int, "total_cost_usd": float | None,
         "total_tokens": int | None}}` for each id in `session_ids`, computed
-        live from `trace_spans` (`SUM`/`COUNT` grouped by `session_id`) rather
+        live from `llm_usage` (`SUM`/`COUNT` grouped by `session_id`) rather
         than read off `TraceSession`'s own roll-up columns — those are left
         `None`/`0` at session-close time (`observability.otel.open_session`)
-        since spans are still being written by fire-and-forget background
+        since usage rows are still being written by fire-and-forget background
         tasks when the session ends, so they're never a reliable source.
-        `total_cost_usd`/`total_tokens` are `None` (not `0`) when no span in
-        the session carries a value, matching `TraceSpan`'s own null-means-
-        "not applicable to this span kind" convention. A session id with no
-        spans yet is simply absent from the returned dict."""
+        `total_cost_usd`/`total_tokens` are `None` (not `0`) when no row in
+        the session carries a value. A session id with no model attempts is
+        simply absent from the returned dict."""
         ...
 
     async def session_ids_for_score(
@@ -952,32 +917,32 @@ class TraceStore(Protocol):
         self, *, started_after: datetime, started_before: datetime
     ) -> dict[str, float]:
         """`{"count": int, "error_rate": float, "avg_duration_ms": float,
-        "p95_duration_ms": float}` over `MODEL_ATTEMPT` spans started in
+        "p95_duration_ms": float}` over `llm_usage` rows started in
         `[started_after, started_before)` — the latency/error drift signals.
-        Zeros when the range has no model-attempt spans."""
+        Zeros when the range has no model attempts."""
         ...
 
     async def latency_stats_for_sessions(self, session_ids: Sequence[str]) -> dict[str, float]:
-        """Same shape as `latency_stats_for_range`, but over the
-        `MODEL_ATTEMPT` spans of the given sessions — `experiments.canary`'s
-        per-variant health signals. Zeros for an empty/span-less set."""
+        """Same shape as `latency_stats_for_range`, but over the `llm_usage`
+        rows of the given sessions — `experiments.canary`'s per-variant health
+        signals. Zeros for an empty/usage-less set."""
         ...
 
     async def aggregate_tokens_for_range(
         self, *, started_after: datetime, started_before: datetime
     ) -> dict[str, Any]:
-        """Aggregates `MODEL_ATTEMPT` `trace_spans` (the only kind carrying
-        `model_id`/tokens/cost) started in `[started_after, started_before)`,
-        both overall and broken down per `"provider:model"` —
+        """Aggregates `llm_usage` rows started in
+        `[started_after, started_before)`, both overall and broken down per
+        `"provider:model"` —
         `observability.daily_stats`'s source query for one UTC day. Returns
         `{"total_input_tokens": int, "total_output_tokens": int,
         "total_cost_usd": float, "models": [{"model_id": str,
         "provider": str | None, "input_tokens": int, "output_tokens": int,
         "cost_usd": float, "success_calls": int, "error_calls": int}, ...]}`
-        — zeros/empty list when no span in range carries a `model_id`.
-        `success_calls`/`error_calls` count spans by `TraceSpan.outcome`
+        — zeros/empty list when no row in range carries a `model_id`.
+        `success_calls`/`error_calls` count rows by `LlmUsage.outcome`
         (`"success"` vs. anything else — `"failure"`/`"skipped_circuit_open"`);
-        a span with no `outcome` set counts toward neither."""
+        a row with no `outcome` set counts toward neither."""
         ...
 
 

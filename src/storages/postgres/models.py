@@ -770,14 +770,20 @@ class ScoreType(StrEnum):
 
 
 class TraceSession(SQLModel, table=True):
-    """One logical interaction — the root every `TraceSpan`/`TraceScore` hangs
-    off. Replaces a Langfuse *trace* with a row in our own Postgres so `/admin`
-    can browse and join it against the rest of the operational data (ADR 0008).
-    Seeded from the request/thread/user context already propagated by
-    `middlewares` + `pkg.logging_utils`, so a session links back to the request
-    that produced it. Roll-up columns are denormalized on session end so the
-    list view needn't aggregate child spans. Plain string enum + no vector
-    columns, same SQLite-friendliness as `ToolEscalation`."""
+    """One logical interaction — the correlation root every `LlmUsage` row and
+    `TraceScore` hangs off (ADR 0008), and the join key experiment/drift
+    analysis reads (`experiments.service`, `observability.drift`).
+
+    Its `id` is the Hatchet `workflow_run_id` when the work ran as a task
+    (ADR 0021), so the same id resolves in the Hatchet dashboard and in
+    Jaeger; non-task entry points (`just eval`, `just ingest`) fall back to a
+    generated `uuid7()`. Seeded from the request/thread/user context already
+    propagated by `middlewares` + `pkg.logging_utils`, so a session links back
+    to the request that produced it.
+
+    Note this no longer roots a *span* tree: span waterfalls live in Jaeger
+    (sampled), not this database. What stays here is what has to be complete
+    and queryable — token/cost (`LlmUsage`) and quality (`TraceScore`)."""
 
     __tablename__ = "trace_sessions"
 
@@ -794,52 +800,47 @@ class TraceSession(SQLModel, table=True):
     span_count: int = Field(default=0)
     started_at: datetime = Field(default_factory=naive_utcnow, index=True)
     ended_at: datetime | None = Field(default=None)
-    # Set by the archiver (`observability/archive.py`, ADR 0010) once every
-    # `trace_spans`/`trace_scores` row for this session's day has been
-    # exported+verified in RustFS and its source partition dropped — lets
-    # `/admin`'s session detail show an archive pointer instead of querying
-    # spans/scores that no longer exist.
-    archived_at: datetime | None = Field(default=None, index=True)
-    archive_key: str | None = Field(default=None)
 
 
-class TraceSpan(SQLModel, table=True):
-    """One span within a `TraceSession`. Carries the
-    `ai_gateway.tracing.CallEvent` fields directly for `MODEL_ATTEMPT` spans.
-    `error` is PII-redacted before it's written, the same stance
-    `ai_gateway.tracing.LoggingTracer` holds — no raw prompt/completion text
-    ever lands here. `attributes` is a free-form JSON bag for span-kind-specific
-    detail (tool name, cache key shape, ...).
+class LlmUsage(SQLModel, table=True):
+    """One model attempt's billing + latency facts — what this database keeps
+    of a chat turn now that full span waterfalls go to Jaeger instead
+    (ADR 0021, superseding ADR 0010's archive machinery).
 
-    `id`/`parent_id` are OTel's own span-id space (16 hex chars,
-    `f"{span_id:016x}"`, set by `_span_to_row` — not `pkg.utils.uuid7()`,
-    deliberately: reusing the id OTel already assigned the span means a
-    child's `parent_id` resolves directly against its parent row's `id`, no
-    second join key needed to reconstruct the parent/child tree within one
-    session (`/admin`'s trace waterfall).
+    Written by `observability.otel.UsageSpanProcessor` from the attributes
+    `ai_gateway.tracing.OtelTracer` already puts on a `MODEL_ATTEMPT` span —
+    that tracer is the only source of this data, since Hatchet's own
+    instrumentation sees task boundaries and knows nothing about model calls.
+    One row per *attempt*, so a fallback chain that retried three providers
+    writes three rows; that's deliberate, since the cost of a failed attempt
+    is still real money.
 
-    Native-partitioned by day on `started_at` (ADR 0010, `pg_partman`) —
-    Postgres requires the partition key in the primary key, hence the
-    composite `(id, started_at)` PK rather than bare `id`. Collision risk is
-    unchanged in practice: `id` is already OTel's random 64-bit span id."""
+    Unlike the trace export, this is **never sampled**: `/admin/stats` and
+    `daily_stats` are spend figures, and a 10% sample of spend is not a
+    number anyone can act on. `duration_ms`/`outcome` are here rather than
+    inferred because `observability.drift` computes p95 latency and error
+    rate from them.
 
-    __tablename__ = "trace_spans"
+    Native-partitioned by day on `started_at` (`pg_partman`) — Postgres
+    requires the partition key in the primary key, hence the composite
+    `(id, started_at)` PK. Retention is pg_partman's own partition drop
+    (TRACE_RETENTION_DAYS); there is no archiver any more.
+
+    `id` is OTel's own span-id space (16 hex chars), not `uuid7()`, so a row
+    can be matched back to the span it came from in Jaeger."""
+
+    __tablename__ = "llm_usage"
 
     id: str = Field(primary_key=True)
     session_id: str = Field(foreign_key="trace_sessions.id", index=True)
-    parent_id: str | None = Field(default=None, index=True)
-    name: str
-    kind: SpanKind = Field(sa_column=Column(String, nullable=False, index=True))
-    model_id: str | None = Field(default=None)
-    provider: str | None = Field(default=None)
+    model_id: str | None = Field(default=None, index=True)
+    provider: str | None = Field(default=None, index=True)
     outcome: str | None = Field(default=None)  # success | failure | skipped_circuit_open
     input_tokens: int | None = Field(default=None)
     output_tokens: int | None = Field(default=None)
     cost_usd: float | None = Field(default=None)
     ttft_ms: float | None = Field(default=None)
     duration_ms: float | None = Field(default=None)
-    error: str | None = Field(default=None)
-    attributes: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
     started_at: datetime = Field(default_factory=naive_utcnow, primary_key=True, index=True)
 
 
@@ -850,8 +851,12 @@ class TraceScore(SQLModel, table=True):
     `Criterion` result, now queryable in our own DB rather than only in
     Langfuse. `value_num` xor `value_str` per `data_type`.
 
-    Native-partitioned by day on `created_at` (ADR 0010, `pg_partman`),
-    same composite-PK rationale as `TraceSpan`."""
+    Never sampled — `observability.drift` compares a 7-day window against a
+    21-day baseline, so gaps would show up as drift that isn't there.
+
+    Native-partitioned by day on `created_at` (`pg_partman`), same
+    composite-PK rationale as `LlmUsage`; retention is partman's own drop
+    (TRACE_RETENTION_DAYS), not an archiver (ADR 0021)."""
 
     __tablename__ = "trace_scores"
 
