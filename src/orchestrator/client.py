@@ -1,0 +1,74 @@
+"""The single shared Hatchet client every task in this repo registers on
+(ADR 0020) — the replacement for the old `celery_app.py`.
+
+Why a module-level client rather than a lazy factory: `@hatchet.task(...)`
+is a decorator, so every task module needs a live client *at import time*.
+There is no seam at which a lazily-built one could be injected.
+
+`_dev_token()` is this module's equivalent of the old Celery broker's
+`"redis://localhost:6380/0"` fallback: an unset `HATCHET_CLIENT_TOKEN` means
+"assume the engine `just up` starts". It has to be a *structurally valid*
+JWT rather than a placeholder string because `ClientConfig` decodes the
+token's claims to find the engine's address (a plain string raises `Token
+must be a valid JWT` at import). Constructing a client never opens a
+connection, so this keeps `import api.app` — and therefore the whole test
+suite — working with no token, no engine and no network, exactly as
+`.claude/rules/style-and-tests.md` requires.
+
+It is not a working credential, though, and nothing pretends otherwise: the
+embedded worker refuses to start without a real token
+(`orchestrator.worker`), and a dispatch with no engine fails loudly at call
+time the way Celery's would with no broker. Unlike `REDIS_URL` (an optional
+cache), Hatchet is a hard requirement once anything is actually enqueued.
+"""
+
+import base64
+import json
+
+from hatchet_sdk import ClientConfig, Hatchet
+
+from settings import get_hatchet_settings
+
+_DEFAULT_GRPC_ADDRESS = "localhost:7077"
+_DEFAULT_SERVER_URL = "http://localhost:8080"
+
+
+def _b64(payload: dict) -> str:
+    return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+
+
+def _dev_token() -> str:
+    """A syntactically valid, cryptographically meaningless JWT pointing at
+    the local compose engine. Never accepted by a real engine — it only has
+    to survive `ClientConfig`'s claim decoding so imports work offline."""
+    header = _b64({"alg": "HS256", "typ": "JWT"})
+    claims = _b64(
+        {
+            "server_url": _DEFAULT_SERVER_URL,
+            "grpc_broadcast_address": _DEFAULT_GRPC_ADDRESS,
+            "sub": "local-dev",
+        }
+    )
+    return f"{header}.{claims}.unsigned"
+
+
+def has_real_token() -> bool:
+    """Whether a real engine credential is configured. `orchestrator.worker`
+    gates on this so a keyless dev/test process doesn't spawn a worker that
+    can only ever fail to authenticate."""
+    return bool(get_hatchet_settings().hatchet_client_token)
+
+
+def _build_config() -> ClientConfig:
+    settings = get_hatchet_settings()
+    host_port = settings.hatchet_client_host_port
+    return ClientConfig(
+        token=settings.hatchet_client_token or _dev_token(),
+        # Only override when set — otherwise leave the address the token's
+        # own claims carry, which is right everywhere except the compose
+        # network (see HatchetSettings.hatchet_client_host_port).
+        **({"host_port": host_port} if host_port else {}),
+    )
+
+
+hatchet = Hatchet(config=_build_config())

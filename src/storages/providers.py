@@ -446,7 +446,7 @@ async def get_eval_run_store() -> AsyncIterator[EvalRunStore]:
 
 @asynccontextmanager
 async def get_retrieval_eval_catalog_store() -> AsyncIterator[RetrievalEvalCatalogStore]:
-    """`RetrievalEvalCatalogStore` for the Celery run task, which opens its own
+    """`RetrievalEvalCatalogStore` for the Hatchet run task, which opens its own
     session (no ambient request), same shape as `get_eval_catalog_store`."""
     async with new_session_factory()() as session:
         yield PostgresRetrievalEvalCatalogStore(session)
@@ -454,7 +454,7 @@ async def get_retrieval_eval_catalog_store() -> AsyncIterator[RetrievalEvalCatal
 
 @asynccontextmanager
 async def get_retrieval_eval_run_store() -> AsyncIterator[RetrievalEvalRunStore]:
-    """`RetrievalEvalRunStore` for the Celery run task + the startup reconcile
+    """`RetrievalEvalRunStore` for the Hatchet run task + the startup reconcile
     sweep — outlives the POST that starts it, so it opens its own session like
     `get_eval_run_store`."""
     async with new_session_factory()() as session:
@@ -533,7 +533,7 @@ async def get_training_example_store() -> AsyncIterator[TrainingExampleStore]:
 
 @asynccontextmanager
 async def get_finetune_job_store() -> AsyncIterator[FineTuneJobStore]:
-    """`FineTuneJobStore` for the `finetune.tasks` Celery worker (the training
+    """`FineTuneJobStore` for the `finetune.tasks` Hatchet worker (the training
     run outlives the POST that starts it) — own-session, same reasoning as
     `get_eval_run_store`."""
     async with new_session_factory()() as session:

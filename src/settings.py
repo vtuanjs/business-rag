@@ -1,9 +1,15 @@
-"""RAG-specific settings: how each capability maps to a model tier.
+"""App-policy settings — the source of truth for this app's own env.
 
-The gateway (`ai_gateway.settings.Settings`) only knows about generic model
-tiers and their fallback chains — it has no notion of "chat" or
-"contextualize". Mapping those RAG capabilities onto tiers is app policy, so
-it lives here instead.
+`RagSettings`: how each capability maps to a model tier. The gateway
+(`ai_gateway.settings.Settings`) only knows about generic model tiers and
+their fallback chains — it has no notion of "chat" or "contextualize".
+Mapping those RAG capabilities onto tiers is app policy, so it lives here.
+
+`HatchetSettings`: how the orchestrator connects and what it throttles
+(ADR 0020). A separate class rather than more fields on `RagSettings`
+because none of it is tier/model policy, but the same module because env
+configuration for this app is declared in one place — `orchestrator/`
+reads these rather than reaching into `os.environ` itself.
 """
 
 from functools import lru_cache
@@ -311,3 +317,37 @@ class RagSettings(BaseSettings):
 @lru_cache
 def get_settings() -> RagSettings:
     return RagSettings()
+
+
+class HatchetSettings(BaseSettings):
+    """Orchestrator connection + throttling policy (ADR 0020). Read by
+    `orchestrator/`, which is the only package that imports `hatchet_sdk`."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Minted by `just hatchet-token`. Empty falls back to a fabricated
+    # local-dev token pointing at `just up`'s engine (see
+    # `orchestrator.client`) purely so imports and the offline test suite
+    # work with no engine; it is not a working credential, and the embedded
+    # worker deliberately refuses to start without a real one rather than
+    # retry-looping against an engine it can never authenticate to.
+    hatchet_client_token: str = ""
+    # Overrides the engine address carried in the token's own claims. Only
+    # needed where the client can't reach the engine at the address the
+    # engine broadcasts — e.g. the containerized backend under `just up-app`
+    # (hatchet:7077 on the compose network, not the token's localhost:7077).
+    hatchet_client_host_port: str = ""
+    # Chat turns one user may start per minute. The one-turn-at-a-time rule
+    # is a separate, deliberately non-configurable concurrency key — 0 here
+    # would be a kill switch, not a relaxation. Admin-triggered eval runs are
+    # exempt from both (`evals.tasks`).
+    hatchet_chat_rate_limit: int = 10
+
+
+@lru_cache
+def get_hatchet_settings() -> HatchetSettings:
+    return HatchetSettings()

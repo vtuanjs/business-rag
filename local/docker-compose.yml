@@ -69,6 +69,74 @@ services:
       timeout: 5s
       retries: 10
 
+  # Hatchet — durable orchestration engine (ADR 0020): every background job
+  # *and* each chat turn runs as a Hatchet task. Unlike the Celery worker it
+  # replaces, there is no worker container here — the worker is embedded in
+  # the backend process itself (`api.app`'s lifespan), so this is only the
+  # engine/control plane.
+  #
+  # `hatchet-lite` bundles engine + API + dashboard in one container and uses
+  # Postgres as its queue (no RabbitMQ), instead of the six-service full stack
+  # (engine/api/dashboard/migrate/setup-config/rabbitmq). It's documented as
+  # being for "development and low-volume use-cases" — the same local stand-in
+  # framing the rest of this file already takes (see the `worker` service this
+  # replaced, and ADR 0010's note about k8s CronJobs). Production is expected
+  # to run the full stack or the Helm chart; nothing in `src/` depends on which
+  # of the two is on the other end of HATCHET_CLIENT_TOKEN.
+  #
+  # Own Postgres rather than a second database in the `postgres` service above:
+  # that image is custom-built and tuned for the app (pg_partman preloaded, its
+  # bgw pinned to the `rag` role/db), and Hatchet's own migrations have no
+  # business sharing that lifecycle.
+  hatchet-postgres:
+    image: postgres:15.6
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hatchet
+      POSTGRES_PASSWORD: hatchet
+      POSTGRES_DB: hatchet
+    ports:
+      - "5434:5432"
+    volumes:
+      - hatchetpgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hatchet -d hatchet"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  hatchet:
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:latest
+    restart: unless-stopped
+    depends_on:
+      hatchet-postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://hatchet:hatchet@hatchet-postgres:5432/hatchet
+      DATABASE_POSTGRES_HOST: hatchet-postgres
+      DATABASE_POSTGRES_PORT: "5432"
+      DATABASE_POSTGRES_USERNAME: hatchet
+      DATABASE_POSTGRES_PASSWORD: hatchet
+      DATABASE_POSTGRES_DB_NAME: hatchet
+      # Must be reachable from the *worker*, which runs inside the backend
+      # process — on the host under `just dev`, on the compose network under
+      # `just up-app`. localhost:7077 is the host-published port below.
+      SERVER_GRPC_BROADCAST_ADDRESS: localhost:7077
+      SERVER_GRPC_BIND_ADDRESS: 0.0.0.0
+      SERVER_URL: http://localhost:8888
+      SERVER_AUTH_COOKIE_INSECURE: "t"
+      SERVER_GRPC_INSECURE: "t"
+      # Your 14-day rotation: runs/events in a final state older than this are
+      # pruned by the engine itself (Go duration string — 336h = 14 days).
+      # Deliberately unrelated to the app DB's own 30-day retention on
+      # trace_scores/llm_usage, which drift's 7+21-day windows constrain.
+      SERVER_LIMITS_DEFAULT_TENANT_RETENTION_PERIOD: 336h
+    ports:
+      - "8888:8888"   # Hatchet dashboard (admin@example.com / Admin123!!)
+      - "7077:7077"   # gRPC — HATCHET_CLIENT_TOKEN's engine address
+    volumes:
+      - hatchetconfig:/config
+
   # Jaeger — self-hosted trace visualization UI, opt-in via the "obs" profile
   # (`just up-obs`, same "profiles: [...]" opt-in shape as "app" below) —
   # plain `just up` does not start it, since day-to-day debugging is already
@@ -135,6 +203,8 @@ services:
         condition: service_started
       redis:
         condition: service_started
+      hatchet:
+        condition: service_started
     env_file:
       - ../.env
     environment:
@@ -149,6 +219,14 @@ services:
       # and unresolvable (spans just fail to send, best-effort) unless the
       # "obs" profile's jaeger service is also up (`just up-obs`).
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      # The embedded Hatchet worker lives in this process. HATCHET_CLIENT_TOKEN
+      # itself comes from the mounted .env (`just hatchet-token` mints it), but
+      # the address baked into that token's claims is the engine's
+      # SERVER_GRPC_BROADCAST_ADDRESS — localhost:7077, correct for `just dev`
+      # on the host and wrong from inside the compose network. ClientConfig
+      # reads env with prefix HATCHET_CLIENT_, so this overrides just the
+      # address without reissuing a different token per environment.
+      HATCHET_CLIENT_HOST_PORT: hatchet:7077
       # Web is a separate origin (nginx on :8000, see below) — the browser
       # calls this backend directly (web/src/lib/config.js), so it needs
       # CORS to allow that origin with credentials (refresh-token cookie).
@@ -156,41 +234,10 @@ services:
     ports:
       - "3000:3000"
 
-  # Worker — one Celery worker (+ embedded Beat, `-B`) running every
-  # background job in this repo on the shared app (`celery_app.py`):
-  # admin-triggered eval-run cases (`evals.tasks`) and the daily trace-
-  # archive schedule (`observability.tasks`, ADR 0010, 00:00 UTC — the
-  # local/docker-compose stand-in for what's expected to be a k8s CronJob
-  # in production). One container instead of one per Celery-using package;
-  # see `celery_app.py`'s docstring. Same image as backend (just a
-  # different command), same "app" profile — without this service,
-  # POST /admin/evals/runs queues cases that never execute, and trace
-  # archival only ever runs via the backend's own startup catch-up check
-  # (`api.app`'s `lifespan`, `observability.scheduler.run_if_due`) or the
-  # manual `just archive-traces`.
-  worker:
-    build:
-      context: ..
-      dockerfile: Dockerfile
-    profiles: ["app"]
-    restart: unless-stopped
-    command: ["celery", "-A", "celery_app", "worker", "-B", "--loglevel=info", "--pool=solo"]
-    depends_on:
-      postgres:
-        condition: service_healthy
-      rustfs:
-        condition: service_started
-      redis:
-        condition: service_started
-    env_file:
-      - ../.env
-    environment:
-      DATABASE_URL: postgresql+asyncpg://rag:rag@postgres:5432/rag
-      RUSTFS_ENDPOINT_URL: http://rustfs:9000
-      RUSTFS_ACCESS_KEY: rustfsadmin
-      RUSTFS_SECRET_KEY: rustfsadmin
-      REDIS_URL: redis://redis:6379/0
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+  # (No worker service: the Hatchet worker is embedded in the backend process
+  # — `api.app`'s lifespan — so every background job and chat turn runs in the
+  # container above. This deliberately replaces the Celery worker + Beat
+  # container that used to live here; see ADR 0020.)
 
   # Web — nginx serving the built React UI. No proxy config: the browser
   # calls the backend directly at VITE_API_URL (baked in at build time, see
@@ -217,3 +264,5 @@ volumes:
   rustfslogs:
   redisdata:
   jaegerdata:
+  hatchetpgdata:
+  hatchetconfig:

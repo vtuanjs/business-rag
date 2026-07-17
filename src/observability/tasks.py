@@ -1,71 +1,58 @@
-"""Celery Beat schedule for the self-scheduled daily jobs (trace archive,
-daily-stats rollup, drift detection), run by the same
-worker container as `evals.tasks`'s eval-run task
-(`local/docker-compose.yml`'s `worker` service,
-`celery -A celery_app worker -B --loglevel=info --pool=solo`; `-B` embeds
-beat in that one process — the pragmatic choice for a couple of periodic
-tasks, no separate beat service/persistent schedule store needed). In
-production this container is expected to be replaced by a k8s CronJob
-invoking the same entry points on the same daily schedule — Celery Beat
-here is the local/docker-compose stand-in, not a permanent commitment to
-Celery for scheduling.
+"""Hatchet cron schedule for the self-scheduled daily jobs (daily-stats
+rollup, drift detection), run by the same embedded worker as `evals.tasks`'s
+eval-run task — `api.app`'s lifespan, in the backend process itself. There is
+no separate worker container any more (ADR 0020); the engine owns the
+schedule rather than a Beat sidecar, which is also what removes the "Beat is
+the local stand-in for a k8s CronJob" caveat this module used to carry.
 
-Registers its task/beat schedule on the *shared* app (`celery_app.py`),
-not its own `Celery(...)` instance — see that module's docstring for why
-one worker container now runs both this and `evals.tasks`'s task.
+Registers on the *shared* client (`orchestrator.client`), not its own — see that
+module's docstring for why one client lives in a standalone module rather
+than either package importing the other's.
 
-- `observability.scheduler.run_if_due` (ADR 0010) — the recurring "run
-  trace archival daily" trigger, not `archive_old_traces` directly: it's
-  the same claim-then-complete entry point `api.app`'s startup catch-up
-  check uses, so a missed/failed Beat fire and a backend restart both
-  self-heal through the identical, `JobCheckpointStore`-backed safety
-  mechanism rather than two different ones.
-- `observability.scheduler.run_daily_stats_if_due` — the recurring
-  "compute yesterday's `daily_stats` rollup" trigger, same shape and same
-  reasoning, plus its own backfill across missed days (see that function's
-  docstring).
+Both tasks call the `*_if_due` entry points (`observability.scheduler`), not
+the underlying jobs directly: those are the same claim-then-complete entry
+points `api.app`'s startup catch-up check uses, so a missed/failed cron fire
+and a backend restart both self-heal through the identical,
+`JobCheckpointStore`-backed mechanism rather than two different ones. That
+claim also still matters under Hatchet: several backend replicas each embed
+a worker, so a cron fire and a startup check can still race.
+
+The trace-archive task that used to live here is gone with the archiver
+itself (ADR 0021 supersedes ADR 0010): `trace_spans` no longer exists, and
+`trace_scores`/`llm_usage` retention is now pg_partman's own partition drop,
+which needs no application-side schedule.
 """
 
 import logging
+from datetime import timedelta
 
-from celery.schedules import crontab
 
-from celery_app import celery_app
-from observability.scheduler import run_daily_stats_if_due, run_drift_if_due, run_if_due
-from pkg.utils import run_async
+from orchestrator import Context, EmptyModel, hatchet
+from observability.scheduler import run_daily_stats_if_due, run_drift_if_due
 
 logger = logging.getLogger(__name__)
 
-celery_app.conf.beat_schedule = {
-    **celery_app.conf.beat_schedule,
-    "archive-traces-daily": {
-        "task": "observability.tasks.run_trace_archive",
-        "schedule": crontab(hour=0, minute=0),
-    },
-    "daily-stats-daily": {
-        "task": "observability.tasks.run_daily_stats",
-        "schedule": crontab(hour=0, minute=0),
-    },
-    "drift-detection-daily": {
-        "task": "observability.tasks.run_drift_detection",
-        "schedule": crontab(hour=1, minute=0),
-    },
-}
+# Both jobs aggregate a bounded window of rows (daily-stats backfills at most
+# the trailing 14 days; drift reads a 28-day window), so minutes, not the
+# SDK's 60s default — but nowhere near an hour.
+_EXECUTION_TIMEOUT = timedelta(minutes=30)
 
 
-@celery_app.task(name="observability.tasks.run_trace_archive")
-def run_trace_archive() -> None:
-    ran = run_async(run_if_due())
-    logger.info("trace archive task: ran=%s", ran)
-
-
-@celery_app.task(name="observability.tasks.run_daily_stats")
-def run_daily_stats() -> None:
-    computed = run_async(run_daily_stats_if_due())
+@hatchet.task(
+    name="daily-stats",
+    on_crons=["0 0 * * *"],
+    execution_timeout=_EXECUTION_TIMEOUT,
+)
+async def run_daily_stats(input: EmptyModel, ctx: Context) -> None:
+    computed = await run_daily_stats_if_due()
     logger.info("daily stats task: computed=%s", computed)
 
 
-@celery_app.task(name="observability.tasks.run_drift_detection")
-def run_drift_detection() -> None:
-    ran = run_async(run_drift_if_due())
+@hatchet.task(
+    name="drift-detection",
+    on_crons=["0 1 * * *"],
+    execution_timeout=_EXECUTION_TIMEOUT,
+)
+async def run_drift_detection(input: EmptyModel, ctx: Context) -> None:
+    ran = await run_drift_if_due()
     logger.info("drift detection task: ran=%s", ran)

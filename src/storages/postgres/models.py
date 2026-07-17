@@ -1065,7 +1065,7 @@ class EvalCaseResult(SQLModel, table=True):
     differ from the run's requested `model` when no single model was pinned.
     `session_id` links to the `TraceSession` this case produced, for
     drill-down from a result to its full trace. Unique on `(run_id, case_id)`
-    so a Celery case task redelivered after a worker crash (`task_acks_late`)
+    so a case task reassigned after a worker crash
     upserts in place instead of duplicating the row — see
     `PostgresEvalRunStore.add_result`. `passed` is `None` for a placeholder
     row written the moment the case's trace session opens, before the case
@@ -1397,7 +1397,7 @@ class FineTuneJob(SQLModel, table=True):
     plausible descending loss curve rather than calling a GPU) — but every
     surrounding artefact is real: the JSONL training file is built from real
     approved examples and stored in the object store (`training_file_key`),
-    the job lifecycle is durable and Celery-driven, and on success
+    the job lifecycle is durable and orchestrator-driven, and on success
     `result_model_id` is registered with the gateway so it prices/traces like
     any other model. `hyperparams`/`metrics` are JSON (`{epochs, learning_rate}`
     / `{final_loss, loss_curve, dataset_size}`)."""

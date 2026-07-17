@@ -53,7 +53,7 @@ _MODEL_CACHE: dict[str, Embeddings] = {}
 #
 # `threading.Lock` (not `asyncio.Lock`): the forward pass runs in a thread-pool
 # worker, and there can be several event loops in one process (the API's, plus
-# `pkg.utils.run_async`'s in a Celery task), so mutual exclusion has to be at
+# a background worker's), so mutual exclusion has to be at
 # the thread level. It's acquired *inside* the worker thread (see `embed_text`),
 # so a waiting caller never blocks its event loop. Serializing costs little:
 # these are CPU-bound calls on one shared model that already contended, and a

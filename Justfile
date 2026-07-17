@@ -11,37 +11,24 @@ init:
     mise install
     cd web && npm install
 
-# Start postgres/rustfs/redis, then the Celery eval-run worker (needed
-# whenever `/admin` triggers an eval run — without it, triggered runs queue
-# cases on Redis that never execute) in the background off the host
-# checkout, same pattern as `ollama-up`.
+# Start postgres/rustfs/redis + the Hatchet engine. No worker process to
+# babysit here any more: the Hatchet worker is embedded in the app itself
+# (`just dev`), so background jobs and chat run wherever the backend runs.
+# First run needs `just hatchet-token` to mint HATCHET_CLIENT_TOKEN into .env.
 up:
-    #!/usr/bin/env bash
-    set -euo pipefail
     docker compose -f local/docker-compose.yml up -d
-    mkdir -p logs
-    pid_file=/tmp/ai-tutor-eval-worker.pid
-    if [[ -f "$pid_file" ]] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then
-        echo "eval-worker already running (pid $(cat "$pid_file"))"
-        exit 0
-    fi
-    # Invoke the venv's celery binary directly (not `uv run celery ...`) so
-    # `$!` captures the actual worker process, not a wrapper whose child
-    # would otherwise be orphaned when `just down` kills only the wrapper.
-    .venv/bin/celery -A evals.tasks worker --loglevel=info --pool=solo \
-        > logs/eval-worker.log 2>&1 &
-    echo $! > "$pid_file"
-    disown
 
-# Stop postgres/rustfs/redis and the eval-run worker started by `just up`
+# Stop postgres/rustfs/redis + the Hatchet engine
 down:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [[ -f /tmp/ai-tutor-eval-worker.pid ]]; then
-        kill "$(cat /tmp/ai-tutor-eval-worker.pid)" 2>/dev/null || true
-        rm -f /tmp/ai-tutor-eval-worker.pid
-    fi
     docker compose -f local/docker-compose.yml down
+
+# Mint a Hatchet API token for the default tenant and print it. Paste the
+# result into .env as HATCHET_CLIENT_TOKEN (then `just encrypt-env`) — the
+# token's claims carry the engine address, so the client needs no other
+# config. Dashboard: http://localhost:8888 (admin@example.com / Admin123!!).
+hatchet-token:
+    docker compose -f local/docker-compose.yml exec hatchet \
+        /hatchet-admin token create --config /config --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52
 
 # Build and start the containerized app (backend + web, on top of infra
 # above) via the "app" profile in local/docker-compose.yml — a production-
@@ -92,47 +79,33 @@ db-makemigration message:
     uv run alembic revision --autogenerate -m "{{message}}"
 
 # Two-phase trace_spans/trace_scores archival (ADR 0010): export partitions
-# older than TRACE_ARCHIVE_RETENTION_DAYS (default 30) to Parquet in RustFS
-# and verify the upload (partition stays live); then drop a day's partition
-# once its export has sat verified for TRACE_DROP_ARCHIVE_DAYS more days
-# (default 3) — pg_partman itself only creates partitions, never touches
-# retention, so this is the only place trace data is actually deleted, and
-# only after that grace window. `just up-app`'s worker service (one Celery
-# worker + embedded Beat for every background job, celery_app.py) already
-# runs this daily at 00:00 UTC — a k8s CronJob in production — and
-# api.app's lifespan runs a catch-up check at backend startup as a
-# backstop. This recipe is a manual one-off: forcing a run, or when
-# running infra-only via `just up` with no worker/backend process up at
-# all. Needs Postgres + RustFS (`just up`).
-archive-traces:
-    uv run python -m observability.archive
-
 # Computes yesterday's `daily_stats` rollup (input/output tokens, cost,
 # threads/sessions created, per-model breakdown) plus any backfillable day
-# in the trailing window that's missing a completed job_checkpoints row —
-# same claim/catch-up mechanism as archive-traces. `just up-app`'s worker
-# service already runs this daily at 00:00 UTC; this recipe is a manual
-# one-off, same reasoning as archive-traces. Needs Postgres (`just up`).
+# in the trailing window that's missing a completed job_checkpoints row.
+# The app's embedded Hatchet worker already runs this daily at 00:00 UTC via
+# a cron task, and api.app's lifespan runs a catch-up check at startup; this
+# recipe is a manual one-off (forcing a run, or when running infra-only via
+# `just up` with no backend process at all). Needs Postgres (`just up`).
 daily-stats:
     uv run python -m observability.daily_stats_cli
 
 # Computes yesterday's drift report (recent-vs-baseline window comparison of
 # retrieval confidence, tool compliance, error rate, latency, cost, and
 # thumbs-down rate) and alerts on any breach (ADR 0016). Same claim/catch-up
-# mechanism as daily-stats; `just up-app`'s worker runs it daily. Manual
-# one-off. Needs Postgres (`just up`).
+# mechanism as daily-stats; the app's embedded Hatchet worker runs it daily.
+# Manual one-off. Needs Postgres (`just up`).
 drift:
     uv run python -m observability.drift_cli
 
 # Harvests curated training examples from thumbs feedback + passed eval cases
-# into the training_examples review queue (ADR 0015). Idempotent. `just up-app`'s
-# worker runs it daily; manual one-off here. Needs Postgres (`just up`).
+# into the training_examples review queue (ADR 0015). Idempotent. The app's
+# embedded Hatchet worker runs it daily; manual one-off here. Needs Postgres.
 harvest-feedback:
     uv run python -m feedback
 
 # Evaluates every RUNNING canary experiment once and promotes/rolls-back per
-# its guardrails (ADR 0014). `just up-app`'s worker runs it every 15 min;
-# manual one-off here. Needs Postgres (`just up`).
+# its guardrails (ADR 0014). The app's embedded Hatchet worker runs it every
+# 15 min; manual one-off here. Needs Postgres (`just up`).
 canary-check:
     uv run python -m experiments
 
@@ -170,16 +143,6 @@ dev:
     just sync-evals
     just sync-prompts
     uv run uvicorn api.app:app --reload --port 3000
-
-# Run the Celery worker that executes admin-triggered eval-run cases
-# (evals.tasks) in the foreground — `just up` already starts one in
-# the background automatically; use this to restart it standalone (e.g. after
-# it crashed) without tearing down the rest of `just up`. Needs Redis +
-# Postgres (`just up`) + REDIS_URL set. --pool=solo avoids prefork/asyncpg-
-# across-fork edge cases for this low-volume, occasional-run use case.
-eval-worker:
-    uv run celery -A evals.tasks worker --loglevel=info --pool=solo
-
 
 # Vite dev server for the React+antd web UI on :8000 (hot reload; calls the
 # backend on :3000 directly — run `just dev` alongside)

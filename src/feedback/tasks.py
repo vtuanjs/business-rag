@@ -1,21 +1,20 @@
-"""Celery Beat schedule + entry point for the daily training-data harvest,
-registered on the shared `celery_app` (see `celery_app.py`).
+"""Hatchet cron schedule + entry point for the daily training-data harvest,
+registered on the shared client (see `orchestrator.client`).
 
 `harvest_all` is also the function the admin "harvest now" action
 (`POST /admin/training-data/harvest`) and the FastAPI startup catch-up call.
 It's idempotent (every write is a `dedupe_key` upsert), so running it from
-Beat, a startup check, and an admin click on the same day just re-confirms the
+cron, a startup check, and an admin click on the same day just re-confirms the
 same rows — no claim/lock needed.
 """
 
 import logging
+from datetime import timedelta
 
-from celery.schedules import crontab
 
 from agents.checkpointer import open_checkpointed_graph, thread_history
-from celery_app import celery_app
 from feedback.harvest import harvest_eval_passes, harvest_feedback
-from pkg.utils import run_async
+from orchestrator import Context, EmptyModel, hatchet
 from storages.providers import (
     get_chat_feedback_store_bg,
     get_eval_catalog_store,
@@ -25,13 +24,9 @@ from storages.providers import (
 
 logger = logging.getLogger(__name__)
 
-celery_app.conf.beat_schedule = {
-    **celery_app.conf.beat_schedule,
-    "feedback-harvest-daily": {
-        "task": "feedback.tasks.run_harvest",
-        "schedule": crontab(hour=0, minute=30),
-    },
-}
+# Sweeps every thread with feedback plus every passed eval case; generous
+# relative to the SDK's 60s default since it scales with corpus size.
+_EXECUTION_TIMEOUT = timedelta(minutes=30)
 
 
 async def harvest_all() -> dict[str, int]:
@@ -67,7 +62,11 @@ async def harvest_all() -> dict[str, int]:
     return {"feedback": from_feedback, "eval": from_eval}
 
 
-@celery_app.task(name="feedback.tasks.run_harvest")
-def run_harvest() -> None:
-    counts = run_async(harvest_all())
+@hatchet.task(
+    name="feedback-harvest",
+    on_crons=["30 0 * * *"],
+    execution_timeout=_EXECUTION_TIMEOUT,
+)
+async def run_harvest(input: EmptyModel, ctx: Context) -> None:
+    counts = await harvest_all()
     logger.info("training-data harvest: %s", counts)

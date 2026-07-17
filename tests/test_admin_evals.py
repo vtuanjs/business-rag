@@ -1,13 +1,10 @@
 """API tests for the `/admin` eval surface (`api.admin`): suite
 list, case list, the selectable-model list, triggering a run, and reading
-run/result detail. Execution now happens per-case in Celery
-(`evals.tasks.run_eval_case_task`) rather than a single
-`BackgroundTasks` call — tests run Celery in eager mode
-(`task_always_eager`), which invokes each task inline and, thanks to
-`pkg.utils.run_async`'s thread-pool fallback for "a loop is already running on
-this thread", still blocks synchronously until done — so a triggered run is
-still fully processed by the time the POST response is asserted on, no
-different from the old `BackgroundTasks` behavior. The runner
+run/result detail. Execution happens per-case as a Hatchet task
+(`evals.tasks.run_eval_case_task`) rather than a single `BackgroundTasks`
+call — `_inline_dispatch` below replaces the task's dispatch with a direct
+`await` of its own body, so a triggered run is fully processed by the time
+the POST response is asserted on, with no engine and no network. The runner
 (`run_golden_set`) and the task's DB sink (`get_eval_run_store`) are
 stubbed — no live model calls, no real Postgres, same rule the rest of the
 suite follows."""
@@ -17,6 +14,7 @@ from datetime import timedelta
 
 import pytest
 
+from api import admin as admin_module
 from evals import tasks as tasks_module
 from evals.runner import EvalResult
 from pkg.utils import naive_utcnow
@@ -75,14 +73,22 @@ async def _seed_criteria(session_factory):
 
 
 @pytest.fixture(autouse=True)
-def _eager_celery():
-    """Run `.delay()` inline instead of publishing to a real Redis broker —
-    no network in the test suite."""
-    tasks_module.celery_app.conf.task_always_eager = True
-    tasks_module.celery_app.conf.task_eager_propagates = True
-    yield
-    tasks_module.celery_app.conf.task_always_eager = False
-    tasks_module.celery_app.conf.task_eager_propagates = False
+def _inline_dispatch(monkeypatch):
+    """Execute each case inline instead of enqueueing it on a real engine —
+    no network in the test suite. Patched at `api.admin`'s import site (the
+    dispatcher under test) and awaited directly, so the assertions still see
+    a fully-processed run."""
+
+    async def _run_inline(input, **kwargs):
+        await tasks_module._score_and_persist(
+            input.run_id,
+            input.total_count,
+            tasks_module.EvalCase.model_validate_json(input.case_payload),
+            model=input.model,
+            judge_model=input.judge_model,
+        )
+
+    monkeypatch.setattr(admin_module.run_eval_case_task, "aio_run_no_wait", _run_inline)
 
 
 @pytest.fixture(autouse=True)

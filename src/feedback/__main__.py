@@ -1,6 +1,7 @@
 """`just harvest-feedback` entry point — a manual one-off trigger for the
 training-data harvest (`feedback.tasks.harvest_all`), the same idempotent
-function Celery Beat and the FastAPI startup catch-up call. Needs Postgres.
+function the Hatchet cron and the FastAPI startup catch-up call. Needs
+Postgres.
 """
 
 import asyncio

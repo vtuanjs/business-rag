@@ -2,7 +2,7 @@
 
 A canary experiment ships a candidate variant to a small slice of traffic
 behind a `CanaryGuard` of metric ceilings. This job — run on a schedule
-(`experiments.tasks`, Celery Beat) — is what makes it a *canary* rather than
+(`experiments.tasks`, a Hatchet cron) — is what makes it a *canary* rather than
 just a small A/B: it watches the candidate arm's live health and, once enough
 sessions have accrued, either **promotes** it (clean) or **rolls it back**
 (a ceiling breached), transitioning the experiment out of `RUNNING` and

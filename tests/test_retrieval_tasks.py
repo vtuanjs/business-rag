@@ -40,11 +40,13 @@ def patch_task_stores(monkeypatch, sqlite_session_factory):
 
 @pytest.fixture
 def delayed(monkeypatch):
-    """Capture `.delay(...)` instead of hitting a real broker."""
+    """Capture the dispatch instead of hitting a real engine."""
     calls: list[str] = []
-    monkeypatch.setattr(
-        tasks_module.run_retrieval_eval_run_task, "delay", lambda run_id: calls.append(run_id)
-    )
+
+    async def _capture(input, **kwargs):
+        calls.append(input.run_id)
+
+    monkeypatch.setattr(tasks_module.run_retrieval_eval_run_task, "aio_run_no_wait", _capture)
     return calls
 
 

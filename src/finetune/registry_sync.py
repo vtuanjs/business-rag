@@ -1,7 +1,7 @@
 """Re-register every succeeded fine-tuned model with the gateway at startup.
 
 The gateway's fine-tuned registry (`ai_gateway.registry`) is process-local: a
-model registered by the Celery worker that ran the training isn't known to the
+model registered by the worker process that ran the training isn't known to the
 API process, and neither survives a restart. The durable record is
 `finetune_jobs` — so on startup the API (and any worker) replays every
 `SUCCEEDED` job's registration from that table. This is what makes a

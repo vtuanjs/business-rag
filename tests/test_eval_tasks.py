@@ -225,18 +225,18 @@ class TestReconcileStaleEvalRuns:
             )
 
         delayed = []
-        monkeypatch.setattr(
-            tasks_module.run_eval_case_task,
-            "delay",
-            lambda *args: delayed.append(args),
-        )
+
+        async def _capture(input, **kwargs):
+            delayed.append(input)
+
+        monkeypatch.setattr(tasks_module.run_eval_case_task, "aio_run_no_wait", _capture)
 
         await tasks_module.reconcile_stale_eval_runs()
 
         assert len(delayed) == 1
-        resubmitted_run_id, total_count, case_payload, model, judge_model = delayed[0]
-        assert resubmitted_run_id == run.id
-        assert EvalCase.model_validate_json(case_payload).id == "case-2"
+        resubmitted = delayed[0]
+        assert resubmitted.run_id == run.id
+        assert EvalCase.model_validate_json(resubmitted.case_payload).id == "case-2"
 
     async def test_does_not_resubmit_recent_running_run(
         self, sqlite_session_factory, patch_task_store, monkeypatch
@@ -248,11 +248,11 @@ class TestReconcileStaleEvalRuns:
             )
 
         delayed = []
-        monkeypatch.setattr(
-            tasks_module.run_eval_case_task,
-            "delay",
-            lambda *args: delayed.append(args),
-        )
+
+        async def _capture(input, **kwargs):
+            delayed.append(input)
+
+        monkeypatch.setattr(tasks_module.run_eval_case_task, "aio_run_no_wait", _capture)
 
         await tasks_module.reconcile_stale_eval_runs()
 
@@ -274,11 +274,11 @@ class TestReconcileStaleEvalRuns:
             )
 
         delayed = []
-        monkeypatch.setattr(
-            tasks_module.run_eval_case_task,
-            "delay",
-            lambda *args: delayed.append(args),
-        )
+
+        async def _capture(input, **kwargs):
+            delayed.append(input)
+
+        monkeypatch.setattr(tasks_module.run_eval_case_task, "aio_run_no_wait", _capture)
 
         await tasks_module.reconcile_stale_eval_runs()
 
@@ -298,16 +298,16 @@ class TestReconcileEvalRun:
             await run_store.add_result(_result_row(run.id, "case-1"))
 
         delayed = []
-        monkeypatch.setattr(
-            tasks_module.run_eval_case_task,
-            "delay",
-            lambda *args: delayed.append(args),
-        )
+
+        async def _capture(input, **kwargs):
+            delayed.append(input)
+
+        monkeypatch.setattr(tasks_module.run_eval_case_task, "aio_run_no_wait", _capture)
 
         resubmitted = await tasks_module.reconcile_eval_run(run.id)
 
         assert resubmitted == 1
-        assert EvalCase.model_validate_json(delayed[0][2]).id == "case-2"
+        assert EvalCase.model_validate_json(delayed[0].case_payload).id == "case-2"
 
     async def test_no_op_for_missing_run(self, sqlite_session_factory, patch_task_store):
         assert await tasks_module.reconcile_eval_run("does-not-exist") == 0
@@ -322,11 +322,11 @@ class TestReconcileEvalRun:
             )
 
         delayed = []
-        monkeypatch.setattr(
-            tasks_module.run_eval_case_task,
-            "delay",
-            lambda *args: delayed.append(args),
-        )
+
+        async def _capture(input, **kwargs):
+            delayed.append(input)
+
+        monkeypatch.setattr(tasks_module.run_eval_case_task, "aio_run_no_wait", _capture)
 
         assert await tasks_module.reconcile_eval_run(run.id) == 0
         assert delayed == []

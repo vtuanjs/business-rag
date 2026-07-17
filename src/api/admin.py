@@ -104,14 +104,18 @@ from evals.dataset_io import DatasetFormat, DatasetParseError, export_dataset, p
 from evals.retrieval import RetrievalEvalCase
 from evals.retrieval_dataset_io import export_retrieval_dataset, parse_retrieval_dataset
 from evals.retrieval_metrics import DEFAULT_K_VALUES
-from evals.retrieval_tasks import reconcile_retrieval_eval_run, run_retrieval_eval_run_task
+from evals.retrieval_tasks import (
+    RetrievalEvalRunInput,
+    reconcile_retrieval_eval_run,
+    run_retrieval_eval_run_task,
+)
 from evals.runner import select_cases
-from evals.tasks import reconcile_eval_run, run_eval_case_task
+from evals.tasks import EvalCaseInput, reconcile_eval_run, run_eval_case_task
 from experiments.models import ExperimentResults
 from experiments.service import experiment_results
 from feedback.tasks import harvest_all
 from finetune.jobs import create_finetune_job
-from finetune.tasks import run_finetune_job_task
+from finetune.tasks import FineTuneJobInput, run_finetune_job_task
 from auth import get_current_admin
 from observability.alerts import send_alert
 from observability.archive_query import query_archived_scores, query_archived_spans
@@ -524,13 +528,20 @@ async def trigger_eval_run(
             started_at=naive_utcnow(),
         )
     )
-    # One Celery task per case (not one task for the whole run) — durably
-    # queued on Redis, executed by `just eval-worker`; see
-    # `evals.tasks` for why this is what makes a crash mid-run cost
-    # at most the case in flight rather than the entire batch.
+    # One Hatchet task per case (not one task for the whole run) — durably
+    # queued on the engine, executed by the worker embedded in this process;
+    # see `evals.tasks` for why this is what makes a crash mid-run cost at
+    # most the case in flight rather than the entire batch, and why this
+    # fan-out is deliberately exempt from the chat task's rate limit.
     for case in cases:
-        run_eval_case_task.delay(
-            run.id, len(cases), case.model_dump_json(), body.model, body.judge_model
+        await run_eval_case_task.aio_run_no_wait(
+            EvalCaseInput(
+                run_id=run.id,
+                total_count=len(cases),
+                case_payload=case.model_dump_json(),
+                model=body.model,
+                judge_model=body.judge_model,
+            )
         )
     return _to_run_summary(run, suite.name)
 
@@ -1431,7 +1442,7 @@ async def update_training_example(
 
 @router.post("/training-data/harvest", response_model=HarvestResponse)
 async def trigger_harvest() -> HarvestResponse:
-    # Runs inline (not via Celery) so the admin sees the counts immediately;
+    # Runs inline (not via Hatchet) so the admin sees the counts immediately;
     # it's idempotent, so a concurrent scheduled run can't corrupt anything.
     counts = await harvest_all()
     return HarvestResponse(feedback=counts["feedback"], eval=counts["eval"])
@@ -1459,9 +1470,9 @@ async def create_finetune(
         created_by=current_admin.id,
         hyperparams=body.hyperparams,
     )
-    # The (simulated) training runs in the Celery worker — same
+    # The (simulated) training runs in the embedded Hatchet worker — same
     # durable-queue pattern as an eval run; see `finetune.tasks`.
-    run_finetune_job_task.delay(job.id)
+    await run_finetune_job_task.aio_run_no_wait(FineTuneJobInput(job_id=job.id))
     return FineTuneJobDetail.model_validate(job, from_attributes=True)
 
 
@@ -1707,9 +1718,9 @@ async def trigger_retrieval_eval_run(
             started_at=naive_utcnow(),
         )
     )
-    # One Celery task for the whole run (not one per case, unlike the
+    # One Hatchet task for the whole run (not one per case, unlike the
     # answer-quality path) — see `evals.retrieval_tasks`' docstring for why.
-    run_retrieval_eval_run_task.delay(run.id)
+    await run_retrieval_eval_run_task.aio_run_no_wait(RetrievalEvalRunInput(run_id=run.id))
     return _to_retrieval_run_summary(run, suite.name)
 
 

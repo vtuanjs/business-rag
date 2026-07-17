@@ -1,16 +1,12 @@
 """Small, dependency-free helpers shared across packages in this repo."""
 
-import asyncio
-import concurrent.futures
 import hashlib
 import math
 import os
 import re
 import time
 import uuid
-from collections.abc import Coroutine
 from datetime import UTC, datetime
-from typing import Any
 
 # Exception class names treated as transient (worth retrying on the same
 # provider). Matched by name so we don't import every provider SDK here.
@@ -272,29 +268,3 @@ def redact_pii(text: str) -> tuple[str, list[str]]:
         if placeholders:
             redacted_types.append(label)
     return text, redacted_types
-
-
-_persistent_event_loop: asyncio.AbstractEventLoop | None = None
-
-
-def run_async(coro: Coroutine[Any, Any, Any]) -> Any:
-    """Runs `coro` to completion from sync code, reusing one persistent
-    event loop per process rather than tearing one down per call the way
-    `asyncio.run` would — needed by any Celery task wrapping async code with
-    a cached per-process asyncpg engine (`storages.postgres.session.get_engine`)
-    that would otherwise end up bound to a closed loop on the next task.
-    Falls back to running on a dedicated thread's own loop if a loop is
-    already running on the calling thread (e.g. Celery's eager mode,
-    `task_always_eager`, invoked from within an async request handler's own
-    coroutine — nesting `run_until_complete` on a second loop on that same
-    thread would corrupt asyncio's thread-local running-loop state out from
-    under the caller's loop)."""
-    global _persistent_event_loop
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        if _persistent_event_loop is None:
-            _persistent_event_loop = asyncio.new_event_loop()
-        return _persistent_event_loop.run_until_complete(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()

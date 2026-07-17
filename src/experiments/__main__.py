@@ -1,6 +1,6 @@
 """`just canary-check` entry point — a manual one-off trigger for the canary
 health check (`experiments.canary.evaluate_canaries`), the same function
-Celery Beat runs every 15 minutes. Needs Postgres.
+the embedded Hatchet worker's cron runs every 15 minutes. Needs Postgres.
 """
 
 import asyncio
