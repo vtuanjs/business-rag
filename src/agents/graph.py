@@ -43,7 +43,15 @@ def default_context(state: RagState) -> RagContext:
 async def chat(state: RagState, runtime: Runtime[RagContext]) -> dict:
     flow = RagFlow(state, runtime.context or default_context(state))
     replies = await flow.chat_reply()
-    return {"messages": replies, "chat_summary": flow.state.chat_summary}
+    # condensed_message_count must be part of the persisted delta, not just set
+    # on flow.state: without it the checkpointer never stores the fold cursor,
+    # so every turn restores the default 0, re-condenses the whole history, and
+    # folds on every turn once the thread is over budget (the tail never resets).
+    return {
+        "messages": replies,
+        "chat_summary": flow.state.chat_summary,
+        "condensed_message_count": flow.state.condensed_message_count,
+    }
 
 
 graph_builder = StateGraph(RagState, context_schema=RagContext)
