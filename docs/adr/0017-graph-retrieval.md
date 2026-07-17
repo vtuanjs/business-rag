@@ -55,10 +55,18 @@ existing experiments infra (ADR 0014).
   `chunk_entities` rows, so the graph channel contributes nothing for them until they're re-ingested
   (`content_hash`-skip means an unchanged file is a no-op — re-ingest is a deliberate act). This is
   acceptable: the channel degrades to empty, never wrong, for un-migrated documents.
-- The graph is still **document-scoped** — no cross-document entity resolution (the same real-world
-  entity in two documents is two nodes, ADR unchanged). Multi-hop expansion therefore stays within a
-  document's own subgraph. Cross-document resolution is the natural next step and the biggest recall
-  lever left on the table.
+- **Cross-document bridging** (`graph_retrieval_cross_document`, default on) connects the islands
+  that would otherwise limit this: `entity_relations` only ever link entities *within one document*,
+  and the same real-world entity extracted into two documents is two separate rows with no edge
+  between them. At each expansion hop we additionally treat entities sharing a normalized
+  `(name, type)` as the same node across documents, so a chain like `Payments team (doc A) → Alice
+  (doc A) ≡ Alice (doc B) → Atlas (doc B)` can traverse a fact split across two uploads. This is
+  **exact name/type matching**, not fuzzy resolution — deterministic and interpretable, at the cost
+  of missing spelling variants (`"Alice Smith"` vs `"A. Smith"`); embedding-based fuzzy resolution is
+  the remaining follow-up. Security: cross-document expansion can *reach* an entity in a document the
+  caller can't see, so ACL is re-applied on the reached chunks (`ChunkEntity.document_id`), not only
+  at the seed step — a bridge never leaks a document the caller lacks access to. Off restricts
+  expansion to a single document's own subgraph.
 - **Two embedding calls per entity's worth of text now happen at ingest** (chunk + entity), and one
   extra vector index. Entity text is short (name + one-line description), so the added embed cost is
   small relative to chunk embedding; the HNSW index is over far fewer rows than the chunk index.

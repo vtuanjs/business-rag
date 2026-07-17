@@ -719,14 +719,17 @@ class EntityStore(Protocol):
         entity_limit: int = 10,
         hops: int = 1,
         chunk_limit: int = 20,
+        cross_document: bool = True,
         collection_id: str | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Graph-expanded retrieval: rank entities by embedding similarity to
         the query, expand `hops` over `entity_relations` to their neighbours,
         and return the chunks those entities were extracted from (via
-        `chunk_entities`), ACL-scoped by the owning document. `None` embedding
-        (or no entity match) returns `[]` — never raises."""
+        `chunk_entities`), ACL-scoped by the owning document. `cross_document`
+        additionally bridges entities that share a normalized `(name, type)`
+        across documents, so an expansion chain can span uploads (ADR 0017).
+        `None` embedding (or no entity match) returns `[]` — never raises."""
         ...
 
 

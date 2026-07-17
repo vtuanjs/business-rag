@@ -108,6 +108,93 @@ async def test_graph_search_scopes_by_acl(sqlite_session_factory):
     assert denied == []
 
 
+async def _seed_two_documents(session) -> None:
+    """Doc A: "Alice" (seed, embedded near the query) → "Payments". Doc B: a
+    second "Alice" row (same name/type, no embedding — reachable only by the
+    cross-document bridge, never as a seed) → "Atlas". The Atlas chunk lives in
+    doc B and is only reachable via Alice_A ≡ Alice_B → Atlas."""
+    for doc_id in ("doc-a", "doc-b"):
+        session.add(Document(id=doc_id, title=doc_id))
+    session.add(Chunk(id="c-a-alice", document_id="doc-a", ordinal=0, text="Alice leads Payments"))
+    session.add(Chunk(id="c-b-atlas", document_id="doc-b", ordinal=0, text="Alice owns Atlas"))
+    session.add(
+        Entity(id="alice-a", document_id="doc-a", name="Alice", type="PERSON", embedding=[1.0, 0.0])
+    )
+    session.add(Entity(id="pay-a", document_id="doc-a", name="Payments", type="ORG"))
+    # Same real-world entity in doc B — distinct row, no embedding (bridge-only).
+    session.add(Entity(id="alice-b", document_id="doc-b", name="Alice", type="PERSON"))
+    session.add(Entity(id="atlas-b", document_id="doc-b", name="Atlas", type="PROJECT"))
+    session.add(
+        EntityRelation(
+            document_id="doc-a",
+            source_entity_id="alice-a",
+            target_entity_id="pay-a",
+            relation="leads",
+        )
+    )
+    session.add(
+        EntityRelation(
+            document_id="doc-b",
+            source_entity_id="alice-b",
+            target_entity_id="atlas-b",
+            relation="owns",
+        )
+    )
+    session.add(ChunkEntity(entity_id="alice-a", chunk_id="c-a-alice", document_id="doc-a"))
+    session.add(ChunkEntity(entity_id="atlas-b", chunk_id="c-b-atlas", document_id="doc-b"))
+    await session.commit()
+
+
+async def test_graph_search_bridges_across_documents(sqlite_session_factory):
+    async with sqlite_session_factory() as session:
+        await _seed_two_documents(session)
+        store = PostgresEntityStore(session)
+        # Query matches Alice in doc A; the answer chunk (Atlas) is in doc B,
+        # reachable only as Alice_A ≡ Alice_B → Atlas_B.
+        results = await store.graph_search(
+            embedding=[1.0, 0.0], entity_limit=1, hops=1, cross_document=True
+        )
+    assert "c-b-atlas" in {chunk.id for chunk, _ in results}
+
+
+async def test_graph_search_stays_within_document_when_cross_document_off(sqlite_session_factory):
+    async with sqlite_session_factory() as session:
+        await _seed_two_documents(session)
+        store = PostgresEntityStore(session)
+        results = await store.graph_search(
+            embedding=[1.0, 0.0], entity_limit=1, hops=1, cross_document=False
+        )
+    chunk_ids = {chunk.id for chunk, _ in results}
+    assert "c-a-alice" in chunk_ids
+    assert "c-b-atlas" not in chunk_ids  # the doc-B island is unreachable
+
+
+async def test_graph_search_cross_document_still_respects_acl(sqlite_session_factory):
+    async with sqlite_session_factory() as session:
+        await _seed_two_documents(session)
+        # Only doc-a is granted to the caller; doc-b is not.
+        session.add(
+            DocumentAcl(
+                document_id="doc-a",
+                principal_type=DocumentAclPrincipalType.USER,
+                principal_id="7",
+            )
+        )
+        await session.commit()
+        store = PostgresEntityStore(session)
+        results = await store.graph_search(
+            embedding=[1.0, 0.0],
+            entity_limit=1,
+            hops=1,
+            cross_document=True,
+            principal_ids=[(DocumentAclPrincipalType.USER, "7")],
+        )
+    chunk_ids = {chunk.id for chunk, _ in results}
+    # The bridge reaches Atlas_B, but its chunk is in an inaccessible document
+    # — ACL must block it. Only the accessible doc-A chunk survives.
+    assert chunk_ids == {"c-a-alice"}
+
+
 @pytest.mark.parametrize("hops", [1, 2])
 async def test_graph_search_replace_round_trips_chunk_entities(sqlite_session_factory, hops):
     """`replace_for_document_file` persists entities + relations +

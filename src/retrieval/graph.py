@@ -1,6 +1,7 @@
-"""Graph-expanded retrieval over the per-document knowledge graph (ADR 0017):
-embed the query, match nearest entities, expand one hop over their relations,
-and return the chunks those entities were extracted from. A third retrieval
+"""Graph-expanded retrieval over the knowledge graph (ADR 0017): embed the
+query, match nearest entities, expand one hop over their relations (and, when
+`cross_document` is on, across documents via same-name entity bridging), and
+return the chunks those entities were extracted from. A third retrieval
 channel alongside `retrieval.dense`/`retrieval.sparse`, fused into the same
 RRF ranking — its value is recall on multi-hop questions, where the answer
 lives in a chunk connected to the query's entities rather than lexically or
@@ -19,6 +20,7 @@ async def graph_search(
     entity_limit: int = 10,
     hops: int = 1,
     chunk_limit: int = 20,
+    cross_document: bool = True,
     collection_id: str | None = None,
     principal_ids: list[tuple[str, str]] | None = None,
 ) -> list[tuple[Chunk, float]]:
@@ -33,6 +35,7 @@ async def graph_search(
         entity_limit=entity_limit,
         hops=hops,
         chunk_limit=chunk_limit,
+        cross_document=cross_document,
         collection_id=collection_id,
         principal_ids=principal_ids,
     )

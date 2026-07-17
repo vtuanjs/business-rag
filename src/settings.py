@@ -217,6 +217,12 @@ class RagSettings(BaseSettings):
     graph_retrieval_entity_limit: int = 10
     graph_retrieval_hops: int = 1
     graph_retrieval_chunk_limit: int = 20
+    # Bridge entities sharing a normalized (name, type) across documents, so a
+    # multi-hop chain can traverse a fact split across separate uploads (ADR
+    # 0017). Off restricts expansion to within a single document's own graph.
+    # Cross-document reached chunks are still ACL-filtered — a bridge never
+    # leaks a document the caller can't see. Env: GRAPH_RETRIEVAL_CROSS_DOCUMENT.
+    graph_retrieval_cross_document: bool = True
 
     # Origins allowed to call this API cross-origin with credentials (the
     # refresh-token cookie, the Authorization header) — the web UI is always

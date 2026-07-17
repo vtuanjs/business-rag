@@ -152,6 +152,7 @@ async def _search(query: str) -> str:
                         entity_limit=settings.graph_retrieval_entity_limit,
                         hops=settings.graph_retrieval_hops,
                         chunk_limit=settings.graph_retrieval_chunk_limit,
+                        cross_document=settings.graph_retrieval_cross_document,
                         principal_ids=principal_ids,
                     )
                 )

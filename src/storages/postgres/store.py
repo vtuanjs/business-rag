@@ -1377,6 +1377,7 @@ class PostgresEntityStore:
         entity_limit: int = 10,
         hops: int = 1,
         chunk_limit: int = 20,
+        cross_document: bool = True,
         collection_id: str | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
@@ -1399,11 +1400,12 @@ class PostgresEntityStore:
             )
         if not seed_ids:
             return []
-        entity_ids = await self._expand_hops(seed_ids, hops=hops)
+        entity_ids = await self._expand_hops(seed_ids, hops=hops, cross_document=cross_document)
         return await self._chunks_for_entities(
             entity_ids=entity_ids,
             seed_scores=seed_scores,
             chunk_limit=chunk_limit,
+            principal_ids=principal_ids,
         )
 
     async def _seed_entities_pgvector(
@@ -1467,12 +1469,27 @@ class PostgresEntityStore:
             if (row.principal_type, row.principal_id) in wanted
         }
 
-    async def _expand_hops(self, seed_ids: list[str], *, hops: int) -> set[str]:
-        """One-BFS-frontier-per-hop expansion over `entity_relations` (either
+    async def _expand_hops(
+        self, seed_ids: list[str], *, hops: int, cross_document: bool = True
+    ) -> set[str]:
+        """BFS expansion (one frontier per hop) over `entity_relations` (either
         direction), returning the seed set unioned with every entity reachable
-        within `hops` edges."""
+        within `hops` edges.
+
+        `entity_relations` only ever connect entities *within one document*
+        (`ingestion.entities.build_entity_rows`), so a within-document graph is
+        an island. `cross_document` bridges those islands (ADR 0017): the same
+        real-world entity extracted into two documents is two rows with no edge
+        between them, so at each hop we also treat entities sharing a
+        normalized `(name, type)` across documents as connected. That lets a
+        chain like `Payments team (doc A) → Alice (doc A) ≡ Alice (doc B) → Bob
+        (doc B)` traverse a fact that lives split across two uploads."""
         reached = set(seed_ids)
         frontier = set(seed_ids)
+        if cross_document:
+            aliases = await self._alias_entity_ids(frontier)
+            frontier |= aliases
+            reached |= aliases
         for _ in range(max(hops, 0)):
             if not frontier:
                 break
@@ -1488,9 +1505,43 @@ class PostgresEntityStore:
             for relation in result.all():
                 neighbours.add(relation.source_entity_id)
                 neighbours.add(relation.target_entity_id)
+            if cross_document:
+                neighbours |= await self._alias_entity_ids(neighbours)
             frontier = neighbours - reached
             reached |= neighbours
         return reached
+
+    async def _alias_entity_ids(self, entity_ids: set[str]) -> set[str]:
+        """Entities in *any* document sharing a normalized `(name, type)` with
+        one of `entity_ids` — the cross-document "same entity" bridge. Exact
+        name/type match (case-insensitive), not fuzzy/embedding resolution:
+        deterministic and interpretable, at the cost of missing spelling
+        variants (fuzzy resolution is the ADR 0017 follow-up). Narrowed by
+        `lower(name)` in SQL, then pair-filtered in Python so a name shared
+        across two *types* doesn't cross-match."""
+        if not entity_ids:
+            return set()
+        seeds = (
+            await self._session.exec(
+                select(Entity.id, Entity.name, Entity.type).where(Entity.id.in_(entity_ids))
+            )
+        ).all()
+        keys = {(name.strip().lower(), etype.strip().lower()) for _id, name, etype in seeds}
+        names = {name.strip().lower() for _id, name, _etype in seeds}
+        if not names:
+            return set()
+        candidates = (
+            await self._session.exec(
+                select(Entity.id, Entity.name, Entity.type).where(
+                    sa.func.lower(Entity.name).in_(names)
+                )
+            )
+        ).all()
+        return {
+            eid
+            for eid, name, etype in candidates
+            if (name.strip().lower(), etype.strip().lower()) in keys
+        }
 
     async def _chunks_for_entities(
         self,
@@ -1498,19 +1549,28 @@ class PostgresEntityStore:
         entity_ids: set[str],
         seed_scores: dict[str, float],
         chunk_limit: int,
+        principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Resolves the expanded entity set to its source chunks via
         `chunk_entities`. A chunk's score is the best score among the entities
         linking to it — a seed entity's embedding similarity, or a small fixed
         floor for a chunk reached only through a hop-expanded (non-seed)
-        entity, so directly-matched chunks outrank purely-expanded ones."""
+        entity, so directly-matched chunks outrank purely-expanded ones.
+
+        ACL is re-applied here on `ChunkEntity.document_id` (not just at the
+        seed step): cross-document expansion can reach an entity in a document
+        the caller can't see, and its chunks must not leak. `principal_ids`
+        `None` means an unscoped/internal call — no filter."""
         if not entity_ids:
             return []
+        allowed_doc_ids = await self._allowed_document_ids(principal_ids)
         result = await self._session.exec(
             select(ChunkEntity).where(ChunkEntity.entity_id.in_(entity_ids))
         )
         best_by_chunk: dict[str, float] = {}
         for link in result.all():
+            if allowed_doc_ids is not None and link.document_id not in allowed_doc_ids:
+                continue
             score = seed_scores.get(link.entity_id, _GRAPH_EXPANSION_FLOOR)
             if score > best_by_chunk.get(link.chunk_id, -1.0):
                 best_by_chunk[link.chunk_id] = score
