@@ -253,6 +253,20 @@ class RagSettings(BaseSettings):
     query_expansion_max_queries: int = 3
     hyde_enabled: bool = True
 
+    # Per-channel candidate caps for `search_documents` (tools.documents.search).
+    # `retrieval_dense_limit`/`retrieval_sparse_limit` bound how many rows each
+    # dense (incl. every expansion query) and sparse search returns before RRF
+    # fusion; `retrieval_rerank_top_k` is how many fused candidates the
+    # cross-encoder narrows to (the passages the model sees). These are the main
+    # latency levers: the cross-encoder rerank is CPU-bound and its cost scales
+    # with the fused candidate volume these caps feed it, so lowering them trades
+    # recall for speed. Config, not hardcoded, so they can be tuned per corpus
+    # against `just eval-retrieval` without a code change. Env:
+    # RETRIEVAL_DENSE_LIMIT / RETRIEVAL_SPARSE_LIMIT / RETRIEVAL_RERANK_TOP_K.
+    retrieval_dense_limit: int = 20
+    retrieval_sparse_limit: int = 20
+    retrieval_rerank_top_k: int = 5
+
     # Retrieval confidence gating: when set, and a real cross-encoder rerank
     # ran, if the top result's relevance score is below this the search result
     # handed to the model is prefixed with a caution note (so it hedges /

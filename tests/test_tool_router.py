@@ -608,6 +608,67 @@ class TestConfidenceGating:
         assert not any(s["name"] == _RETRIEVAL_LOW_CONFIDENCE_SCORE for s in scores)
 
 
+class TestRetrievalLimitsAreConfig:
+    """The per-channel candidate caps (`retrieval_dense_limit`,
+    `retrieval_sparse_limit`, `retrieval_rerank_top_k`) are read from
+    RagSettings, so they're tunable for latency/recall without a code change."""
+
+    async def test_settings_drive_channel_limits(self, monkeypatch):
+        dense_limits: list[int] = []
+        sparse_limits: list[int] = []
+
+        async def _recording_dense(query, *, chunk_store, limit, principal_ids=None):
+            dense_limits.append(limit)
+            return []
+
+        @asynccontextmanager
+        async def _chunk_cm():
+            class _Store:
+                async def sparse_search(self, *, query, limit, principal_ids=None):
+                    sparse_limits.append(limit)
+                    return []
+
+            yield _Store()
+
+        @asynccontextmanager
+        async def _entity_cm():
+            yield object()  # graph disabled below, so it's never queried
+
+        class _RecordingReranker:
+            def __init__(self):
+                self.top_k: int | None = None
+
+            def rerank(self, query, candidates, top_k):
+                self.top_k = top_k
+                return RerankOutcome(results=[], reranked=False)
+
+        reranker = _RecordingReranker()
+        monkeypatch.setattr("tools.documents.search.dense_search", _recording_dense)
+        monkeypatch.setattr("tools.documents.search.get_chunk_store", _chunk_cm)
+        monkeypatch.setattr("tools.documents.search.get_entity_store", _entity_cm)
+        monkeypatch.setattr("tools.documents.search.get_document_store", _document_store_provider())
+        monkeypatch.setattr("tools.documents.search.get_reranker", lambda: reranker)
+        monkeypatch.setattr("tools.documents.search.tracing_enabled", lambda: False)
+        # graph + expansion off so the only dense search is the original query.
+        monkeypatch.setattr(
+            "tools.documents.search.get_settings",
+            lambda: RagSettings(
+                _env_file=None,
+                graph_retrieval_enabled=False,
+                query_expansion_enabled=False,
+                retrieval_dense_limit=7,
+                retrieval_sparse_limit=9,
+                retrieval_rerank_top_k=3,
+            ),
+        )
+
+        await _search("q")
+
+        assert dense_limits == [7]
+        assert sparse_limits == [9]
+        assert reranker.top_k == 3
+
+
 class TestQueryExpansion:
     """`_expand_query` turns a QueryExpansionModule output into the extra query
     strings `_search` dense-searches alongside the original (capped, HyDE

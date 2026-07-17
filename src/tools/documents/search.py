@@ -55,10 +55,6 @@ _DESCRIPTION = (
     "chit-chat unrelated to the knowledge base. Returns numbered, citable passages."
 )
 
-_DENSE_LIMIT = 20
-_SPARSE_LIMIT = 20
-_RERANK_TOP_K = 5
-
 _RETRIEVAL_CONFIDENCE_SCORE = "retrieval_confidence"
 _RETRIEVAL_LOW_CONFIDENCE_SCORE = "retrieval_low_confidence"
 
@@ -193,10 +189,13 @@ async def _search(query: str) -> str:
         async with get_chunk_store() as chunk_store, get_entity_store() as entity_store:
             tasks = [
                 dense_search(
-                    query, chunk_store=chunk_store, limit=_DENSE_LIMIT, principal_ids=principal_ids
+                    query,
+                    chunk_store=chunk_store,
+                    limit=settings.retrieval_dense_limit,
+                    principal_ids=principal_ids,
                 ),
                 chunk_store.sparse_search(
-                    query=query, limit=_SPARSE_LIMIT, principal_ids=principal_ids
+                    query=query, limit=settings.retrieval_sparse_limit, principal_ids=principal_ids
                 ),
             ]
             if graph_enabled:
@@ -220,7 +219,7 @@ async def _search(query: str) -> str:
                     dense_search(
                         expanded,
                         chunk_store=chunk_store,
-                        limit=_DENSE_LIMIT,
+                        limit=settings.retrieval_dense_limit,
                         principal_ids=principal_ids,
                     )
                 )
@@ -232,7 +231,7 @@ async def _search(query: str) -> str:
             result_lists.append(rows)
             counts[label] += len(rows)
         fused = reciprocal_rank_fusion(*result_lists)
-        outcome = get_reranker().rerank(query, fused, top_k=_RERANK_TOP_K)
+        outcome = get_reranker().rerank(query, fused, top_k=settings.retrieval_rerank_top_k)
         reranked = outcome.results
         try:
             titles = await _document_titles(reranked)
