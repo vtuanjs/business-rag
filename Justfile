@@ -72,12 +72,23 @@ up-obs:
 down-obs:
     docker compose -f local/docker-compose.yml stop jaeger jaeger-init
 
-# Apply pending Alembic migrations (user accounts, chat thread ownership)
+# Apply pending Alembic migrations (user accounts, chat thread ownership).
+# Re-sources `.env` with auto-export so it wins over any stale DATABASE_URL
+# lingering in the shell — `just`'s dotenv-load does NOT override an
+# already-exported var, and pydantic-settings prefers a real env var over the
+# `.env` file, so without this a stale export silently points alembic at the
+# wrong database.
 db-migrate:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -f .env ] && { set -a; . ./.env; set +a; }
     uv run alembic upgrade head
 
-# Autogenerate a new Alembic migration from model changes in ai_tutor.auth.models
+# Autogenerate a new Alembic migration from model changes in storages.postgres.models
 db-makemigration message:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -f .env ] && { set -a; . ./.env; set +a; }
     uv run alembic revision --autogenerate -m "{{message}}"
 
 # Two-phase trace_spans/trace_scores archival (ADR 0010): export partitions
