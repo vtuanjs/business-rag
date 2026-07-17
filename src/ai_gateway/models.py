@@ -28,7 +28,7 @@ class Model(str, Enum):
     GEMINI_2_5_FLASH_LITE = "google/gemini-2.5-flash-lite"
     QWEN3_4B = "qwen3:4b"
     QWEN_TURBO = "qwen-turbo"
-    QWEN_PLUS = "qwen-plus"
+    QWEN_PLUS = "qwen-plus-latest"
     QWEN_MAX = "qwen-max"
 
     # Ollama Cloud (https://ollama.com) — hosted models too large to run on
