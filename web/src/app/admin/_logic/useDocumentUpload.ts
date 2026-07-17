@@ -2,14 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getJSON, patchNoContent, postJSON, sendNoContent, uploadFile } from "../../../lib/api";
 import type { DocumentPage, DocumentResponse } from "../../../lib/types";
 
+export const IN_PROGRESS_STATUSES = new Set(["PENDING", "PROCESSING"]);
+
 const DOCUMENT_LIST_LIMIT = 20;
 const IN_PROGRESS_POLL_MS = 3000;
-const IN_PROGRESS_STATUSES = new Set(["PENDING", "PROCESSING"]);
 
-// Lists documents (`GET /documents`), uploads a document (`POST /files` then
-// `POST /documents`, body: `{source_uri, title?}` where `source_uri` is the
-// `/files/<key>` path just returned — same upload-then-reference two-step
-// the chat image attachment already uses, ADR 0005), and polls `GET
+// Lists documents (`GET /documents`), uploads a document (`POST /files` per
+// file then `POST /documents` with `{source_uris, title?}` — same
+// upload-then-reference step the chat image attachment already uses, ADR
+// 0005, but a document is a container of one or more files), and polls `GET
 // /documents` while any row is still PENDING/PROCESSING so status updates
 // show up without a manual refresh.
 export function useDocumentUpload() {
@@ -55,13 +56,17 @@ export function useDocumentUpload() {
     };
   }, [documents, refresh]);
 
-  async function upload(file: File, title: string | null) {
+  async function upload(files: File[], title: string | null) {
     setUploading(true);
     setError(null);
     try {
-      const { path } = await uploadFile("/files", file);
+      const source_uris: string[] = [];
+      for (const file of files) {
+        const { path } = await uploadFile("/files", file);
+        source_uris.push(path);
+      }
       const document = await postJSON<DocumentResponse>("/documents", {
-        source_uri: path,
+        source_uris,
         title: title || null,
       });
       await refresh();

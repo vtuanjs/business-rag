@@ -387,20 +387,28 @@ class DocumentStatus(StrEnum):
 
 
 class Document(SQLModel, table=True):
-    """One ingested source (a PDF, report, policy, ...). `source_uri` is the
-    `/files/<key>` upload path (never raw bytes — ADR 0005's pattern
-    extended to documents), unique so re-ingesting the same upload updates
-    this row rather than duplicating it. `content_hash` (sha256 over the
-    parsed markdown, not raw bytes) is what `ingestion.sync` compares to
-    skip re-embedding an unchanged document. `collection_id` is a free-form
-    caller-chosen grouping (e.g. a department/workspace), optionally scoping
-    retrieval; `meta` is a free-form JSON bag for source-specific detail."""
+    """One knowledge-base entry — a *container* of one or more uploaded files
+    (`DocumentFile`), each parsed/chunked/embedded independently. This is the
+    unit the rest of the system treats as "a document": ACL, retrieval scope
+    (chunks/figures carry this row's `document_id`), citations, and the
+    knowledge-graph view are all document-level. `collection_id` is a
+    free-form caller-chosen grouping (e.g. a department/workspace), optionally
+    scoping retrieval; `meta` is a free-form JSON bag for source-specific
+    detail.
+
+    `source_uri`/`content_hash`/`page_count` are vestigial here — they moved
+    to `DocumentFile` (the per-file identity/dedup anchors) once a document
+    could hold more than one file, and are left nullable on the container only
+    to avoid a wider migration. `status` is an *aggregate* rolled up from the
+    document's files (`ingestion.status.aggregate_document_status`)."""
 
     __tablename__ = "documents"
 
     id: str = Field(default_factory=uuid7, primary_key=True)
     collection_id: str | None = Field(default=None, index=True)
-    source_uri: str = Field(unique=True, index=True)
+    # Vestigial (see class docstring): the real per-file upload path lives on
+    # `DocumentFile.source_uri`. Nullable + non-unique on the container.
+    source_uri: str | None = Field(default=None, index=True)
     title: str | None = Field(default=None)
     mime: str | None = Field(default=None)
     content_hash: str = Field(default="", index=True)
@@ -412,6 +420,37 @@ class Document(SQLModel, table=True):
     )
     page_count: int | None = Field(default=None)
     meta: dict = Field(default_factory=dict, sa_column=Column("meta", MetadataType, nullable=False))
+    created_at: datetime = Field(default_factory=naive_utcnow)
+    updated_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class DocumentFile(SQLModel, table=True):
+    """One uploaded file (sub-document) within a `Document` container. This is
+    the ingestion unit: `source_uri` is the `/files/<key>` upload path (never
+    raw bytes — ADR 0005's pattern), unique so re-ingesting the same upload
+    updates this row rather than duplicating it; `content_hash` (sha256 over
+    the parsed markdown, not raw bytes) is what `ingestion.sync` compares to
+    skip re-embedding an unchanged file. Each file's chunks/figures/entities
+    carry both `document_id` (retrieval/ACL scope, shared with sibling files)
+    and this row's id via `document_file_id` (provenance, so a single file can
+    be removed without touching its siblings)."""
+
+    __tablename__ = "document_files"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    document_id: str = Field(foreign_key="documents.id", index=True)
+    source_uri: str = Field(unique=True, index=True)
+    title: str | None = Field(default=None)
+    filename: str | None = Field(default=None)
+    mime: str | None = Field(default=None)
+    content_hash: str = Field(default="", index=True)
+    status: DocumentStatus = Field(
+        default=DocumentStatus.PENDING,
+        sa_column=Column(
+            String, nullable=False, index=True, server_default=DocumentStatus.PENDING.value
+        ),
+    )
+    page_count: int | None = Field(default=None)
     created_at: datetime = Field(default_factory=naive_utcnow)
     updated_at: datetime = Field(default_factory=naive_utcnow)
 
@@ -441,6 +480,7 @@ class Chunk(SQLModel, table=True):
 
     id: str = Field(default_factory=uuid7, primary_key=True)
     document_id: str = Field(foreign_key="documents.id", index=True)
+    document_file_id: str | None = Field(default=None, foreign_key="document_files.id", index=True)
     ordinal: int
     text: str
     context_header: str | None = Field(default=None)
@@ -473,6 +513,7 @@ class Figure(SQLModel, table=True):
 
     id: str = Field(default_factory=uuid7, primary_key=True)
     document_id: str = Field(foreign_key="documents.id", index=True)
+    document_file_id: str | None = Field(default=None, foreign_key="document_files.id", index=True)
     page_no: int | None = Field(default=None)
     object_key: str = Field(unique=True, index=True)
     caption: str | None = Field(default=None)
@@ -495,6 +536,7 @@ class Entity(SQLModel, table=True):
 
     id: str = Field(default_factory=uuid7, primary_key=True)
     document_id: str = Field(foreign_key="documents.id", index=True)
+    document_file_id: str | None = Field(default=None, foreign_key="document_files.id", index=True)
     name: str = Field(index=True)
     type: str = Field(index=True)
     description: str | None = Field(default=None)
@@ -514,6 +556,7 @@ class EntityRelation(SQLModel, table=True):
 
     id: str = Field(default_factory=uuid7, primary_key=True)
     document_id: str = Field(foreign_key="documents.id", index=True)
+    document_file_id: str | None = Field(default=None, foreign_key="document_files.id", index=True)
     source_entity_id: str = Field(foreign_key="entities.id")
     target_entity_id: str = Field(foreign_key="entities.id")
     relation: str
@@ -536,6 +579,7 @@ class IngestionJob(SQLModel, table=True):
 
     id: str = Field(default_factory=uuid7, primary_key=True)
     document_id: str = Field(foreign_key="documents.id", index=True)
+    document_file_id: str | None = Field(default=None, foreign_key="document_files.id", index=True)
     state: IngestionJobState = Field(
         default=IngestionJobState.RUNNING,
         sa_column=Column(
@@ -559,7 +603,7 @@ class DocumentAclPrincipalType(StrEnum):
 
 AUTHENTICATED_ROLE_PRINCIPAL_ID = "authenticated"
 """Sentinel `principal_id` for a `principal_type=ROLE` grant meaning "every
-authenticated user". `ingestion.jobs.ensure_document_placeholder` grants this
+authenticated user". `ingestion.jobs.ensure_document_container` grants this
 role on every newly created `Document` by default, and every caller that
 scopes `principal_ids` (`tools.documents.search`) always includes this role
 tuple — so the shared-knowledge-base default (every document visible to every
@@ -626,8 +670,8 @@ class SpanKind(StrEnum):
     embedding-ranked vector lookup over `AiToolExemplar`
     (`ToolRouter._retrieve`) that ranks tools within the confirmed domain;
     `RETRIEVAL` the `search_documents` tool's dense+sparse+RRF+rerank
-    pipeline (`tools.documents.search`); `INGESTION` one document's
-    parse/chunk/enrich/embed pipeline (`ingestion.sync.sync_document`).
+    pipeline (`tools.documents.search`); `INGESTION` one document file's
+    parse/chunk/enrich/embed pipeline (`ingestion.sync.sync_document_file`).
 
     `CHAT` is `RagFlow.chat_reply`; `ROUTING` is `ToolRouter.select_tools`
     (both routing layers, bounding the

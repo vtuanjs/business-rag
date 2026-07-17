@@ -140,12 +140,18 @@ def build_entity_rows(
     document_id: str,
     entity_records: list[EntityRecord],
     relation_records: list[RelationRecord],
+    *,
+    document_file_id: str | None = None,
 ) -> tuple[list[Entity], list[EntityRelation]]:
     """Dedupes extracted entities by `(name, type)` (case-insensitive) within
     this document, assigns ids, and resolves each relation's source/target
     against that map — skipping a relation if either side didn't survive
     dedup (shouldn't happen since both come from the same extraction pass,
-    but extraction output isn't guaranteed internally consistent)."""
+    but extraction output isn't guaranteed internally consistent).
+
+    `document_file_id` stamps the originating sub-document onto each row (for
+    per-file removal); `document_id` stays the shared container scope the
+    knowledge-graph view reads."""
     entities: list[Entity] = []
     entity_id_by_key: dict[tuple[str, str], str] = {}
     for record in entity_records:
@@ -155,6 +161,7 @@ def build_entity_rows(
         entity = Entity(
             id=uuid7(),
             document_id=document_id,
+            document_file_id=document_file_id,
             name=record.name,
             type=record.type,
             description=record.description,
@@ -176,6 +183,7 @@ def build_entity_rows(
             EntityRelation(
                 id=uuid7(),
                 document_id=document_id,
+                document_file_id=document_file_id,
                 source_entity_id=source_id,
                 target_entity_id=target_id,
                 relation=record.relation,

@@ -79,14 +79,22 @@ class ChatMessageFeedbackResponse(BaseModel):
 
 
 class DocumentRequest(BaseModel):
-    """`POST /documents` body — registers an already-uploaded `/files/<key>`
-    for ingestion. `source_uri` is the `/files/<key>` path returned by
-    `POST /files`, never raw bytes (mirrors the existing upload-then-reference
-    convention, ADR 0005)."""
+    """`POST /documents` body — creates one document (a container) and
+    registers one or more already-uploaded files for ingestion. Each entry of
+    `source_uris` is a `/files/<key>` path returned by `POST /files`, never
+    raw bytes (mirrors the existing upload-then-reference convention, ADR
+    0005). A document can hold multiple files/sub-documents."""
 
-    source_uri: str = Field(min_length=1)
+    source_uris: list[str] = Field(min_length=1)
     title: str | None = None
     collection_id: str | None = None
+
+
+class AddDocumentFilesRequest(BaseModel):
+    """`POST /documents/{id}/files` body — adds one or more files
+    (sub-documents) to an existing document container and ingests them."""
+
+    source_uris: list[str] = Field(min_length=1)
 
 
 class RenameDocumentRequest(BaseModel):
@@ -96,18 +104,20 @@ class RenameDocumentRequest(BaseModel):
 class DocumentResponse(BaseModel):
     id: str
     collection_id: str | None
-    source_uri: str
+    # A container has no single source_uri (each file carries its own); kept
+    # nullable for backward-compatible serialization.
+    source_uri: str | None = None
     title: str | None
     mime: str | None
     status: str
     page_count: int | None
+    file_count: int = 0
     created_at: datetime
     updated_at: datetime
-    # Set only by `POST /documents` — the id of the `IngestionJob` row
-    # created synchronously in that same request, so the client can start
-    # polling `GET /ingestion-jobs/{id}` immediately without a second
-    # lookup. `None` on `GET /documents` (a document can have had several
-    # jobs across re-ingests; that list isn't surfaced here).
+    # Set only by `POST /documents`/`POST /documents/{id}/files` — the id of
+    # the first `IngestionJob` row created synchronously in that request, so
+    # the client can start polling `GET /ingestion-jobs/{id}` immediately
+    # without a second lookup. `None` on `GET /documents`.
     latest_job_id: str | None = None
 
 
@@ -115,6 +125,27 @@ class DocumentPage(BaseModel):
     items: list[DocumentResponse]
     has_more: bool
     total: int
+
+
+class DocumentFileResponse(BaseModel):
+    """One file (sub-document) within a document container — mirrors
+    `storages.postgres.models.DocumentFile`."""
+
+    id: str
+    document_id: str
+    source_uri: str
+    title: str | None
+    filename: str | None
+    mime: str | None
+    status: str
+    page_count: int | None
+    created_at: datetime
+    updated_at: datetime
+    latest_job_id: str | None = None
+
+
+class DocumentFileListResponse(BaseModel):
+    items: list[DocumentFileResponse]
 
 
 class GraphNode(BaseModel):

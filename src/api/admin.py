@@ -1002,7 +1002,7 @@ async def grant_document_acl(
     """Grants one principal access to a document. To actually restrict a
     document that's currently open to every signed-in user (its default
     `role:authenticated` grant, from `ingestion.jobs.
-    ensure_document_placeholder`), grant the specific users that should keep
+    ensure_document_container`), grant the specific users that should keep
     access first, then revoke that default grant."""
     if await document_store.get(document_id) is None:
         raise _DOCUMENT_NOT_FOUND

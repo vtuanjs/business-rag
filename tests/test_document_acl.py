@@ -1,4 +1,4 @@
-"""Document-level ACL wiring: `ensure_document_placeholder` grants default
+"""Document-level ACL wiring: `ensure_document_container` grants default
 rows on a new document (so the shared-knowledge-base default keeps working),
 the `/admin/documents/{id}/acl` endpoints let an admin grant/list/revoke a
 principal, and `search_documents` reads its ACL scope from a contextvar set
@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from agents.context import RagContext
 from agents.flows.rag_flow import RagFlow
 from agents.state import RagState
-from ingestion.jobs import ensure_document_placeholder
+from ingestion.jobs import ensure_document_container
 from storages.postgres.models import (
     AUTHENTICATED_ROLE_PRINCIPAL_ID,
     Document,
@@ -63,13 +63,12 @@ async def test_chat_reply_leaves_contextvar_unset_by_default():
     assert gateway.principal_ids_at_call == [None]
 
 
-async def test_ensure_document_placeholder_grants_authenticated_role_only_by_default(
+async def test_ensure_document_container_grants_authenticated_role_only_by_default(
     sqlite_session_factory,
 ):
     async with sqlite_session_factory() as session:
         store = PostgresDocumentStore(session)
-        document = await ensure_document_placeholder(
-            source_uri="/files/cli-upload",
+        document = await ensure_document_container(
             title="CLI doc",
             collection_id=None,
             document_store=store,
@@ -81,11 +80,10 @@ async def test_ensure_document_placeholder_grants_authenticated_role_only_by_def
     assert acl_rows[0].principal_id == AUTHENTICATED_ROLE_PRINCIPAL_ID
 
 
-async def test_ensure_document_placeholder_also_grants_owner_when_given(sqlite_session_factory):
+async def test_ensure_document_container_also_grants_owner_when_given(sqlite_session_factory):
     async with sqlite_session_factory() as session:
         store = PostgresDocumentStore(session)
-        document = await ensure_document_placeholder(
-            source_uri="/files/api-upload",
+        document = await ensure_document_container(
             title="API doc",
             collection_id=None,
             document_store=store,
@@ -98,23 +96,6 @@ async def test_ensure_document_placeholder_also_grants_owner_when_given(sqlite_s
         (DocumentAclPrincipalType.ROLE, AUTHENTICATED_ROLE_PRINCIPAL_ID),
         (DocumentAclPrincipalType.USER, "42"),
     }
-
-
-async def test_ensure_document_placeholder_is_idempotent_no_duplicate_grants(
-    sqlite_session_factory,
-):
-    async with sqlite_session_factory() as session:
-        store = PostgresDocumentStore(session)
-        first = await ensure_document_placeholder(
-            source_uri="/files/same-key", title=None, collection_id=None, document_store=store
-        )
-        second = await ensure_document_placeholder(
-            source_uri="/files/same-key", title=None, collection_id=None, document_store=store
-        )
-        acl_rows = await store.list_acl(first.id)
-
-    assert first.id == second.id
-    assert len(acl_rows) == 1
 
 
 async def _seed_document(db_session_factory) -> str:

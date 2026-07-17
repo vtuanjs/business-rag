@@ -29,6 +29,7 @@ from storages.postgres.models import (
     Document,
     DocumentAcl,
     DocumentAclPrincipalType,
+    DocumentFile,
     DriftReport,
     Entity,
     EntityRelation,
@@ -907,32 +908,17 @@ class PostgresDocumentStore:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def upsert(self, document: Document) -> Document:
-        existing = await self.get_by_source_uri(document.source_uri)
-        if existing is None:
-            self._session.add(document)
-            await self._session.commit()
-            await self._session.refresh(document)
-            return document
-        existing.collection_id = document.collection_id
-        existing.title = document.title
-        existing.mime = document.mime
-        existing.content_hash = document.content_hash
-        existing.status = document.status
-        existing.page_count = document.page_count
-        existing.meta = document.meta
-        existing.updated_at = naive_utcnow()
-        self._session.add(existing)
+    async def create(self, document: Document) -> Document:
+        # A `Document` is a container now — it has no per-file identity to
+        # dedup on (`source_uri` lives on `DocumentFile`), so container
+        # creation is a plain insert, one per upload request.
+        self._session.add(document)
         await self._session.commit()
-        await self._session.refresh(existing)
-        return existing
+        await self._session.refresh(document)
+        return document
 
     async def get(self, document_id: str) -> Document | None:
         return await self._session.get(Document, document_id)
-
-    async def get_by_source_uri(self, source_uri: str) -> Document | None:
-        result = await self._session.exec(select(Document).where(Document.source_uri == source_uri))
-        return result.first()
 
     async def list_documents(
         self, *, collection_id: str | None = None, limit: int, offset: int
@@ -981,25 +967,15 @@ class PostgresDocumentStore:
         await self._session.refresh(document)
         return document
 
-    async def prune_missing(self, keep_source_uris: Sequence[str]) -> int:
-        keep = set(keep_source_uris)
-        result = await self._session.exec(select(Document))
-        deleted = 0
-        for row in result.all():
-            if row.source_uri not in keep:
-                await self._session.delete(row)
-                deleted += 1
-        if deleted:
-            await self._session.commit()
-        return deleted
-
     async def delete(self, document_id: str) -> bool:
         document = await self._session.get(Document, document_id)
         if document is None:
             return False
         # No DB-level cascade (`ondelete=`) on these FKs — delete every
         # child row explicitly, relations before entities before the rest,
-        # same shape as `EvalCatalogStore.delete_suite`.
+        # same shape as `EvalCatalogStore.delete_suite`. `DocumentFile` is
+        # deleted last of the children (after the chunks/figures/jobs that
+        # reference it via `document_file_id`).
         relations = (
             await self._session.exec(
                 select(EntityRelation).where(EntityRelation.document_id == document_id)
@@ -1007,7 +983,7 @@ class PostgresDocumentStore:
         ).all()
         for row in relations:
             await self._session.delete(row)
-        for model in (Entity, Chunk, Figure, IngestionJob, DocumentAcl):
+        for model in (Entity, Chunk, Figure, IngestionJob, DocumentAcl, DocumentFile):
             rows = (
                 await self._session.exec(select(model).where(model.document_id == document_id))
             ).all()
@@ -1046,6 +1022,87 @@ class PostgresDocumentStore:
         return result.all()
 
 
+class PostgresDocumentFileStore:
+    """`storages.interface.DocumentFileStore` over the `document_files`
+    table — the per-file (sub-document) ingestion unit within a `Document`
+    container."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create(self, document_file: DocumentFile) -> DocumentFile:
+        self._session.add(document_file)
+        await self._session.commit()
+        await self._session.refresh(document_file)
+        return document_file
+
+    async def get(self, document_file_id: str) -> DocumentFile | None:
+        return await self._session.get(DocumentFile, document_file_id)
+
+    async def get_by_source_uri(self, source_uri: str) -> DocumentFile | None:
+        result = await self._session.exec(
+            select(DocumentFile).where(DocumentFile.source_uri == source_uri)
+        )
+        return result.first()
+
+    async def list_for_document(self, document_id: str) -> Sequence[DocumentFile]:
+        result = await self._session.exec(
+            select(DocumentFile)
+            .where(DocumentFile.document_id == document_id)
+            .order_by(DocumentFile.created_at)
+        )
+        return result.all()
+
+    async def set_status(
+        self,
+        document_file_id: str,
+        *,
+        status: str,
+        content_hash: str | None = None,
+        page_count: int | None = None,
+    ) -> DocumentFile | None:
+        document_file = await self._session.get(DocumentFile, document_file_id)
+        if document_file is None:
+            return None
+        document_file.status = status
+        if content_hash is not None:
+            document_file.content_hash = content_hash
+        if page_count is not None:
+            document_file.page_count = page_count
+        document_file.updated_at = naive_utcnow()
+        self._session.add(document_file)
+        await self._session.commit()
+        await self._session.refresh(document_file)
+        return document_file
+
+    async def delete_with_children(self, document_file_id: str) -> bool:
+        """Delete one file's derived rows (chunks/figures/entities/relations/
+        ingestion jobs, keyed on `document_file_id`) and then the file row —
+        leaving sibling files in the same container untouched. No DB-level
+        cascade, so each child is deleted explicitly, relations first."""
+        document_file = await self._session.get(DocumentFile, document_file_id)
+        if document_file is None:
+            return False
+        relations = (
+            await self._session.exec(
+                select(EntityRelation).where(EntityRelation.document_file_id == document_file_id)
+            )
+        ).all()
+        for row in relations:
+            await self._session.delete(row)
+        for model in (Entity, Chunk, Figure, IngestionJob):
+            rows = (
+                await self._session.exec(
+                    select(model).where(model.document_file_id == document_file_id)
+                )
+            ).all()
+            for row in rows:
+                await self._session.delete(row)
+        await self._session.delete(document_file)
+        await self._session.commit()
+        return True
+
+
 class PostgresChunkStore:
     """`storages.interface.ChunkStore` over the `chunks` table."""
 
@@ -1054,6 +1111,20 @@ class PostgresChunkStore:
 
     async def replace_for_document(self, document_id: str, chunks: Sequence[Chunk]) -> None:
         existing = await self._session.exec(select(Chunk).where(Chunk.document_id == document_id))
+        for row in existing.all():
+            await self._session.delete(row)
+        for chunk in chunks:
+            self._session.add(chunk)
+        await self._session.commit()
+
+    async def replace_for_document_file(
+        self, document_file_id: str, chunks: Sequence[Chunk]
+    ) -> None:
+        # Scoped to one file so ingesting a sibling file never wipes this
+        # file's chunks — the multi-file equivalent of `replace_for_document`.
+        existing = await self._session.exec(
+            select(Chunk).where(Chunk.document_file_id == document_file_id)
+        )
         for row in existing.all():
             await self._session.delete(row)
         for chunk in chunks:
@@ -1180,12 +1251,30 @@ class PostgresFigureStore:
             self._session.add(figure)
         await self._session.commit()
 
+    async def replace_for_document_file(
+        self, document_file_id: str, figures: Sequence[Figure]
+    ) -> None:
+        existing = await self._session.exec(
+            select(Figure).where(Figure.document_file_id == document_file_id)
+        )
+        for row in existing.all():
+            await self._session.delete(row)
+        for figure in figures:
+            self._session.add(figure)
+        await self._session.commit()
+
     async def get_by_key(self, object_key: str) -> Figure | None:
         result = await self._session.exec(select(Figure).where(Figure.object_key == object_key))
         return result.first()
 
     async def list_for_document(self, document_id: str) -> Sequence[Figure]:
         result = await self._session.exec(select(Figure).where(Figure.document_id == document_id))
+        return result.all()
+
+    async def list_for_document_file(self, document_file_id: str) -> Sequence[Figure]:
+        result = await self._session.exec(
+            select(Figure).where(Figure.document_file_id == document_file_id)
+        )
         return result.all()
 
 
@@ -1206,6 +1295,28 @@ class PostgresEntityStore:
             await self._session.delete(row)
         existing_entities = await self._session.exec(
             select(Entity).where(Entity.document_id == document_id)
+        )
+        for row in existing_entities.all():
+            await self._session.delete(row)
+        for entity in entities:
+            self._session.add(entity)
+        for relation in relations:
+            self._session.add(relation)
+        await self._session.commit()
+
+    async def replace_for_document_file(
+        self,
+        document_file_id: str,
+        entities: Sequence[Entity],
+        relations: Sequence[EntityRelation],
+    ) -> None:
+        existing_relations = await self._session.exec(
+            select(EntityRelation).where(EntityRelation.document_file_id == document_file_id)
+        )
+        for row in existing_relations.all():
+            await self._session.delete(row)
+        existing_entities = await self._session.exec(
+            select(Entity).where(Entity.document_file_id == document_file_id)
         )
         for row in existing_entities.all():
             await self._session.delete(row)

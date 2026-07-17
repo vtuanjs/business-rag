@@ -18,6 +18,7 @@ from storages.interface import (
     ChatThreadStore,
     ChunkStore,
     DailyStatStore,
+    DocumentFileStore,
     DocumentStore,
     DriftReportStore,
     EntityStore,
@@ -47,6 +48,7 @@ from storages.postgres import (
     PostgresChatThreadStore,
     PostgresChunkStore,
     PostgresDailyStatStore,
+    PostgresDocumentFileStore,
     PostgresDocumentStore,
     PostgresDriftReportStore,
     PostgresEntityStore,
@@ -142,6 +144,14 @@ async def get_uploaded_file_store(
 async def get_document_store_dep(session: AsyncSession = Depends(get_session)) -> DocumentStore:
     """Request-scoped `DocumentStore` for `POST /documents`/`/ingestion-jobs`."""
     return PostgresDocumentStore(session)
+
+
+async def get_document_file_store_dep(
+    session: AsyncSession = Depends(get_session),
+) -> DocumentFileStore:
+    """Request-scoped `DocumentFileStore` for the multi-file document routes
+    (`GET/POST /documents/{id}/files`, `DELETE /documents/{id}/files/{fid}`)."""
+    return PostgresDocumentFileStore(session)
 
 
 async def get_chunk_store_dep(session: AsyncSession = Depends(get_session)) -> ChunkStore:

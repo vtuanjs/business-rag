@@ -23,6 +23,7 @@ from storages.postgres.models import (
     Document,
     DocumentAcl,
     DocumentAclPrincipalType,
+    DocumentFile,
     DriftReport,
     Entity,
     EntityRelation,
@@ -529,20 +530,18 @@ class CriteriaCatalogStore(Protocol):
 
 
 class DocumentStore(Protocol):
-    """Contract for `documents` — one row per ingested source (a PDF,
-    report, policy, ...). `sync_document` (`ingestion.sync`) upserts by
-    `content_hash` (skip-if-unchanged); `IngestionJobStore` tracks each
-    (re)ingestion run separately."""
+    """Contract for `documents` — one row per knowledge-base entry, now a
+    *container* of one or more `DocumentFile`s (`ingestion.sync`). ACL and
+    retrieval scope are document-level; per-file identity/dedup lives on
+    `DocumentFileStore`. `Document.status` is an aggregate rolled up from the
+    container's files."""
 
-    async def upsert(self, document: Document) -> Document:
-        """Insert a new document, or update an existing one matched by
-        `source_uri` (a document is re-ingested from the same upload key,
-        not duplicated)."""
+    async def create(self, document: Document) -> Document:
+        """Insert a new document container (plain insert — a container has no
+        per-file `source_uri` to dedup on)."""
         ...
 
     async def get(self, document_id: str) -> Document | None: ...
-
-    async def get_by_source_uri(self, source_uri: str) -> Document | None: ...
 
     async def list_documents(
         self, *, collection_id: str | None = None, limit: int, offset: int
@@ -550,25 +549,22 @@ class DocumentStore(Protocol):
 
     async def set_status(
         self, document_id: str, *, status: str, page_count: int | None = None
-    ) -> Document | None: ...
+    ) -> Document | None:
+        """Persist the container's aggregate status (rolled up from its files
+        by `ingestion.status.aggregate_document_status`)."""
+        ...
 
     async def rename(self, document_id: str, title: str) -> Document | None: ...
-
-    async def prune_missing(self, keep_source_uris: Sequence[str]) -> int:
-        """Delete document rows (and their chunks/figures, cascade) whose
-        `source_uri` is not in `keep_source_uris`. Returns the number of
-        document rows deleted."""
-        ...
 
     async def delete(self, document_id: str) -> bool:
         """Delete one document row, plus every row derived from it —
         `entity_relations`/`entities`, `chunks`, `figures`, `ingestion_jobs`,
-        `document_acl` — none of which cascade at the DB level, so this
-        deletes them explicitly (same shape as `EvalCatalogStore.
-        delete_suite`). Returns False if `document_id` didn't exist. The
-        caller (`api.documents`) is responsible for deleting the document's
-        blobs (original upload + any figure crops) from `ObjectStore` — this
-        layer has no object-store handle."""
+        `document_acl`, `document_files` — none of which cascade at the DB
+        level, so this deletes them explicitly (same shape as
+        `EvalCatalogStore.delete_suite`). Returns False if `document_id`
+        didn't exist. The caller (`api.documents`) is responsible for deleting
+        every file's blobs (original uploads + any figure crops) from
+        `ObjectStore` — this layer has no object-store handle."""
         ...
 
     async def grant_acl(
@@ -589,14 +585,51 @@ class DocumentStore(Protocol):
         ...
 
 
+class DocumentFileStore(Protocol):
+    """Contract for `document_files` — the per-file (sub-document) ingestion
+    unit within a `Document` container. `source_uri`/`content_hash` are the
+    identity/dedup anchors (moved off `Document` when a document could hold
+    more than one file); `ingestion.sync` skips re-embedding a file whose
+    `content_hash` is unchanged."""
+
+    async def create(self, document_file: DocumentFile) -> DocumentFile: ...
+
+    async def get(self, document_file_id: str) -> DocumentFile | None: ...
+
+    async def get_by_source_uri(self, source_uri: str) -> DocumentFile | None: ...
+
+    async def list_for_document(self, document_id: str) -> Sequence[DocumentFile]: ...
+
+    async def set_status(
+        self,
+        document_file_id: str,
+        *,
+        status: str,
+        content_hash: str | None = None,
+        page_count: int | None = None,
+    ) -> DocumentFile | None: ...
+
+    async def delete_with_children(self, document_file_id: str) -> bool:
+        """Delete one file's derived rows (chunks/figures/entities/relations/
+        ingestion jobs, keyed on `document_file_id`) plus the file row,
+        leaving sibling files untouched. Returns False if the file didn't
+        exist. The caller deletes the file's blobs from `ObjectStore`."""
+        ...
+
+
 class ChunkStore(Protocol):
     """Contract for `chunks` — the retrieval unit. `dense_search`/
     `sparse_search` back `retrieval.dense`/`retrieval.sparse`;
-    `replace_for_document` is `ingestion.sync`'s wholesale-rewrite-on-change
-    step (never a partial update — a document's chunk boundaries can shift
-    on any re-ingest)."""
+    `replace_for_document_file` is `ingestion.sync`'s per-file
+    rewrite-on-change step (never a partial update — a file's chunk
+    boundaries can shift on any re-ingest — and scoped to one file so a
+    sibling file's chunks survive)."""
 
     async def replace_for_document(self, document_id: str, chunks: Sequence[Chunk]) -> None: ...
+
+    async def replace_for_document_file(
+        self, document_file_id: str, chunks: Sequence[Chunk]
+    ) -> None: ...
 
     async def dense_search(
         self,
@@ -633,12 +666,21 @@ class FigureStore(Protocol):
 
     async def replace_for_document(self, document_id: str, figures: Sequence[Figure]) -> None: ...
 
+    async def replace_for_document_file(
+        self, document_file_id: str, figures: Sequence[Figure]
+    ) -> None: ...
+
     async def get_by_key(self, object_key: str) -> Figure | None: ...
 
     async def list_for_document(self, document_id: str) -> Sequence[Figure]:
         """Every figure row for a document — `api.documents`'s
         `DELETE /documents/{id}` reads this first, before the cascade delete,
         to know which `ObjectStore` keys to clean up."""
+        ...
+
+    async def list_for_document_file(self, document_file_id: str) -> Sequence[Figure]:
+        """Every figure row for one file — read before removing a single
+        sub-document to know which figure-crop blobs to clean up."""
         ...
 
 
@@ -649,6 +691,13 @@ class EntityStore(Protocol):
 
     async def replace_for_document(
         self, document_id: str, entities: Sequence[Entity], relations: Sequence[EntityRelation]
+    ) -> None: ...
+
+    async def replace_for_document_file(
+        self,
+        document_file_id: str,
+        entities: Sequence[Entity],
+        relations: Sequence[EntityRelation],
     ) -> None: ...
 
     async def get_graph_for_document(

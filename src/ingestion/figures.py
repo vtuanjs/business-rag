@@ -64,6 +64,7 @@ async def extract_figures(
     chunks: list[ChunkRecord],
     *,
     document_id: str,
+    document_file_id: str | None = None,
     object_store: ObjectStore,
     gateway: AIGateway | None = None,
 ) -> list[Figure]:
@@ -115,6 +116,7 @@ async def extract_figures(
         figures.append(
             Figure(
                 document_id=document_id,
+                document_file_id=document_file_id,
                 page_no=page_no,
                 object_key=object_key,
                 caption=caption,

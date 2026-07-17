@@ -21,6 +21,7 @@ import type { UploadFile } from "antd/es/upload/interface";
 import { useDocumentUpload } from "../_logic/useDocumentUpload";
 import { useIngestionTrace } from "../_logic/useIngestionTrace";
 import type { DocumentResponse } from "../../../lib/types";
+import DocumentFilesDrawer from "./DocumentFilesDrawer";
 import SessionDrawer from "./SessionDrawer";
 
 const ACCEPTED_EXTENSIONS = ".pdf,.docx,.pptx,.html,.htm,.md,.txt";
@@ -49,6 +50,7 @@ export default function DocumentsTab() {
   const [modalOpen, setModalOpen] = useState(false);
   const [form] = Form.useForm<UploadFormValues>();
   const [traceDocumentId, setTraceDocumentId] = useState<string | null>(null);
+  const [filesDocument, setFilesDocument] = useState<DocumentResponse | null>(null);
   const { trace, loading: traceLoading } = useIngestionTrace(traceDocumentId);
 
   function closeTrace() {
@@ -66,14 +68,16 @@ export default function DocumentsTab() {
   }
 
   async function handleUpload(values: UploadFormValues) {
-    const file = fileList[0]?.originFileObj;
-    if (!file) {
-      message.error("Choose a file to upload");
+    const files = fileList
+      .map((item) => item.originFileObj)
+      .filter((f): f is NonNullable<typeof f> => Boolean(f)) as File[];
+    if (files.length === 0) {
+      message.error("Choose one or more files to upload");
       return;
     }
-    const document = await upload(file, values.title?.trim() || null);
+    const document = await upload(files, values.title?.trim() || null);
     if (document) {
-      message.success(`Queued "${document.title || document.source_uri}" for ingestion`);
+      message.success(`Queued "${document.title || "document"}" (${files.length} file(s))`);
       closeModal();
     }
   }
@@ -95,7 +99,7 @@ export default function DocumentsTab() {
     setDeletingId(document.id);
     try {
       await remove(document.id);
-      message.success(`Deleted "${document.title || document.source_uri}"`);
+      message.success(`Deleted "${document.title || "document"}"`);
     } catch (err) {
       message.error(String((err as Error).message || err));
     } finally {
@@ -114,12 +118,20 @@ export default function DocumentsTab() {
             triggerType: renamingId === document.id ? [] : ["text", "icon"],
           }}
         >
-          {value || document.source_uri}
+          {value || "Untitled"}
         </Typography.Text>
       ),
     },
-    { title: "Source", dataIndex: "source_uri", ellipsis: true },
-    { title: "Mime", dataIndex: "mime", width: 220, render: (value: string | null) => value || "—" },
+    {
+      title: "Files",
+      dataIndex: "file_count",
+      width: 90,
+      render: (value: number, document) => (
+        <a onClick={() => setFilesDocument(document)}>
+          {value} file{value === 1 ? "" : "s"}
+        </a>
+      ),
+    },
     {
       title: "Status",
       dataIndex: "status",
@@ -194,15 +206,15 @@ export default function DocumentsTab() {
           <Form.Item name="title" label="Title">
             <Input placeholder="Title (optional)" />
           </Form.Item>
-          <Form.Item required label="File">
+          <Form.Item required label="Files">
             <Upload
               fileList={fileList}
               beforeUpload={() => false}
-              onChange={({ fileList: next }) => setFileList(next.slice(-1))}
-              maxCount={1}
+              onChange={({ fileList: next }) => setFileList(next)}
+              multiple
               accept={ACCEPTED_EXTENSIONS}
             >
-              <Button icon={<UploadOutlined />}>Select file</Button>
+              <Button icon={<UploadOutlined />}>Select files</Button>
             </Upload>
           </Form.Item>
           <Form.Item style={{ marginBottom: 0, textAlign: "right" }}>
@@ -221,6 +233,8 @@ export default function DocumentsTab() {
         pagination={false}
         locale={{ emptyText: "No documents uploaded yet" }}
       />
+
+      <DocumentFilesDrawer document={filesDocument} onClose={() => setFilesDocument(null)} />
 
       <SessionDrawer
         sessionId={trace?.session?.id ?? null}

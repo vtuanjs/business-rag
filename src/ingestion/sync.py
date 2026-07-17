@@ -1,11 +1,13 @@
-"""The core sync loop: sha256 `content_hash` (computed over
+"""The core per-file sync loop: sha256 `content_hash` (computed over
 `parsed.markdown()`, not raw bytes) → unchanged hash = skip entirely (zero
-embed calls); changed = upsert `documents` row + replace all child `chunks`
-wholesale via `ChunkStore.replace_for_document`. Deliberately diverges from
-the tool/example catalog's best-effort embedding: any embedding failure
-marks the whole document `FAILED` and re-raises — a systemic embedding
-failure must abort loudly, not persist a null vector and silently degrade
-retrieval quality for the whole document."""
+embed calls); changed = update the `document_files` row + replace that file's
+child `chunks`/`figures`/`entities` via the `replace_for_document_file`
+methods (scoped to one file, so a sibling file in the same `Document`
+container is never touched), then roll the container `Document.status` up from
+its files. Deliberately diverges from the tool/example catalog's best-effort
+embedding: any embedding failure marks the file `FAILED` and re-raises — a
+systemic embedding failure must abort loudly, not persist a null vector and
+silently degrade retrieval quality for the whole file."""
 
 import hashlib
 import logging
@@ -19,24 +21,31 @@ from ingestion.entities import build_entity_rows, extract_entities
 from ingestion.enrich import enrich_chunks
 from ingestion.figures import extract_figures
 from ingestion.parse import ParsedDocument, parse_document
+from ingestion.status import aggregate_document_status
 from observability.otel import observe
-from pkg.utils import uuid7
 from settings import RagSettings, get_settings
-from storages.interface import ChunkStore, DocumentStore, EntityStore, FigureStore, ObjectStore
-from storages.postgres.models import Chunk, Document, DocumentStatus, Figure, SpanKind
+from storages.interface import (
+    ChunkStore,
+    DocumentFileStore,
+    DocumentStore,
+    EntityStore,
+    FigureStore,
+    ObjectStore,
+)
+from storages.postgres.models import Chunk, DocumentFile, DocumentStatus, Figure, SpanKind
 
 logger = logging.getLogger(__name__)
 
 
 class EmbeddingFailure(RuntimeError):
     """Raised when a chunk's embedding call returns `None` (model
-    unavailable) or raises — wrapped so `sync_document` can catch one
+    unavailable) or raises — wrapped so `sync_document_file` can catch one
     exception type regardless of which failure mode occurred."""
 
 
 @dataclass
 class SyncResult:
-    document: Document
+    document_file: DocumentFile
     skipped: bool
     chunk_count: int
     figure_count: int
@@ -47,9 +56,28 @@ def _content_hash(markdown: str) -> str:
     return hashlib.sha256(markdown.encode("utf-8")).hexdigest()
 
 
+async def recompute_document_status(
+    document_id: str,
+    *,
+    document_store: DocumentStore,
+    document_file_store: DocumentFileStore,
+) -> None:
+    """Reads every file's status for the container and writes the rolled-up
+    aggregate onto the `Document`. Called after each file finishes so a
+    document reads READY only once all its files are READY (and FAILED the
+    moment any file fails)."""
+    files = await document_file_store.list_for_document(document_id)
+    status = aggregate_document_status(f.status for f in files)
+    await document_store.set_status(document_id, status=status)
+
+
 @observe("ingestion.embed", kind=SpanKind.FLOW_METHOD)
 async def _embed_chunks(
-    records: list[ChunkRecord], *, document_id: str, settings: RagSettings
+    records: list[ChunkRecord],
+    *,
+    document_id: str,
+    document_file_id: str,
+    settings: RagSettings,
 ) -> list[Chunk]:
     chunks: list[Chunk] = []
     for record in records:
@@ -71,6 +99,7 @@ async def _embed_chunks(
         chunks.append(
             Chunk(
                 document_id=document_id,
+                document_file_id=document_file_id,
                 ordinal=record.ordinal,
                 text=record.text,
                 context_header=record.context_header,
@@ -83,13 +112,12 @@ async def _embed_chunks(
     return chunks
 
 
-@observe("ingestion.sync_document", kind=SpanKind.INGESTION)
-async def sync_document(
+@observe("ingestion.sync_document_file", kind=SpanKind.INGESTION)
+async def sync_document_file(
     *,
-    source_uri: str,
-    title: str | None,
-    collection_id: str | None,
+    document_file: DocumentFile,
     document_store: DocumentStore,
+    document_file_store: DocumentFileStore,
     chunk_store: ChunkStore,
     figure_store: FigureStore,
     entity_store: EntityStore,
@@ -102,72 +130,92 @@ async def sync_document(
     process_figures: Callable[..., Awaitable[list[Figure]]] = extract_figures,
     process_entities: Callable[..., Awaitable[tuple[list, list]]] = extract_entities,
 ) -> SyncResult:
-    """Parses, chunks, enriches, embeds, and upserts one document. Every
-    stage is an injectable callable (defaults to the real Docling-backed
-    implementations) so this can be exercised offline in tests. Raises
-    `EmbeddingFailure` (after marking the document `FAILED`) if any chunk
-    fails to embed.
+    """Parses, chunks, enriches, embeds, and persists one file (sub-document)
+    of a `Document` container. Every stage is an injectable callable
+    (defaults to the real Docling-backed implementations) so this can be
+    exercised offline in tests. Raises `EmbeddingFailure` (after marking the
+    file `FAILED`) if any chunk fails to embed.
 
-    `source_uri` is the persistent reference stored on `Document` (e.g. a
-    `/files/<key>` upload path, deduped/displayed by) — not necessarily
-    something Docling can open directly. `parse_path`, when given, is what's
-    actually handed to `parse` instead (e.g. a local temp file the caller
-    hydrated an uploaded object's bytes into); defaults to `source_uri` for
-    callers (like `ingestion.cli`) where the two are the same thing."""
+    `document_file.source_uri` is the persistent reference stored on the row
+    (e.g. a `/files/<key>` upload path) — not necessarily something Docling
+    can open directly. `parse_path`, when given, is what's actually handed to
+    `parse` instead (e.g. a local temp file the caller hydrated an uploaded
+    object's bytes into); defaults to `source_uri` for callers (like
+    `ingestion.cli`) where the two are the same thing."""
+    source_uri = document_file.source_uri
+    title = document_file.title
     parsed = parse(parse_path or source_uri)
     markdown = parsed.markdown()
     content_hash = _content_hash(markdown)
 
-    existing = await document_store.get_by_source_uri(source_uri)
-    if existing is not None and existing.content_hash == content_hash:
+    if document_file.content_hash == content_hash and document_file.status == DocumentStatus.READY:
         return SyncResult(
-            document=existing, skipped=True, chunk_count=0, figure_count=0, entity_count=0
+            document_file=document_file,
+            skipped=True,
+            chunk_count=0,
+            figure_count=0,
+            entity_count=0,
         )
 
-    document = Document(
-        id=existing.id if existing else uuid7(),
-        collection_id=collection_id,
-        source_uri=source_uri,
-        title=title,
-        content_hash=content_hash,
-        status=DocumentStatus.PROCESSING,
-        page_count=parsed.page_count,
+    document_id = document_file.document_id
+    document_file = await document_file_store.set_status(
+        document_file.id, status=DocumentStatus.PROCESSING
     )
-    document = await document_store.upsert(document)
+    await recompute_document_status(
+        document_id, document_store=document_store, document_file_store=document_file_store
+    )
 
     try:
         records = chunk(parsed)
         records = await enrich(records, document_title=title or source_uri, gateway=gateway)
         figures = await process_figures(
-            parsed, records, document_id=document.id, object_store=object_store, gateway=gateway
+            parsed,
+            records,
+            document_id=document_id,
+            document_file_id=document_file.id,
+            object_store=object_store,
+            gateway=gateway,
         )
         entity_records, relation_records = await process_entities(
             records, document_title=title or source_uri, gateway=gateway
         )
-        entities, relations = build_entity_rows(document.id, entity_records, relation_records)
+        entities, relations = build_entity_rows(
+            document_id, entity_records, relation_records, document_file_id=document_file.id
+        )
 
         settings = get_settings()
-        chunks = await _embed_chunks(records, document_id=document.id, settings=settings)
+        chunks = await _embed_chunks(
+            records,
+            document_id=document_id,
+            document_file_id=document_file.id,
+            settings=settings,
+        )
 
-        await chunk_store.replace_for_document(document.id, chunks)
-        await figure_store.replace_for_document(document.id, figures)
-        await entity_store.replace_for_document(document.id, entities, relations)
-        document = await document_store.set_status(
-            document.id, status=DocumentStatus.READY, page_count=parsed.page_count
+        await chunk_store.replace_for_document_file(document_file.id, chunks)
+        await figure_store.replace_for_document_file(document_file.id, figures)
+        await entity_store.replace_for_document_file(document_file.id, entities, relations)
+        document_file = await document_file_store.set_status(
+            document_file.id,
+            status=DocumentStatus.READY,
+            content_hash=content_hash,
+            page_count=parsed.page_count,
         )
     except EmbeddingFailure:
-        logger.error("sync_document: embedding failure for %s, marking FAILED", source_uri)
-        await document_store.set_status(document.id, status=DocumentStatus.FAILED)
+        logger.error("sync_document_file: embedding failure for %s, marking FAILED", source_uri)
+        await document_file_store.set_status(document_file.id, status=DocumentStatus.FAILED)
+        await recompute_document_status(
+            document_id, document_store=document_store, document_file_store=document_file_store
+        )
         raise
 
+    await recompute_document_status(
+        document_id, document_store=document_store, document_file_store=document_file_store
+    )
+
     return SyncResult(
-        document=document,
+        document_file=document_file,
         skipped=False,
         chunk_count=len(chunks),
         figure_count=len(figures),
         entity_count=len(entities),
     )
-
-
-async def prune_documents(keep_source_uris: list[str], *, document_store: DocumentStore) -> int:
-    return await document_store.prune_missing(keep_source_uris)

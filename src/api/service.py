@@ -207,7 +207,7 @@ async def build_chat_state_and_context(
     context = default_context(state)
     # search_documents's ACL scope for this turn: the caller themselves plus
     # the "every authenticated user" role every document is granted by
-    # default (`ingestion.jobs.ensure_document_placeholder`) — so retrieval
+    # default (`ingestion.jobs.ensure_document_container`) — so retrieval
     # stays open by default and only narrows for a document an admin has
     # explicitly restricted.
     context = context.model_copy(

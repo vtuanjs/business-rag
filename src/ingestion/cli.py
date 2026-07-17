@@ -12,6 +12,7 @@ from storages.postgres.models import IngestionJobState
 from storages.postgres.session import new_session_factory
 from storages.postgres.store import (
     PostgresChunkStore,
+    PostgresDocumentFileStore,
     PostgresDocumentStore,
     PostgresEntityStore,
     PostgresFigureStore,
@@ -32,17 +33,19 @@ async def _main(path: str, *, title: str | None, collection_id: str | None) -> i
 
     object_store = await get_object_store()
     async with new_session_factory()() as session:
-        document, job = await create_and_run_tracked_sync(
-            source_uri=path,
+        document, jobs = await create_and_run_tracked_sync(
+            source_uris=[path],
             title=title,
             collection_id=collection_id,
             document_store=PostgresDocumentStore(session),
+            document_file_store=PostgresDocumentFileStore(session),
             chunk_store=PostgresChunkStore(session),
             figure_store=PostgresFigureStore(session),
             entity_store=PostgresEntityStore(session),
             object_store=object_store,
             ingestion_job_store=PostgresIngestionJobStore(session),
         )
+    job = jobs[0]
     if job.state == IngestionJobState.DONE:
         logger.info("ingested %r as document %s", path, document.id)
         return 0

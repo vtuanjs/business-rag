@@ -82,7 +82,7 @@ just seed        # apply seed data (db/seed/*.sql) via goose, e.g. a local demo 
 just ingest ./path/to/report.pdf --title "Q3 Report"
 ```
 
-Or via the API: `POST /files` (multipart upload) → `{path: "/files/<key>"}`, then `POST /documents {"source_uri": "<path>"}` to queue ingestion; poll `GET /ingestion-jobs/{id}` for status.
+Or via the API: `POST /files` (multipart upload) → `{path: "/files/<key>"}` per file, then `POST /documents {"source_uris": ["<path>", ...]}` to create a document (a container of one or more files) and queue ingestion; poll `GET /ingestion-jobs/{id}` for status. Add/remove files on an existing document via `POST`/`DELETE /documents/{id}/files`.
 
 ### Tracing (in-app OpenTelemetry, optional)
 
@@ -106,7 +106,9 @@ Endpoints:
 - `GET /auth/me` — the authenticated user
 - `POST /files` — *(requires auth)* multipart image or document upload → `{"path": "/files/<key>"}`
 - `GET /files/{key}` — *(requires auth)* streams a previously uploaded file (404 if not owned by the caller)
-- `POST /documents` — *(requires auth)* `{"source_uri": "/files/<key>", "title?": "..."}` → registers + queues ingestion, 202
+- `POST /documents` — *(requires auth)* `{"source_uris": ["/files/<key>", ...], "title?": "..."}` → creates a document (container of one or more files) + queues ingestion, 202
+- `GET/POST /documents/{id}/files` — *(auth / admin)* list a document's files (sub-documents) / add more and ingest them
+- `DELETE /documents/{id}/files/{file_id}` — *(admin)* remove one file (its chunks/figures + uploaded blob), recompute container status
 - `GET /documents/{id}/knowledge-graph` — *(requires auth)* that document's extracted entities/relations, `{"nodes": [...], "edges": [...]}`
 - `GET /ingestion-jobs/{id}` — *(requires auth)* ingestion job status
 - `POST /chat/stream` — *(requires auth)* `{"message": "...", "image_path": "..."}` → SSE token stream, scoped to the caller's own threads

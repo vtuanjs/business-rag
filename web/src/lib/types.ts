@@ -53,8 +53,11 @@ export type CircuitState = Record<string, string>;
 // PENDING, plus `latest_job_id` for polling `GET /ingestion-jobs/{id}`);
 // `GET /documents` lists every document (see
 // app/admin/_logic/useDocumentUpload.ts).
+// A document is a container of one or more files (sub-documents). `POST
+// /documents` takes a list of `/files/<key>` paths; a file can be added/
+// removed from an existing document via the `/documents/{id}/files` routes.
 export interface DocumentRequest {
-  source_uri: string;
+  source_uris: string[];
   title?: string | null;
   collection_id?: string | null;
 }
@@ -64,11 +67,12 @@ export type DocumentStatus = string;
 export interface DocumentResponse {
   id: string;
   collection_id: string | null;
-  source_uri: string;
+  source_uri: string | null;
   title: string | null;
   mime: string | null;
   status: DocumentStatus;
   page_count: number | null;
+  file_count: number;
   created_at: string;
   updated_at: string;
   latest_job_id: string | null;
@@ -78,6 +82,26 @@ export interface DocumentPage {
   items: DocumentResponse[];
   has_more: boolean;
   total: number;
+}
+
+// One file (sub-document) within a document container — mirrors
+// api.schemas' DocumentFileResponse.
+export interface DocumentFileResponse {
+  id: string;
+  document_id: string;
+  source_uri: string;
+  title: string | null;
+  filename: string | null;
+  mime: string | null;
+  status: DocumentStatus;
+  page_count: number | null;
+  created_at: string;
+  updated_at: string;
+  latest_job_id: string | null;
+}
+
+export interface DocumentFileListResponse {
+  items: DocumentFileResponse[];
 }
 
 // Knowledge graph types — mirror api.schemas' GraphNode/GraphEdge/
