@@ -28,6 +28,7 @@ from sse_starlette.sse import EventSourceResponse
 from ai_gateway.embeddings import prewarm_embeddings
 from ai_gateway.settings import get_settings as get_gateway_settings
 from agents.graph import graph_builder
+from evals.retrieval_tasks import reconcile_stale_retrieval_eval_runs
 from evals.tasks import reconcile_stale_eval_runs
 from feedback.tasks import harvest_all
 from finetune import resync_finetuned_models
@@ -123,6 +124,12 @@ async def lifespan(app: FastAPI):
         await reconcile_stale_eval_runs()
     except Exception:  # noqa: BLE001 — best-effort, must not block startup
         logger.exception("eval run reconciliation failed at startup")
+    # Same reasoning for retrieval-eval runs, which are orphaned as a whole run
+    # rather than per-case (one task per run — see `evals.retrieval_tasks`).
+    try:
+        await reconcile_stale_retrieval_eval_runs()
+    except Exception:  # noqa: BLE001 — best-effort, must not block startup
+        logger.exception("retrieval eval run reconciliation failed at startup")
     # Catch-up check for trace archival (ADR 0010) — Celery Beat
     # (`observability.tasks`, `local/docker-compose.yml`'s `trace-archiver`
     # service; a k8s CronJob in production) owns the recurring daily

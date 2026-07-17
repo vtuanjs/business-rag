@@ -493,12 +493,12 @@ class TestRetrievalConfidenceScore:
     on it."""
 
     def _stub_search_infra(self, monkeypatch, *, outcome):
-        monkeypatch.setattr("tools.documents.search.dense_search", _empty_dense_search)
+        monkeypatch.setattr("retrieval.pipeline.dense_search", _empty_dense_search)
         monkeypatch.setattr(
             "tools.documents.search.get_chunk_store", _chunk_store_provider(sparse_results=[])
         )
         monkeypatch.setattr("tools.documents.search.get_document_store", _document_store_provider())
-        monkeypatch.setattr("tools.documents.search.get_reranker", lambda: _StubReranker(outcome))
+        monkeypatch.setattr("retrieval.pipeline.get_reranker", lambda: _StubReranker(outcome))
         monkeypatch.setattr("tools.documents.search.tracing_enabled", lambda: True)
 
     async def test_emits_top_score_when_reranking_ran(self, monkeypatch):
@@ -557,13 +557,13 @@ class TestConfidenceGating:
     def _stub(self, monkeypatch, *, top_score, min_confidence):
         from settings import RagSettings
 
-        monkeypatch.setattr("tools.documents.search.dense_search", _empty_dense_search)
+        monkeypatch.setattr("retrieval.pipeline.dense_search", _empty_dense_search)
         monkeypatch.setattr(
             "tools.documents.search.get_chunk_store", _chunk_store_provider(sparse_results=[])
         )
         monkeypatch.setattr("tools.documents.search.get_document_store", _document_store_provider())
         monkeypatch.setattr(
-            "tools.documents.search.get_reranker",
+            "retrieval.pipeline.get_reranker",
             lambda: _StubReranker(
                 RerankOutcome(
                     results=[FusedResult(chunk=_fake_chunk("c1"), rrf_score=top_score)],
@@ -643,11 +643,11 @@ class TestRetrievalLimitsAreConfig:
                 return RerankOutcome(results=[], reranked=False)
 
         reranker = _RecordingReranker()
-        monkeypatch.setattr("tools.documents.search.dense_search", _recording_dense)
+        monkeypatch.setattr("retrieval.pipeline.dense_search", _recording_dense)
         monkeypatch.setattr("tools.documents.search.get_chunk_store", _chunk_cm)
         monkeypatch.setattr("tools.documents.search.get_entity_store", _entity_cm)
         monkeypatch.setattr("tools.documents.search.get_document_store", _document_store_provider())
-        monkeypatch.setattr("tools.documents.search.get_reranker", lambda: reranker)
+        monkeypatch.setattr("retrieval.pipeline.get_reranker", lambda: reranker)
         monkeypatch.setattr("tools.documents.search.tracing_enabled", lambda: False)
         # graph + expansion off so the only dense search is the original query.
         monkeypatch.setattr(
@@ -748,15 +748,14 @@ class TestQueryExpansion:
         async def _extras(query, settings):
             return ["alt query", "hyde passage"]
 
-        monkeypatch.setattr(search_module, "dense_search", _capture_dense)
+        monkeypatch.setattr("retrieval.pipeline.dense_search", _capture_dense)
         monkeypatch.setattr(search_module, "_expand_query", _extras)
         monkeypatch.setattr(
             search_module, "get_chunk_store", _chunk_store_provider(sparse_results=[])
         )
         monkeypatch.setattr(search_module, "get_document_store", _document_store_provider())
         monkeypatch.setattr(
-            search_module,
-            "get_reranker",
+            "retrieval.pipeline.get_reranker",
             lambda: _StubReranker(RerankOutcome(results=[], reranked=False)),
         )
 

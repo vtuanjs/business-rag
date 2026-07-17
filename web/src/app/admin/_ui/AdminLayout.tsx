@@ -11,6 +11,7 @@ import {
   FileTextOutlined,
   LogoutOutlined,
   NodeIndexOutlined,
+  RadarChartOutlined,
   RollbackOutlined,
   ShareAltOutlined,
   ToolOutlined,
@@ -68,6 +69,12 @@ const NAV_ITEMS: MenuProps["items"] = [
       { key: "/admin/criteria", icon: <CheckSquareOutlined />, label: "Criteria" },
       { key: "/admin/evaluate", icon: <ExperimentOutlined />, label: "Evaluations" },
       { key: "/admin/evals/runs", icon: <UnorderedListOutlined />, label: "Run" },
+      { key: "/admin/retrieval-evals", icon: <RadarChartOutlined />, label: "Retrieval eval" },
+      {
+        key: "/admin/retrieval-evals/runs",
+        icon: <UnorderedListOutlined />,
+        label: "Retrieval runs",
+      },
     ],
   },
   {

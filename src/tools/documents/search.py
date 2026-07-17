@@ -26,10 +26,8 @@ from modules.query_expansion import (
     QueryExpansionModule,
 )
 from pkg.utils import wrap_untrusted_data
-from retrieval.dense import dense_search
-from retrieval.fuse import FusedResult, reciprocal_rank_fusion
-from retrieval.graph import graph_search
-from retrieval.rerank import get_reranker
+from retrieval.fuse import FusedResult
+from retrieval.pipeline import retrieve_chunks
 from settings import RagSettings, get_settings
 from storages.postgres.models import SpanKind
 from storages.providers import get_chunk_store, get_document_store, get_entity_store
@@ -177,61 +175,23 @@ async def _search(query: str) -> str:
     update_current_observation(input=query)
     principal_ids = principal_ids_var.get()
     settings = get_settings()
-    graph_enabled = settings.graph_retrieval_enabled
     try:
         # Query transformation runs first (its own LLM call) so its extra
-        # queries can be dense-searched concurrently with the original below.
+        # queries can be dense-searched concurrently with the original inside
+        # the shared retrieval core.
         extra_queries = await _expand_query(query, settings)
-        # Label each retrieval task so the fused count per channel is reportable
-        # without positional bookkeeping — RRF is order-agnostic, so the fused
-        # ranking doesn't care which list is which.
-        labels: list[str] = ["dense", "sparse"]
         async with get_chunk_store() as chunk_store, get_entity_store() as entity_store:
-            tasks = [
-                dense_search(
-                    query,
-                    chunk_store=chunk_store,
-                    limit=settings.retrieval_dense_limit,
-                    principal_ids=principal_ids,
-                ),
-                chunk_store.sparse_search(
-                    query=query, limit=settings.retrieval_sparse_limit, principal_ids=principal_ids
-                ),
-            ]
-            if graph_enabled:
-                labels.append("graph")
-                tasks.append(
-                    graph_search(
-                        query,
-                        entity_store=entity_store,
-                        entity_limit=settings.graph_retrieval_entity_limit,
-                        hops=settings.graph_retrieval_hops,
-                        chunk_limit=settings.graph_retrieval_chunk_limit,
-                        cross_document=settings.graph_retrieval_cross_document,
-                        fuzzy=settings.graph_retrieval_fuzzy,
-                        fuzzy_threshold=settings.graph_retrieval_fuzzy_threshold,
-                        principal_ids=principal_ids,
-                    )
-                )
-            for expanded in extra_queries:
-                labels.append("expansion")
-                tasks.append(
-                    dense_search(
-                        expanded,
-                        chunk_store=chunk_store,
-                        limit=settings.retrieval_dense_limit,
-                        principal_ids=principal_ids,
-                    )
-                )
-            gathered = await asyncio.gather(*tasks, return_exceptions=True)
-        result_lists: list[list] = []
-        counts = {"dense": 0, "sparse": 0, "graph": 0, "expansion": 0}
-        for label, res in zip(labels, gathered):
-            rows = res if not isinstance(res, BaseException) else []
-            result_lists.append(rows)
-            counts[label] += len(rows)
-        fused = reciprocal_rank_fusion(*result_lists)
-        outcome = get_reranker().rerank(query, fused, top_k=settings.retrieval_rerank_top_k)
+            retrieval = await retrieve_chunks(
+                query,
+                settings=settings,
+                chunk_store=chunk_store,
+                entity_store=entity_store,
+                extra_queries=extra_queries,
+                principal_ids=principal_ids,
+            )
+        counts = retrieval.counts
+        fused = retrieval.fused
+        outcome = retrieval.rerank
         reranked = outcome.results
         try:
             titles = await _document_titles(reranked)

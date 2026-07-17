@@ -500,6 +500,105 @@ class EvalRunPage(BaseModel):
     total: int
 
 
+class RetrievalEvalSuiteSummary(BaseModel):
+    """One imported retrieval dataset — the `/admin` dataset picker row."""
+
+    id: str
+    name: str
+    description: str | None
+    case_count: int
+    synced_at: datetime
+
+
+class RetrievalEvalCaseSummary(BaseModel):
+    """One labelled case within a retrieval dataset."""
+
+    id: str
+    case_id: str
+    query: str
+    relevant_chunk_ids: list[str]
+
+
+class RetrievalDatasetImportResponse(BaseModel):
+    suite: RetrievalEvalSuiteSummary
+    imported_count: int
+
+
+class RetrievalRunConfigSchema(BaseModel):
+    """`POST /admin/retrieval-evals/runs`'s per-run retrieval overrides — the
+    A/B knobs. Every field optional; omitted means "use the live setting". Mirrors
+    `evals.retrieval.RetrievalRunConfig` (which is what actually applies them over
+    `RagSettings`); kept as its own API model so the wire contract doesn't move
+    when that internal model changes."""
+
+    graph_retrieval_enabled: bool | None = None
+    query_expansion_enabled: bool | None = None
+    hyde_enabled: bool | None = None
+    query_expansion_max_queries: int | None = Field(default=None, ge=0)
+    retrieval_dense_limit: int | None = Field(default=None, ge=1)
+    retrieval_sparse_limit: int | None = Field(default=None, ge=1)
+    retrieval_rerank_top_k: int | None = Field(default=None, ge=1)
+    graph_retrieval_entity_limit: int | None = Field(default=None, ge=1)
+    graph_retrieval_hops: int | None = Field(default=None, ge=0)
+    graph_retrieval_chunk_limit: int | None = Field(default=None, ge=1)
+
+
+class TriggerRetrievalEvalRunRequest(BaseModel):
+    """`POST /admin/retrieval-evals/runs` body. `case_ids` narrows to a subset
+    (by `case_id`); omitted runs the whole dataset. `k_values` are the metric
+    cutoffs (recall@k etc.); omitted uses the harness default."""
+
+    suite_id: str
+    case_ids: list[str] | None = None
+    config: RetrievalRunConfigSchema = Field(default_factory=RetrievalRunConfigSchema)
+    k_values: list[int] | None = None
+
+
+class RetrievalEvalRunSummary(BaseModel):
+    """One retrieval-eval run's status/aggregate — the `/admin` runs list row.
+    `config` is the snapshot the run actually used, which is what makes two runs
+    comparable."""
+
+    id: str
+    suite_id: str
+    # Denormalized from `RetrievalEvalSuite.name` at read time; `None` only if
+    # the dataset was deleted after the run happened.
+    suite_name: str | None
+    triggered_by: int | None
+    case_ids: list[str] | None
+    status: str
+    config: dict
+    k_values: list[int]
+    aggregate: dict[str, float]
+    scored_count: int | None
+    skipped_count: int | None
+    total_count: int | None
+    started_at: datetime
+    ended_at: datetime | None
+
+
+class RetrievalEvalCaseResultSummary(BaseModel):
+    """One case's retrieval outcome within a run — the per-case drill-down."""
+
+    id: str
+    run_id: str
+    case_id: str
+    query: str
+    retrieved: list[str]
+    metrics: dict[str, float]
+    notes: str | None
+
+
+class RetrievalEvalRunDetail(RetrievalEvalRunSummary):
+    results: list[RetrievalEvalCaseResultSummary]
+
+
+class RetrievalEvalRunPage(BaseModel):
+    items: list[RetrievalEvalRunSummary]
+    has_more: bool
+    total: int
+
+
 class EvalCaseStatusValue(StrEnum):
     """Derived per-case status shown in the test-case-first dashboard list."""
 

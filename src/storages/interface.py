@@ -42,6 +42,10 @@ from storages.postgres.models import (
     Figure,
     IngestionJob,
     RefreshToken,
+    RetrievalEvalCaseResult,
+    RetrievalEvalCaseRow,
+    RetrievalEvalRun,
+    RetrievalEvalSuite,
     TrainingExample,
     TrainingExampleStatus,
     SemanticCacheEntry,
@@ -1052,6 +1056,79 @@ class EvalRunStore(Protocol):
     async def history_for_case(
         self, suite_id: str, case_id: str
     ) -> Sequence[tuple[EvalRun, EvalCaseResult | None]]: ...
+
+
+class RetrievalEvalCatalogStore(Protocol):
+    """Contract for admin-imported retrieval-eval datasets (`POST /admin/
+    retrieval-datasets/import`). Unlike `EvalCatalogStore` there's no
+    content-hash sync path — these datasets are only ever imported, never
+    code-synced — so there's no `upsert_suite`, just `create_suite` and the
+    read methods backing the dashboard."""
+
+    async def create_suite(
+        self, suite: RetrievalEvalSuite, cases: Sequence[RetrievalEvalCaseRow]
+    ) -> None:
+        """Insert a brand-new, admin-named dataset. The caller (`api.admin`) is
+        responsible for rejecting a name collision before calling this."""
+        ...
+
+    async def delete_suite(self, suite_id: str) -> bool:
+        """Delete a dataset and its cases. Returns False if `suite_id` didn't
+        exist."""
+        ...
+
+    async def list_suites(self) -> Sequence[RetrievalEvalSuite]: ...
+
+    async def get_suite(self, suite_id: str) -> RetrievalEvalSuite | None: ...
+
+    async def cases_for_suite(self, suite_id: str) -> Sequence[RetrievalEvalCaseRow]: ...
+
+
+class RetrievalEvalRunStore(Protocol):
+    """Contract for admin-triggered retrieval-eval runs (`POST /admin/
+    retrieval-evals/runs`). `create_run` records the config snapshot; the task
+    streams `add_result` per case; `finish_run` denormalizes the aggregate IR
+    metrics. Same idempotent-`add_result` and LEFT-JOIN suite-name shape as
+    `EvalRunStore`, minus the case-first views the retrieval UI doesn't need."""
+
+    async def create_run(self, run: RetrievalEvalRun) -> RetrievalEvalRun: ...
+
+    async def finish_run(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        aggregate: dict[str, float],
+        scored_count: int,
+        skipped_count: int,
+        total_count: int,
+        ended_at: datetime,
+    ) -> None: ...
+
+    # Idempotent on (result.run_id, result.case_id) — upserts in place, so a
+    # redelivered/retried run task is safe.
+    async def add_result(self, result: RetrievalEvalCaseResult) -> None: ...
+
+    async def list_runs(
+        self, *, suite_id: str | None = None, limit: int, offset: int
+    ) -> tuple[Sequence[RetrievalEvalRun], bool]: ...
+
+    async def get_run(self, run_id: str) -> RetrievalEvalRun | None: ...
+
+    async def list_runs_with_suite_name(
+        self, *, suite_id: str | None = None, limit: int, offset: int
+    ) -> tuple[Sequence[tuple[RetrievalEvalRun, str | None]], bool, int]: ...
+
+    async def get_run_with_suite_name(
+        self, run_id: str
+    ) -> tuple[RetrievalEvalRun, str | None] | None: ...
+
+    async def results_for_run(self, run_id: str) -> Sequence[RetrievalEvalCaseResult]: ...
+
+    async def stale_running_runs(self, older_than: datetime) -> Sequence[RetrievalEvalRun]:
+        """RUNNING runs whose `started_at` is older than `older_than` — the
+        reconcile sweep's input (a run whose single task died before finishing)."""
+        ...
 
 
 class ExperimentStore(Protocol):

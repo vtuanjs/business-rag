@@ -227,12 +227,14 @@ class _StubReranker:
 
 
 def _patch_search_providers(monkeypatch, captured):
-    monkeypatch.setattr("tools.documents.search.dense_search", _dense_search_provider(captured))
+    # The channels + reranker live in the shared core (`retrieval.pipeline`)
+    # that `_search` delegates to; the store providers stay on the tool module.
+    monkeypatch.setattr("retrieval.pipeline.dense_search", _dense_search_provider(captured))
+    monkeypatch.setattr("retrieval.pipeline.graph_search", _graph_search_provider(captured))
+    monkeypatch.setattr("retrieval.pipeline.get_reranker", lambda: _StubReranker())
     monkeypatch.setattr("tools.documents.search.get_chunk_store", _chunk_store_provider(captured))
     monkeypatch.setattr("tools.documents.search.get_document_store", _document_store_provider())
     monkeypatch.setattr("tools.documents.search.get_entity_store", _entity_store_provider())
-    monkeypatch.setattr("tools.documents.search.graph_search", _graph_search_provider(captured))
-    monkeypatch.setattr("tools.documents.search.get_reranker", lambda: _StubReranker())
 
 
 async def test_search_documents_passes_contextvar_principal_ids_to_retrieval(monkeypatch):

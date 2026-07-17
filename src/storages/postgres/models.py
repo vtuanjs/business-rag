@@ -1068,6 +1068,87 @@ class EvalCaseResult(SQLModel, table=True):
     notes: str | None = Field(default=None)
 
 
+class RetrievalEvalSuite(SQLModel, table=True):
+    """A named retrieval-eval dataset: a labelled query→relevant-chunk set an
+    admin imported (`evals.retrieval_dataset_io`), distinct from the
+    answer-quality `EvalSuite` because the case shape differs (query + relevant
+    chunk ids vs. task + criteria). Unlike `EvalSuite` these are always
+    admin-imported, never code-synced — `content_hash` is just an import marker."""
+
+    __tablename__ = "retrieval_eval_suites"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    name: str = Field(unique=True, index=True)
+    description: str | None = Field(default=None)
+    content_hash: str = Field(default="")
+    synced_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class RetrievalEvalCaseRow(SQLModel, table=True):
+    """One labelled retrieval case (mirrors `evals.retrieval.RetrievalEvalCase`).
+    `relevant_chunk_ids` is the ground-truth chunk id set a correct retrieval
+    must surface; an empty list means the case is skipped at scoring time (no
+    labels to score against). `case_id` is the source case's own id (unique
+    within a suite)."""
+
+    __tablename__ = "retrieval_eval_cases"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    suite_id: str = Field(foreign_key="retrieval_eval_suites.id", index=True)
+    case_id: str = Field(index=True)
+    query: str
+    relevant_chunk_ids: list[str] = Field(sa_column=Column(JSON, nullable=False))
+    content_hash: str = Field(default="")
+
+
+class RetrievalEvalRun(SQLModel, table=True):
+    """One admin-triggered retrieval-eval run. `config` snapshots the per-run
+    retrieval overrides (`evals.retrieval.RetrievalRunConfig`) the run used, so
+    two runs are directly comparable and reproducible — this is what makes the
+    feature an A/B tool rather than a re-run. `k_values` records the metric
+    cutoffs, `aggregate` the denormalized macro-averaged IR metrics (filled on
+    completion so the runs list needn't re-aggregate `RetrievalEvalCaseResult`).
+    `case_ids` = None means the whole suite ran."""
+
+    __tablename__ = "retrieval_eval_runs"
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    suite_id: str = Field(foreign_key="retrieval_eval_suites.id", index=True)
+    triggered_by: int | None = Field(default=None)  # admin user id
+    case_ids: list[str] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    status: str = Field(default="RUNNING", index=True)  # RUNNING | DONE | ERROR
+    config: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    k_values: list[int] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    aggregate: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    scored_count: int | None = Field(default=None)
+    skipped_count: int | None = Field(default=None)
+    total_count: int | None = Field(default=None)
+    started_at: datetime = Field(default_factory=naive_utcnow, index=True)
+    ended_at: datetime | None = Field(default=None)
+
+
+class RetrievalEvalCaseResult(SQLModel, table=True):
+    """Per-case outcome of a `RetrievalEvalRun`: the ranked `retrieved` chunk ids
+    and the per-case IR `metrics`. Unique on `(run_id, case_id)` so a redelivered
+    task upserts in place rather than duplicating — same idempotency contract as
+    `EvalCaseResult`. `session_id` is reserved for an optional per-case trace
+    link (unused today)."""
+
+    __tablename__ = "retrieval_eval_case_results"
+    __table_args__ = (
+        UniqueConstraint("run_id", "case_id", name="uq_retrieval_eval_case_results_run_case"),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    run_id: str = Field(foreign_key="retrieval_eval_runs.id", index=True)
+    case_id: str = Field(index=True)
+    query: str = Field(default="")
+    retrieved: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    metrics: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    session_id: str | None = Field(default=None)
+    notes: str | None = Field(default=None)
+
+
 @dataclass
 class EvalCaseStatus:
     """The latest outcome for one case across all of a suite's runs — not a

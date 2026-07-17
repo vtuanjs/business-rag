@@ -11,6 +11,8 @@ import SpansTab from "./app/admin/_ui/SpansTab";
 import SessionsTab from "./app/admin/_ui/SessionsTab";
 import EvaluateTab from "./app/admin/_ui/EvaluateTab";
 import EvalRunsTab from "./app/admin/_ui/EvalRunsTab";
+import RetrievalEvalTab from "./app/admin/_ui/RetrievalEvalTab";
+import RetrievalEvalRunsTab from "./app/admin/_ui/RetrievalEvalRunsTab";
 import DatasetsTab from "./app/admin/_ui/DatasetsTab";
 import CriteriaTab from "./app/admin/_ui/CriteriaTab";
 import PromptsTab from "./app/admin/_ui/PromptsTab";
@@ -58,6 +60,8 @@ export default function App() {
           <Route path="thread/:threadId" element={<ThreadDetailPage />} />
           <Route path="evaluate" element={<EvaluateTab />} />
           <Route path="evals/runs" element={<EvalRunsTab />} />
+          <Route path="retrieval-evals" element={<RetrievalEvalTab />} />
+          <Route path="retrieval-evals/runs" element={<RetrievalEvalRunsTab />} />
           <Route path="datasets" element={<DatasetsTab />} />
           <Route path="datasets/:suiteId" element={<DatasetDetailPage />} />
           <Route path="criteria" element={<CriteriaTab />} />

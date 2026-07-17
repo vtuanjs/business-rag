@@ -65,6 +65,13 @@ from api.schemas import (
     PromptDetail,
     PromptSummary,
     PromptVersionSummary,
+    RetrievalDatasetImportResponse,
+    RetrievalEvalCaseResultSummary,
+    RetrievalEvalCaseSummary,
+    RetrievalEvalRunDetail,
+    RetrievalEvalRunPage,
+    RetrievalEvalRunSummary,
+    RetrievalEvalSuiteSummary,
     ScoreSummary,
     SemanticCacheEntryDetail,
     SemanticCacheEntryPage,
@@ -84,6 +91,7 @@ from api.schemas import (
     TrainingExamplePage,
     TrainingExampleSummary,
     TriggerEvalRunRequest,
+    TriggerRetrievalEvalRunRequest,
     UpdateExperimentStatusRequest,
     UpdateToolDomainRequest,
     UpdateToolRequest,
@@ -91,6 +99,10 @@ from api.schemas import (
 )
 from evals.catalog import GOLDEN_SET_SUITE_NAME, case_from_row, case_row
 from evals.dataset_io import DatasetFormat, DatasetParseError, export_dataset, parse_dataset
+from evals.retrieval import RetrievalEvalCase
+from evals.retrieval_dataset_io import export_retrieval_dataset, parse_retrieval_dataset
+from evals.retrieval_metrics import DEFAULT_K_VALUES
+from evals.retrieval_tasks import reconcile_retrieval_eval_run, run_retrieval_eval_run_task
 from evals.runner import select_cases
 from evals.tasks import reconcile_eval_run, run_eval_case_task
 from experiments.models import ExperimentResults
@@ -120,6 +132,11 @@ from storages import (
     IngestionJobStore,
     ObjectStore,
     PromptCatalogStore,
+    RetrievalEvalCaseRow,
+    RetrievalEvalCatalogStore,
+    RetrievalEvalRun,
+    RetrievalEvalRunStore,
+    RetrievalEvalSuite,
     SemanticCacheEntry,
     SessionStore,
     SpanKind,
@@ -145,6 +162,8 @@ from storages import (
     get_ingestion_job_store_dep,
     get_object_store,
     get_prompt_catalog_store_dep,
+    get_retrieval_eval_catalog_store_dep,
+    get_retrieval_eval_run_store_dep,
     get_session_store_dep,
     get_tool_catalog_store_dep,
     get_tool_domain_catalog_store_dep,
@@ -183,6 +202,12 @@ _TRAINING_EXAMPLE_NOT_FOUND = HTTPException(
 )
 _FINETUNE_JOB_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Fine-tune job not found")
 _DRIFT_REPORT_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Drift report not found")
+_RETRIEVAL_SUITE_NOT_FOUND = HTTPException(
+    status.HTTP_404_NOT_FOUND, detail="Retrieval dataset not found"
+)
+_RETRIEVAL_RUN_NOT_FOUND = HTTPException(
+    status.HTTP_404_NOT_FOUND, detail="Retrieval eval run not found"
+)
 
 DEFAULT_EVAL_RUN_LIST_LIMIT = 20
 DEFAULT_EVAL_CASE_LIST_LIMIT = 20
@@ -1432,3 +1457,253 @@ async def get_drift(
     if row is None:
         raise _DRIFT_REPORT_NOT_FOUND
     return DriftReportDetail.model_validate(row, from_attributes=True)
+
+
+# ---------------------------------------------------------------------------
+# Retrieval evals (ADR 0018): labelled query→relevant-chunk datasets + runs that
+# score the real retrieval pipeline against them. Mirrors the answer-quality
+# dataset/run surface above, but a run carries a retrieval *config snapshot*
+# (`RetrievalRunConfig`) instead of a model choice — that's the A/B knob.
+# ---------------------------------------------------------------------------
+
+
+async def _retrieval_suite_summary(
+    suite: RetrievalEvalSuite, store: RetrievalEvalCatalogStore
+) -> RetrievalEvalSuiteSummary:
+    cases = await store.cases_for_suite(suite.id)
+    return RetrievalEvalSuiteSummary(
+        id=suite.id,
+        name=suite.name,
+        description=suite.description,
+        case_count=len(cases),
+        synced_at=suite.synced_at,
+    )
+
+
+@router.get("/retrieval-datasets", response_model=list[RetrievalEvalSuiteSummary])
+async def list_retrieval_datasets(
+    store: RetrievalEvalCatalogStore = Depends(get_retrieval_eval_catalog_store_dep),
+) -> list[RetrievalEvalSuiteSummary]:
+    return [await _retrieval_suite_summary(s, store) for s in await store.list_suites()]
+
+
+@router.get("/retrieval-datasets/{suite_id}/cases", response_model=list[RetrievalEvalCaseSummary])
+async def list_retrieval_dataset_cases(
+    suite_id: str,
+    store: RetrievalEvalCatalogStore = Depends(get_retrieval_eval_catalog_store_dep),
+) -> list[RetrievalEvalCaseSummary]:
+    if await store.get_suite(suite_id) is None:
+        raise _RETRIEVAL_SUITE_NOT_FOUND
+    return [
+        RetrievalEvalCaseSummary.model_validate(row, from_attributes=True)
+        for row in await store.cases_for_suite(suite_id)
+    ]
+
+
+@router.post(
+    "/retrieval-datasets/import",
+    response_model=RetrievalDatasetImportResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def import_retrieval_dataset(
+    name: str = Form(...),
+    description: str | None = Form(None),
+    dataset_format: DatasetFormat | None = Form(None, alias="format"),
+    file: UploadFile = File(...),
+    store: RetrievalEvalCatalogStore = Depends(get_retrieval_eval_catalog_store_dep),
+) -> RetrievalDatasetImportResponse:
+    """Create a labelled retrieval dataset from an uploaded YAML/CSV/JSON file of
+    `{id, query, relevant_chunk_ids}` cases. Unlike the answer-quality datasets
+    there's no reserved code-sourced name to protect — every retrieval dataset is
+    admin-imported."""
+    existing = next((s for s in await store.list_suites() if s.name == name), None)
+    if existing is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail=f"A retrieval dataset named {name!r} already exists"
+        )
+    fmt = dataset_format or _format_from_filename(file.filename)
+    content = await file.read()
+    try:
+        cases = parse_retrieval_dataset(content, fmt)
+    except DatasetParseError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=exc.errors) from exc
+    suite = RetrievalEvalSuite(
+        id=uuid7(),
+        name=name,
+        description=description,
+        content_hash=f"import:{uuid7()}",
+        synced_at=naive_utcnow(),
+    )
+    case_rows = [
+        RetrievalEvalCaseRow(
+            suite_id=suite.id,
+            case_id=case.id,
+            query=case.query,
+            relevant_chunk_ids=list(case.relevant_chunk_ids),
+        )
+        for case in cases
+    ]
+    await store.create_suite(suite, case_rows)
+    return RetrievalDatasetImportResponse(
+        suite=RetrievalEvalSuiteSummary(
+            id=suite.id,
+            name=suite.name,
+            description=suite.description,
+            case_count=len(case_rows),
+            synced_at=suite.synced_at,
+        ),
+        imported_count=len(case_rows),
+    )
+
+
+@router.get("/retrieval-datasets/{suite_id}/export")
+async def export_retrieval_dataset_route(
+    suite_id: str,
+    dataset_format: DatasetFormat = Query(DatasetFormat.YAML, alias="format"),
+    store: RetrievalEvalCatalogStore = Depends(get_retrieval_eval_catalog_store_dep),
+) -> Response:
+    suite = await store.get_suite(suite_id)
+    if suite is None:
+        raise _RETRIEVAL_SUITE_NOT_FOUND
+    cases = [
+        RetrievalEvalCase(
+            id=row.case_id, query=row.query, relevant_chunk_ids=list(row.relevant_chunk_ids)
+        )
+        for row in await store.cases_for_suite(suite_id)
+    ]
+    content = export_retrieval_dataset(cases, dataset_format)
+    media_types = {
+        DatasetFormat.YAML: "application/yaml",
+        DatasetFormat.CSV: "text/csv",
+        DatasetFormat.JSON: "application/json",
+    }
+    filename = f"{suite.name}.{dataset_format.value}"
+    return Response(
+        content=content,
+        media_type=media_types[dataset_format],
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.delete("/retrieval-datasets/{suite_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_retrieval_dataset(
+    suite_id: str,
+    store: RetrievalEvalCatalogStore = Depends(get_retrieval_eval_catalog_store_dep),
+) -> None:
+    if await store.get_suite(suite_id) is None:
+        raise _RETRIEVAL_SUITE_NOT_FOUND
+    await store.delete_suite(suite_id)
+
+
+def _to_retrieval_run_summary(
+    run: RetrievalEvalRun, suite_name: str | None
+) -> RetrievalEvalRunSummary:
+    return RetrievalEvalRunSummary(
+        id=run.id,
+        suite_id=run.suite_id,
+        suite_name=suite_name,
+        triggered_by=run.triggered_by,
+        case_ids=run.case_ids,
+        status=run.status,
+        config=run.config,
+        k_values=run.k_values,
+        aggregate=run.aggregate,
+        scored_count=run.scored_count,
+        skipped_count=run.skipped_count,
+        total_count=run.total_count,
+        started_at=run.started_at,
+        ended_at=run.ended_at,
+    )
+
+
+@router.post(
+    "/retrieval-evals/runs",
+    response_model=RetrievalEvalRunSummary,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def trigger_retrieval_eval_run(
+    body: TriggerRetrievalEvalRunRequest,
+    current_admin: User = Depends(get_current_admin),
+    catalog_store: RetrievalEvalCatalogStore = Depends(get_retrieval_eval_catalog_store_dep),
+    run_store: RetrievalEvalRunStore = Depends(get_retrieval_eval_run_store_dep),
+) -> RetrievalEvalRunSummary:
+    suite = await catalog_store.get_suite(body.suite_id)
+    if suite is None:
+        raise _RETRIEVAL_SUITE_NOT_FOUND
+    rows = await catalog_store.cases_for_suite(body.suite_id)
+    case_ids = {row.case_id for row in rows}
+    if body.case_ids:
+        unknown = [c for c in body.case_ids if c not in case_ids]
+        if unknown:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, detail=f"Unknown case ids: {', '.join(unknown)}"
+            )
+    if not rows:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Dataset has no cases to run")
+
+    run = await run_store.create_run(
+        RetrievalEvalRun(
+            id=uuid7(),
+            suite_id=body.suite_id,
+            triggered_by=current_admin.id,
+            case_ids=list(body.case_ids) if body.case_ids else None,
+            status="RUNNING",
+            config=body.config.model_dump(exclude_none=True),
+            k_values=list(body.k_values) if body.k_values else list(DEFAULT_K_VALUES),
+            started_at=naive_utcnow(),
+        )
+    )
+    # One Celery task for the whole run (not one per case, unlike the
+    # answer-quality path) — see `evals.retrieval_tasks`' docstring for why.
+    run_retrieval_eval_run_task.delay(run.id)
+    return _to_retrieval_run_summary(run, suite.name)
+
+
+@router.get("/retrieval-evals/runs", response_model=RetrievalEvalRunPage)
+async def list_retrieval_eval_runs(
+    suite_id: str | None = Query(None),
+    limit: int = Query(DEFAULT_EVAL_RUN_LIST_LIMIT, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    store: RetrievalEvalRunStore = Depends(get_retrieval_eval_run_store_dep),
+) -> RetrievalEvalRunPage:
+    rows, has_more, total = await store.list_runs_with_suite_name(
+        suite_id=suite_id, limit=limit, offset=offset
+    )
+    return RetrievalEvalRunPage(
+        items=[_to_retrieval_run_summary(run, suite_name) for run, suite_name in rows],
+        has_more=has_more,
+        total=total,
+    )
+
+
+@router.get("/retrieval-evals/runs/{run_id}", response_model=RetrievalEvalRunDetail)
+async def get_retrieval_eval_run(
+    run_id: str,
+    store: RetrievalEvalRunStore = Depends(get_retrieval_eval_run_store_dep),
+) -> RetrievalEvalRunDetail:
+    row = await store.get_run_with_suite_name(run_id)
+    if row is None:
+        raise _RETRIEVAL_RUN_NOT_FOUND
+    run, suite_name = row
+    results = await store.results_for_run(run_id)
+    return RetrievalEvalRunDetail(
+        **_to_retrieval_run_summary(run, suite_name).model_dump(),
+        results=[
+            RetrievalEvalCaseResultSummary.model_validate(r, from_attributes=True) for r in results
+        ],
+    )
+
+
+@router.post("/retrieval-evals/runs/{run_id}/reconcile", response_model=RetrievalEvalRunSummary)
+async def reconcile_retrieval_eval_run_endpoint(
+    run_id: str,
+    store: RetrievalEvalRunStore = Depends(get_retrieval_eval_run_store_dep),
+) -> RetrievalEvalRunSummary:
+    """Manual retry for a run stuck in RUNNING (its worker/broker never came
+    back), regardless of age. No-op (but still 200) if the run isn't RUNNING."""
+    if await store.get_run(run_id) is None:
+        raise _RETRIEVAL_RUN_NOT_FOUND
+    await reconcile_retrieval_eval_run(run_id)
+    refreshed = await store.get_run_with_suite_name(run_id)
+    assert refreshed is not None
+    return _to_retrieval_run_summary(*refreshed)

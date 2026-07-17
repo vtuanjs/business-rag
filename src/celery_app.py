@@ -28,6 +28,7 @@ celery_app = Celery(
     broker=_broker_url,
     include=[
         "evals.tasks",
+        "evals.retrieval_tasks",
         "observability.tasks",
         "experiments.tasks",
         "feedback.tasks",

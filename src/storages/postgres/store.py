@@ -51,6 +51,10 @@ from storages.postgres.models import (
     RefreshToken,
     TrainingExample,
     TrainingExampleStatus,
+    RetrievalEvalCaseResult,
+    RetrievalEvalCaseRow,
+    RetrievalEvalRun,
+    RetrievalEvalSuite,
     SemanticCacheEntry,
     SpanKind,
     SuiteCaseStatuses,
@@ -2505,6 +2509,179 @@ class PostgresEvalRunStore:
 
         pairs.sort(key=lambda pair: pair[0].started_at, reverse=True)
         return pairs
+
+
+class PostgresRetrievalEvalCatalogStore:
+    """`retrieval_eval_suites`/`retrieval_eval_cases` catalog — see
+    `storages.interface.RetrievalEvalCatalogStore`."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create_suite(
+        self, suite: RetrievalEvalSuite, cases: Sequence[RetrievalEvalCaseRow]
+    ) -> None:
+        self._session.add(suite)
+        # Flush the suite row before the case rows: no `relationship()` between
+        # the two, so the ORM won't order same-flush inserts by FK dependency.
+        await self._session.flush()
+        for case in cases:
+            case.suite_id = suite.id
+            self._session.add(case)
+        await self._session.commit()
+
+    async def delete_suite(self, suite_id: str) -> bool:
+        suite = await self._session.get(RetrievalEvalSuite, suite_id)
+        if suite is None:
+            return False
+        old_cases = (
+            await self._session.exec(
+                select(RetrievalEvalCaseRow).where(RetrievalEvalCaseRow.suite_id == suite_id)
+            )
+        ).all()
+        for row in old_cases:
+            await self._session.delete(row)
+        await self._session.delete(suite)
+        await self._session.commit()
+        return True
+
+    async def list_suites(self) -> Sequence[RetrievalEvalSuite]:
+        result = await self._session.exec(
+            select(RetrievalEvalSuite).order_by(RetrievalEvalSuite.name)
+        )
+        return list(result.all())
+
+    async def get_suite(self, suite_id: str) -> RetrievalEvalSuite | None:
+        return await self._session.get(RetrievalEvalSuite, suite_id)
+
+    async def cases_for_suite(self, suite_id: str) -> Sequence[RetrievalEvalCaseRow]:
+        result = await self._session.exec(
+            select(RetrievalEvalCaseRow)
+            .where(RetrievalEvalCaseRow.suite_id == suite_id)
+            .order_by(RetrievalEvalCaseRow.case_id)
+        )
+        return list(result.all())
+
+
+class PostgresRetrievalEvalRunStore:
+    """`retrieval_eval_runs`/`retrieval_eval_case_results` persistence — see
+    `storages.interface.RetrievalEvalRunStore`."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create_run(self, run: RetrievalEvalRun) -> RetrievalEvalRun:
+        self._session.add(run)
+        await self._session.commit()
+        await self._session.refresh(run)
+        return run
+
+    async def finish_run(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        aggregate: dict[str, float],
+        scored_count: int,
+        skipped_count: int,
+        total_count: int,
+        ended_at: datetime,
+    ) -> None:
+        run = await self._session.get(RetrievalEvalRun, run_id)
+        if run is None:
+            return
+        run.status = status
+        run.aggregate = aggregate
+        run.scored_count = scored_count
+        run.skipped_count = skipped_count
+        run.total_count = total_count
+        run.ended_at = ended_at
+        self._session.add(run)
+        await self._session.commit()
+
+    async def add_result(self, result: RetrievalEvalCaseResult) -> None:
+        # Idempotent on (run_id, case_id) — a redelivered run task must overwrite
+        # the existing row, not violate the unique constraint or duplicate it.
+        existing = (
+            await self._session.exec(
+                select(RetrievalEvalCaseResult).where(
+                    RetrievalEvalCaseResult.run_id == result.run_id,
+                    RetrievalEvalCaseResult.case_id == result.case_id,
+                )
+            )
+        ).first()
+        if existing is not None:
+            for field in ("query", "retrieved", "metrics", "session_id", "notes"):
+                setattr(existing, field, getattr(result, field))
+            self._session.add(existing)
+        else:
+            self._session.add(result)
+        await self._session.commit()
+
+    async def list_runs(
+        self, *, suite_id: str | None = None, limit: int, offset: int
+    ) -> tuple[Sequence[RetrievalEvalRun], bool]:
+        stmt = select(RetrievalEvalRun)
+        if suite_id is not None:
+            stmt = stmt.where(RetrievalEvalRun.suite_id == suite_id)
+        result = await self._session.exec(
+            stmt.order_by(sa.desc(RetrievalEvalRun.started_at)).limit(limit + 1).offset(offset)
+        )
+        rows = result.all()
+        return rows[:limit], len(rows) > limit
+
+    async def get_run(self, run_id: str) -> RetrievalEvalRun | None:
+        return await self._session.get(RetrievalEvalRun, run_id)
+
+    async def list_runs_with_suite_name(
+        self, *, suite_id: str | None = None, limit: int, offset: int
+    ) -> tuple[Sequence[tuple[RetrievalEvalRun, str | None]], bool, int]:
+        count_stmt = select(sa.func.count()).select_from(RetrievalEvalRun)
+        if suite_id is not None:
+            count_stmt = count_stmt.where(RetrievalEvalRun.suite_id == suite_id)
+        total = (await self._session.exec(count_stmt)).one()
+
+        stmt = select(RetrievalEvalRun, RetrievalEvalSuite.name).join(
+            RetrievalEvalSuite, RetrievalEvalRun.suite_id == RetrievalEvalSuite.id, isouter=True
+        )
+        if suite_id is not None:
+            stmt = stmt.where(RetrievalEvalRun.suite_id == suite_id)
+        result = await self._session.exec(
+            stmt.order_by(sa.desc(RetrievalEvalRun.started_at)).limit(limit + 1).offset(offset)
+        )
+        rows = list(result.all())
+        return rows[:limit], len(rows) > limit, total
+
+    async def get_run_with_suite_name(
+        self, run_id: str
+    ) -> tuple[RetrievalEvalRun, str | None] | None:
+        result = await self._session.exec(
+            select(RetrievalEvalRun, RetrievalEvalSuite.name)
+            .join(
+                RetrievalEvalSuite,
+                RetrievalEvalRun.suite_id == RetrievalEvalSuite.id,
+                isouter=True,
+            )
+            .where(RetrievalEvalRun.id == run_id)
+        )
+        return result.first()
+
+    async def results_for_run(self, run_id: str) -> Sequence[RetrievalEvalCaseResult]:
+        result = await self._session.exec(
+            select(RetrievalEvalCaseResult)
+            .where(RetrievalEvalCaseResult.run_id == run_id)
+            .order_by(RetrievalEvalCaseResult.case_id)
+        )
+        return list(result.all())
+
+    async def stale_running_runs(self, older_than: datetime) -> Sequence[RetrievalEvalRun]:
+        result = await self._session.exec(
+            select(RetrievalEvalRun).where(
+                RetrievalEvalRun.status == "RUNNING",
+                RetrievalEvalRun.started_at < older_than,
+            )
+        )
+        return list(result.all())
 
 
 class PostgresExperimentStore:

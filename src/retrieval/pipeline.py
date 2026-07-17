@@ -1,0 +1,107 @@
+"""The settings-injected retrieval core shared by the live `search_documents`
+tool and the offline retrieval-quality harness.
+
+`retrieve_chunks` is the one place the multi-channel retrieval (dense + sparse +
+graph + expansion) is gathered, RRF-fused, and reranked. It exists so the
+harness (`evals.retrieval.default_search_retriever`) measures the *same* pipeline
+production runs, and so both callers can be driven with an injected `RagSettings`
+— which is what lets an admin A/B a retrieval config (graph channel, expansion,
+limits) per eval run without an env change or restart. Every limit/toggle is read
+from the injected `settings`, never `get_settings()`, so the override actually
+bites.
+
+Query expansion itself stays out of this module: the LLM call lives in
+`modules.query_expansion` (via `tools.documents.search._expand_query`), and
+`retrieval` must not depend on `modules` (import direction). The caller runs the
+expansion and passes the resulting query strings in as `extra_queries`.
+"""
+
+import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from retrieval.dense import dense_search
+from retrieval.fuse import FusedResult, reciprocal_rank_fusion
+from retrieval.graph import graph_search
+from retrieval.rerank import RerankOutcome, get_reranker
+from settings import RagSettings
+from storages.interface import ChunkStore, EntityStore
+
+
+@dataclass
+class RetrievalOutcome:
+    """The result of one `retrieve_chunks` call: the reranked top-k
+    (`rerank.results`, with `rerank.reranked` distinguishing a real
+    cross-encoder pass from the degraded RRF-order fallback), the full fused
+    candidate list, and the per-channel contribution counts for tracing."""
+
+    rerank: RerankOutcome
+    fused: list[FusedResult]
+    counts: dict[str, int]
+
+
+async def retrieve_chunks(
+    query: str,
+    *,
+    settings: RagSettings,
+    chunk_store: ChunkStore,
+    entity_store: EntityStore,
+    extra_queries: Sequence[str] = (),
+    principal_ids: list[tuple[str, str]] | None = None,
+) -> RetrievalOutcome:
+    """Run dense + sparse + (graph, if enabled) + one dense search per
+    `extra_queries` entry concurrently, RRF-fuse them, and cross-encoder rerank
+    to the top `settings.retrieval_rerank_top_k`. Per-channel failures degrade to
+    an empty list (`return_exceptions=True`) rather than sinking the whole
+    search — same contract the live tool relied on."""
+    # Label each task so the fused count per channel is reportable without
+    # positional bookkeeping — RRF is order-agnostic, so the fused ranking
+    # doesn't care which list is which.
+    labels: list[str] = ["dense", "sparse"]
+    tasks = [
+        dense_search(
+            query,
+            chunk_store=chunk_store,
+            limit=settings.retrieval_dense_limit,
+            principal_ids=principal_ids,
+        ),
+        chunk_store.sparse_search(
+            query=query, limit=settings.retrieval_sparse_limit, principal_ids=principal_ids
+        ),
+    ]
+    if settings.graph_retrieval_enabled:
+        labels.append("graph")
+        tasks.append(
+            graph_search(
+                query,
+                entity_store=entity_store,
+                entity_limit=settings.graph_retrieval_entity_limit,
+                hops=settings.graph_retrieval_hops,
+                chunk_limit=settings.graph_retrieval_chunk_limit,
+                cross_document=settings.graph_retrieval_cross_document,
+                fuzzy=settings.graph_retrieval_fuzzy,
+                fuzzy_threshold=settings.graph_retrieval_fuzzy_threshold,
+                principal_ids=principal_ids,
+            )
+        )
+    for expanded in extra_queries:
+        labels.append("expansion")
+        tasks.append(
+            dense_search(
+                expanded,
+                chunk_store=chunk_store,
+                limit=settings.retrieval_dense_limit,
+                principal_ids=principal_ids,
+            )
+        )
+    gathered = await asyncio.gather(*tasks, return_exceptions=True)
+
+    result_lists: list[list] = []
+    counts = {"dense": 0, "sparse": 0, "graph": 0, "expansion": 0}
+    for label, res in zip(labels, gathered):
+        rows = res if not isinstance(res, BaseException) else []
+        result_lists.append(rows)
+        counts[label] += len(rows)
+    fused = reciprocal_rank_fusion(*result_lists)
+    rerank = get_reranker().rerank(query, fused, top_k=settings.retrieval_rerank_top_k)
+    return RetrievalOutcome(rerank=rerank, fused=fused, counts=counts)

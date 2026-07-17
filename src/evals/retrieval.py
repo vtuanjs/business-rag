@@ -18,13 +18,42 @@ import json
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
 from pydantic import BaseModel, Field
 
 from evals.retrieval_metrics import DEFAULT_K_VALUES, evaluate_one, mean_metrics
 
+if TYPE_CHECKING:
+    from settings import RagSettings
+
 Retriever = Callable[[str], Awaitable[list[str]]]
+
+
+class RetrievalRunConfig(BaseModel):
+    """Per-eval-run retrieval config overrides. Every field is optional; only the
+    ones set are applied over the live `RagSettings` (via `overrides()`), so an
+    admin can A/B one knob at a time. These mirror the retrieval knobs on
+    `RagSettings` (see `settings.py`); `k_values` is the metric cutoffs the run
+    scores at rather than a retrieval knob."""
+
+    graph_retrieval_enabled: bool | None = None
+    query_expansion_enabled: bool | None = None
+    hyde_enabled: bool | None = None
+    query_expansion_max_queries: int | None = None
+    retrieval_dense_limit: int | None = None
+    retrieval_sparse_limit: int | None = None
+    retrieval_rerank_top_k: int | None = None
+    graph_retrieval_entity_limit: int | None = None
+    graph_retrieval_hops: int | None = None
+    graph_retrieval_chunk_limit: int | None = None
+    k_values: list[int] | None = None
+
+    def overrides(self) -> dict:
+        """The non-None retrieval-setting fields, as a `RagSettings.model_copy`
+        update dict. Excludes `k_values` (a metric cutoff, not a setting)."""
+        return self.model_dump(exclude_none=True, exclude={"k_values"})
 
 
 class RetrievalEvalCase(BaseModel):
@@ -94,45 +123,36 @@ def load_retrieval_cases(path: str | Path) -> list[RetrievalEvalCase]:
 
 
 async def default_search_retriever(
-    query: str, *, top_k: int = 10, principal_ids: list[tuple[str, str]] | None = None
+    query: str,
+    *,
+    settings: "RagSettings | None" = None,
+    principal_ids: list[tuple[str, str]] | None = None,
 ) -> list[str]:
-    """The real retrieval pipeline as a `Retriever`: dense + sparse + graph,
-    RRF-fused and cross-encoder reranked, returning the ranked chunk ids — the
-    same path `search_documents` runs, minus the citation formatting. Imports
-    are local so importing this module (e.g. for the pure harness in tests)
-    doesn't drag in the retrieval stack."""
-    from retrieval.dense import dense_search
-    from retrieval.fuse import reciprocal_rank_fusion
-    from retrieval.graph import graph_search
-    from retrieval.rerank import get_reranker
+    """The real retrieval pipeline as a `Retriever`: dense + sparse + graph +
+    query expansion, RRF-fused and cross-encoder reranked, returning the ranked
+    chunk ids — the *same* path (and the same shared core, `retrieve_chunks`)
+    that `search_documents` runs, minus the citation formatting. Pass an
+    overridden `settings` to A/B a retrieval config (channels/limits/expansion)
+    without touching the process env; `None` uses the live settings. Imports are
+    local so importing this module (e.g. for the pure harness in tests) doesn't
+    drag in the retrieval stack."""
+    from retrieval.pipeline import retrieve_chunks
     from settings import get_settings
     from storages.providers import get_chunk_store, get_entity_store
+    from tools.documents.search import _expand_query
 
-    settings = get_settings()
+    settings = settings or get_settings()
+    extra_queries = await _expand_query(query, settings)
     async with get_chunk_store() as chunk_store, get_entity_store() as entity_store:
-        result_lists = [
-            await dense_search(
-                query, chunk_store=chunk_store, limit=20, principal_ids=principal_ids
-            ),
-            await chunk_store.sparse_search(query=query, limit=20, principal_ids=principal_ids),
-        ]
-        if settings.graph_retrieval_enabled:
-            result_lists.append(
-                await graph_search(
-                    query,
-                    entity_store=entity_store,
-                    entity_limit=settings.graph_retrieval_entity_limit,
-                    hops=settings.graph_retrieval_hops,
-                    chunk_limit=settings.graph_retrieval_chunk_limit,
-                    cross_document=settings.graph_retrieval_cross_document,
-                    fuzzy=settings.graph_retrieval_fuzzy,
-                    fuzzy_threshold=settings.graph_retrieval_fuzzy_threshold,
-                    principal_ids=principal_ids,
-                )
-            )
-    fused = reciprocal_rank_fusion(*result_lists)
-    outcome = get_reranker().rerank(query, fused, top_k=top_k)
-    return [r.chunk.id for r in outcome.results]
+        outcome = await retrieve_chunks(
+            query,
+            settings=settings,
+            chunk_store=chunk_store,
+            entity_store=entity_store,
+            extra_queries=extra_queries,
+            principal_ids=principal_ids,
+        )
+    return [r.chunk.id for r in outcome.rerank.results]
 
 
 async def _main(path: str) -> int:

@@ -404,6 +404,88 @@ export interface EvalRunPage {
   total: number;
 }
 
+// Retrieval evals (ADR 0018) — mirror api.schemas' RetrievalEval* models. A
+// retrieval run scores the real dense+sparse+graph+rerank pipeline against a
+// labelled query->relevant-chunk set, so it carries a *config snapshot* (the
+// A/B knob) instead of a model choice.
+export interface RetrievalEvalSuiteSummary {
+  id: string;
+  name: string;
+  description: string | null;
+  case_count: number;
+  synced_at: string;
+}
+
+export interface RetrievalEvalCaseSummary {
+  id: string;
+  case_id: string;
+  query: string;
+  relevant_chunk_ids: string[];
+}
+
+export interface RetrievalDatasetImportResponse {
+  suite: RetrievalEvalSuiteSummary;
+  imported_count: number;
+}
+
+// Every field optional — omitted means "use the live server setting".
+export interface RetrievalRunConfig {
+  graph_retrieval_enabled?: boolean | null;
+  query_expansion_enabled?: boolean | null;
+  hyde_enabled?: boolean | null;
+  query_expansion_max_queries?: number | null;
+  retrieval_dense_limit?: number | null;
+  retrieval_sparse_limit?: number | null;
+  retrieval_rerank_top_k?: number | null;
+  graph_retrieval_entity_limit?: number | null;
+  graph_retrieval_hops?: number | null;
+  graph_retrieval_chunk_limit?: number | null;
+}
+
+export interface TriggerRetrievalEvalRunRequest {
+  suite_id: string;
+  case_ids?: string[] | null;
+  config?: RetrievalRunConfig;
+  k_values?: number[] | null;
+}
+
+export interface RetrievalEvalRunSummary {
+  id: string;
+  suite_id: string;
+  suite_name: string | null;
+  triggered_by: number | null;
+  case_ids: string[] | null;
+  status: EvalRunStatus;
+  config: RetrievalRunConfig;
+  k_values: number[];
+  aggregate: Record<string, number>;
+  scored_count: number | null;
+  skipped_count: number | null;
+  total_count: number | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface RetrievalEvalCaseResultSummary {
+  id: string;
+  run_id: string;
+  case_id: string;
+  query: string;
+  retrieved: string[];
+  metrics: Record<string, number>;
+  notes: string | null;
+}
+
+export interface RetrievalEvalRunDetail extends RetrievalEvalRunSummary {
+  results: RetrievalEvalCaseResultSummary[];
+}
+
+export interface RetrievalEvalRunPage {
+  items: RetrievalEvalRunSummary[];
+  has_more: boolean;
+  total: number;
+}
+
 // Test-case-first Evaluate view — mirror api.schemas'
 // EvalCaseStatusSummary/EvalCaseStatusPage/EvalCaseHistoryEntry/EvalCaseHistoryResponse.
 export type EvalCaseStatusValue = "NEVER_RUN" | "PASSED" | "FAILED" | "RUNNING";

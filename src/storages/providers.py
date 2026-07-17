@@ -32,6 +32,8 @@ from storages.interface import (
     EmbeddingCacheStore,
     EvalCatalogStore,
     EvalRunStore,
+    RetrievalEvalCatalogStore,
+    RetrievalEvalRunStore,
     ObjectStore,
     PromptCatalogStore,
     RefreshTokenStore,
@@ -61,6 +63,8 @@ from storages.postgres import (
     PostgresEmbeddingCacheStore,
     PostgresEvalCatalogStore,
     PostgresEvalRunStore,
+    PostgresRetrievalEvalCatalogStore,
+    PostgresRetrievalEvalRunStore,
     PostgresPromptCatalogStore,
     PostgresRefreshTokenStore,
     PostgresSemanticCacheStore,
@@ -246,6 +250,22 @@ async def get_eval_run_store_dep(
     return PostgresEvalRunStore(session)
 
 
+async def get_retrieval_eval_catalog_store_dep(
+    session: AsyncSession = Depends(get_session),
+) -> RetrievalEvalCatalogStore:
+    """Request-scoped `RetrievalEvalCatalogStore` for the `/admin` retrieval
+    dataset list/import."""
+    return PostgresRetrievalEvalCatalogStore(session)
+
+
+async def get_retrieval_eval_run_store_dep(
+    session: AsyncSession = Depends(get_session),
+) -> RetrievalEvalRunStore:
+    """Request-scoped `RetrievalEvalRunStore` for triggering retrieval-eval runs
+    + reading results."""
+    return PostgresRetrievalEvalRunStore(session)
+
+
 async def get_tool_catalog_store_dep(
     session: AsyncSession = Depends(get_session),
 ) -> ToolCatalogStore:
@@ -411,6 +431,23 @@ async def get_eval_run_store() -> AsyncIterator[EvalRunStore]:
     its own session like the CLI stores."""
     async with new_session_factory()() as session:
         yield PostgresEvalRunStore(session)
+
+
+@asynccontextmanager
+async def get_retrieval_eval_catalog_store() -> AsyncIterator[RetrievalEvalCatalogStore]:
+    """`RetrievalEvalCatalogStore` for the Celery run task, which opens its own
+    session (no ambient request), same shape as `get_eval_catalog_store`."""
+    async with new_session_factory()() as session:
+        yield PostgresRetrievalEvalCatalogStore(session)
+
+
+@asynccontextmanager
+async def get_retrieval_eval_run_store() -> AsyncIterator[RetrievalEvalRunStore]:
+    """`RetrievalEvalRunStore` for the Celery run task + the startup reconcile
+    sweep — outlives the POST that starts it, so it opens its own session like
+    `get_eval_run_store`."""
+    async with new_session_factory()() as session:
+        yield PostgresRetrievalEvalRunStore(session)
 
 
 @asynccontextmanager
