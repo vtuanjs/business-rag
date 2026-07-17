@@ -41,6 +41,7 @@ from opentelemetry.sdk.trace import SpanProcessor as _SpanProcessor
 from opentelemetry.trace import Span, Status, StatusCode
 
 from ai_gateway.tracing import _COST_SCORE as COST_SCORE
+from ai_gateway.tracing import _EMBEDDING_FAILED_SCORE as EMBEDDING_FAILED_SCORE
 from ai_gateway.tracing import SPAN_KIND_ATTR
 from pkg.utils import naive_utcnow, redact_pii, uuid7
 from storages.interface import SessionStore, TraceStore
@@ -233,7 +234,8 @@ class PostgresSpanProcessor(_SpanProcessor):
         if not session_id:
             return
         row = _span_to_row(span, session_id, attrs)
-        score = _cost_score(row, attrs)
+        # A span is one kind or the other, never both, so the first match wins.
+        score = _cost_score(row, attrs) or _embedding_failed_score(row, attrs)
         _run_best_effort(self._write(row, score))
 
     async def _write(self, row: TraceSpan, score: TraceScore | None) -> None:
@@ -263,6 +265,31 @@ def _cost_score(row: TraceSpan, attrs: dict) -> TraceScore | None:
         data_type=ScoreType.NUMERIC,
         value_num=float(cost),
         comment=row.model_id,
+    )
+
+
+def _embedding_failed_score(row: TraceSpan, attrs: dict) -> TraceScore | None:
+    """Turn an `EMBEDDING_FAILURE` span (emitted by `ai_gateway.embeddings`)
+    into a score, the same exporter-side derivation `_cost_score` does — and for
+    the same reason: `ai_gateway` can't call `score_current_trace` itself.
+
+    Worth scoring rather than leaving as just a span: `embed_text` swallows the
+    error and its callers degrade to an empty retrieval channel, so without a
+    score a broken embedder is indistinguishable from a query that legitimately
+    matched nothing. CATEGORICAL on the model id so a dashboard can slice by
+    which model is failing."""
+    if row.kind != SpanKind.EMBEDDING_FAILURE:
+        return None
+    return TraceScore(
+        id=uuid7(),
+        session_id=row.session_id,
+        span_id=row.id,
+        name=EMBEDDING_FAILED_SCORE,
+        data_type=ScoreType.CATEGORICAL,
+        value_str=row.model_id,
+        # The emitter reports the cause as an attribute (already PII-redacted),
+        # not as span status — `_span_to_row` only fills `row.error` from status.
+        comment=attrs.get("error"),
     )
 
 

@@ -12,14 +12,18 @@ client directly.
 the optional reuse check," not a hard failure.
 """
 
+import asyncio
 import logging
+import threading
 
 from langchain_core.embeddings import Embeddings
+from opentelemetry import trace as otel_trace
 
 from ai_gateway.client_factory import parse_provider
 from ai_gateway.providers import Provider
 from ai_gateway.settings import Settings, get_settings
-from pkg.utils import parse_model_id
+from ai_gateway.tracing import _EMBEDDING_FAILURE_KIND, SPAN_KIND_ATTR
+from pkg.utils import parse_model_id, redact_pii
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +36,30 @@ logger = logging.getLogger(__name__)
 # `sync-tools`/eval pass reloaded the model (and re-ran that Hub probing) dozens
 # of times. Cache the instance so it loads exactly once per process.
 _MODEL_CACHE: dict[str, Embeddings] = {}
+
+# One lock per cached model, plus a lock guarding the two dicts themselves.
+#
+# The cached client wraps a single in-process sentence-transformers model, and a
+# forward pass through it is NOT thread-safe: nomic-embed-text-v1.5's
+# `trust_remote_code` modeling caches rotary position embeddings on the module,
+# keyed by sequence length, so two concurrent `embed_query` calls with
+# different-length inputs corrupt each other's cache and one dies with "The size
+# of tensor a (N) must match the size of tensor b (M)". That matters here
+# because callers embed concurrently by design — `retrieval.pipeline` gathers
+# dense + graph + one dense per expansion query in a single `asyncio.gather`,
+# and `evals.retrieval` runs cases under a semaphore — and because `embed_text`
+# swallows the failure, the symptom is a silently empty retrieval channel
+# rather than an error.
+#
+# `threading.Lock` (not `asyncio.Lock`): the forward pass runs in a thread-pool
+# worker, and there can be several event loops in one process (the API's, plus
+# `pkg.utils.run_async`'s in a Celery task), so mutual exclusion has to be at
+# the thread level. It's acquired *inside* the worker thread (see `embed_text`),
+# so a waiting caller never blocks its event loop. Serializing costs little:
+# these are CPU-bound calls on one shared model that already contended, and a
+# correct serial embed beats a racing empty one.
+_MODEL_LOCKS: dict[str, threading.Lock] = {}
+_CACHE_GUARD = threading.Lock()
 
 # nomic-ai/nomic-embed-text-v1.5 is an asymmetric embedding model: it was
 # trained with a task-instruction prefix on the input text ("search_document: "
@@ -79,10 +107,54 @@ def build_embeddings_model(settings: Settings, model_id: str) -> Embeddings:
         return cached
     from langchain_huggingface import HuggingFaceEmbeddings
 
-    model_kwargs = {"trust_remote_code": True} if model == _NOMIC_EMBED_TEXT_V1_5 else {}
-    client = HuggingFaceEmbeddings(model_name=model, model_kwargs=model_kwargs)
-    _MODEL_CACHE[model_id] = client
-    return client
+    # Guarded so two concurrent first-callers don't both load the weights and
+    # then race to publish into `_MODEL_CACHE`, leaving one client orphaned and
+    # the per-model lock guarding the wrong instance. Re-check inside the lock.
+    with _CACHE_GUARD:
+        cached = _MODEL_CACHE.get(model_id)
+        if cached is not None:
+            return cached
+        model_kwargs = {"trust_remote_code": True} if model == _NOMIC_EMBED_TEXT_V1_5 else {}
+        client = HuggingFaceEmbeddings(model_name=model, model_kwargs=model_kwargs)
+        _MODEL_CACHE[model_id] = client
+        _MODEL_LOCKS.setdefault(model_id, threading.Lock())
+        return client
+
+
+def _emit_failure_span(model_id: str, provider: str | None, exc: Exception) -> None:
+    """Report a failed embed as an `EMBEDDING_FAILURE` OTel span, which
+    `observability.otel`'s exporter turns into an `embedding_failed` score.
+
+    Emitted through the plain OTel API (same as `ai_gateway.tracing.OtelTracer`)
+    rather than by calling `observability` — `ai_gateway` must stay independent
+    of it. Keyless-is-free: with no SDK configured `get_tracer` returns a no-op
+    proxy, so this costs nothing and needs no key. Never raises: reporting a
+    failure must not turn a degraded embed into a hard one."""
+    try:
+        tracer = otel_trace.get_tracer("ai_gateway.embeddings")
+        span = tracer.start_span(
+            "embedding_failure",
+            attributes={
+                SPAN_KIND_ATTR: _EMBEDDING_FAILURE_KIND,
+                "model_id": model_id,
+                "outcome": "failure",
+                **({"provider": provider} if provider else {}),
+                "error": redact_pii(str(exc))[0],
+            },
+        )
+        span.end()
+    except Exception:  # noqa: BLE001 — measurement must never break the traced call
+        logger.debug("otel embedding_failure span failed", exc_info=True)
+
+
+def _encode_locked(model_id: str, client: Embeddings, text: str) -> list[float]:
+    """Run one forward pass, serialized per model. Called in a worker thread
+    (via `asyncio.to_thread`) so the blocking lock wait never reaches the event
+    loop — see `_MODEL_LOCKS` for why the model can't be entered concurrently."""
+    with _CACHE_GUARD:
+        lock = _MODEL_LOCKS.setdefault(model_id, threading.Lock())
+    with lock:
+        return client.embed_query(text)
 
 
 async def embed_text(
@@ -102,15 +174,22 @@ async def embed_text(
     settings = get_settings()
     chain = model_chain if model_chain is not None else settings.embedding_model_chain
     for model_id in chain:
+        provider: str | None = None
         try:
             provider, model = parse_model_id(model_id)
             client = build_embeddings_model(settings, model_id)
             if model == _NOMIC_EMBED_TEXT_V1_5:
                 prefix = _NOMIC_QUERY_PREFIX if is_query else _NOMIC_DOCUMENT_PREFIX
                 text = f"{prefix}{text}"
-            return await client.aembed_query(text)
+            # Not `client.aembed_query`: that dispatches the sync call to an
+            # executor thread with no mutual exclusion, letting concurrent
+            # callers enter the shared model at once (see `_MODEL_LOCKS`).
+            return await asyncio.to_thread(_encode_locked, model_id, client, text)
         except Exception as exc:  # noqa: BLE001 — best-effort, caller just skips reuse
             logger.warning("embed_text: model %s failed: %s", model_id, exc)
+            # A log line alone isn't enough: the caller degrades to an empty
+            # retrieval channel, which reads as "nothing matched" on a dashboard.
+            _emit_failure_span(model_id, provider, exc)
     return None
 
 

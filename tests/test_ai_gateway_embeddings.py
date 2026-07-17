@@ -237,10 +237,7 @@ class TestConcurrencySafety:
         monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: client)
 
         results = await asyncio.gather(
-            *(
-                embed_text(f"query {'x' * i}", model_chain=["huggingface_embed:m"])
-                for i in range(8)
-            )
+            *(embed_text(f"query {'x' * i}", model_chain=["huggingface_embed:m"]) for i in range(8))
         )
 
         assert overlapping is False  # never two threads inside the model at once
@@ -261,6 +258,7 @@ class TestConcurrencySafety:
         b = await embed_text("y", model_chain=["huggingface_embed:b"])
 
         assert (a, b) == ([1.0], [2.0])
-        assert embeddings_module._MODEL_LOCKS["huggingface_embed:a"] is not (
-            embeddings_module._MODEL_LOCKS["huggingface_embed:b"]
+        assert (
+            embeddings_module._MODEL_LOCKS["huggingface_embed:a"]
+            is not (embeddings_module._MODEL_LOCKS["huggingface_embed:b"])
         )

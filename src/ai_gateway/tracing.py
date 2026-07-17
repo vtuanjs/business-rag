@@ -219,6 +219,11 @@ SPAN_KIND_ATTR = "span.kind"
 _MODEL_ATTEMPT_KIND = "MODEL_ATTEMPT"
 _KV_CACHE_HIT_KIND = "KV_CACHE_HIT"
 _GATEWAY_CALL_KIND = "GATEWAY_CALL"
+# Emitted by `ai_gateway.embeddings.embed_text` when a model in the chain fails
+# (see `_EMBEDDING_FAILED_SCORE`). Only failures get a span: an embed runs once
+# per query per retrieval channel — and once per chunk during ingestion — so
+# spanning every success would swamp the trace for no signal.
+_EMBEDDING_FAILURE_KIND = "EMBEDDING_FAILURE"
 
 # Holds the in-flight `gateway_call` span (+ the OTel context token to detach
 # it with) between `on_call_start` and `on_call_end` — a `ContextVar`, not an
@@ -234,6 +239,16 @@ _call_context: contextvars.ContextVar[tuple[otel_trace.Span, object] | None] = (
 # than inline in the exporter) since it's the shared name both sides of that
 # split (`ai_gateway`'s span attribute, `observability`'s score row) must agree on.
 _COST_SCORE = "cost_usd"
+
+# Score name the Postgres exporter derives from an `EMBEDDING_FAILURE` span —
+# same ai_gateway-emits-the-span / observability-derives-the-score split as
+# `_COST_SCORE`, since `ai_gateway` must not import `observability` to score
+# directly. This exists because `embed_text` deliberately never raises: a failed
+# embed degrades to an empty retrieval channel, which is indistinguishable from
+# "nothing matched" unless the failure is reported somewhere. CATEGORICAL, with
+# the failing `"<provider>:<model>"` id as its value, so a dashboard can slice
+# by model rather than only seeing that *something* broke.
+_EMBEDDING_FAILED_SCORE = "embedding_failed"
 
 
 def _text_attr(text: str | None) -> str | None:

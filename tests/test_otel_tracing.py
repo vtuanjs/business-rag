@@ -328,6 +328,83 @@ class TestEnabledWritesSpansAndScores:
         otel.score_current_trace(name="cost_usd", value=0.05)  # no session bound, must not raise
 
 
+class TestEmbeddingFailureIsReported:
+    """`ai_gateway.embeddings.embed_text` never raises — a failed embed degrades
+    to an empty retrieval channel, which reads as "nothing matched" rather than
+    a fault. It therefore reports the failure as an `EMBEDDING_FAILURE` span,
+    which this exporter turns into an `embedding_failed` score (the same
+    ai_gateway-emits / observability-derives split as `cost_usd`, since
+    `ai_gateway` must not import `observability`)."""
+
+    async def test_failed_embed_lands_as_span_and_score(
+        self, monkeypatch, sqlite_trace_store_factory, session_row
+    ):
+        from ai_gateway import embeddings as embeddings_module
+
+        def _boom(settings, model_id):
+            raise RuntimeError("tensor a (75) must match tensor b (14)")
+
+        monkeypatch.setattr(embeddings_module, "build_embeddings_model", _boom)
+        monkeypatch.setenv(otel._ENV_FLAG, "1")
+        otel.configure(trace_store_factory=sqlite_trace_store_factory)
+
+        token = otel.set_current_session(session_row.id)
+        before = asyncio.all_tasks()
+        try:
+            result = await embeddings_module.embed_text(
+                "q", model_chain=["huggingface_embed:nomic-ai/nomic-embed-text-v1.5"]
+            )
+            await _drain_background_writes(before)
+        finally:
+            otel.reset_current_session(token)
+
+        assert result is None  # still degrades rather than raising
+
+        async with sqlite_trace_store_factory() as store:
+            spans = await store.spans_for_session(session_row.id)
+            scores = await store.scores_for_session(session_row.id)
+
+        assert [s.kind for s in spans] == [SpanKind.EMBEDDING_FAILURE]
+        assert spans[0].model_id == "huggingface_embed:nomic-ai/nomic-embed-text-v1.5"
+        assert spans[0].outcome == "failure"
+
+        assert len(scores) == 1
+        assert scores[0].name == "embedding_failed"
+        # CATEGORICAL on the model id, so a dashboard can slice by which model broke.
+        assert scores[0].value_str == "huggingface_embed:nomic-ai/nomic-embed-text-v1.5"
+        assert "tensor a (75)" in (scores[0].comment or "")
+
+    async def test_successful_embed_emits_no_span(
+        self, monkeypatch, sqlite_trace_store_factory, session_row
+    ):
+        # Failures only: an embed runs per query per retrieval channel (and per
+        # chunk while ingesting), so spanning successes would swamp the trace.
+        from ai_gateway import embeddings as embeddings_module
+
+        class _Fake:
+            def embed_query(self, text):
+                return [0.1, 0.2]
+
+        monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: _Fake())
+        monkeypatch.setenv(otel._ENV_FLAG, "1")
+        otel.configure(trace_store_factory=sqlite_trace_store_factory)
+
+        token = otel.set_current_session(session_row.id)
+        before = asyncio.all_tasks()
+        try:
+            assert await embeddings_module.embed_text("q", model_chain=["huggingface_embed:m"]) == [
+                0.1,
+                0.2,
+            ]
+            await _drain_background_writes(before)
+        finally:
+            otel.reset_current_session(token)
+
+        async with sqlite_trace_store_factory() as store:
+            spans = await store.spans_for_session(session_row.id)
+        assert spans == []
+
+
 class TestGlobalTracerProviderWiring:
     """Regression coverage for the bug where `ai_gateway.tracing.OtelTracer`'s
     spans (`model_attempt`/`cache_hit`) never reached `trace_spans`:

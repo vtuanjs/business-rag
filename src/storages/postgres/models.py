@@ -729,7 +729,12 @@ class SpanKind(StrEnum):
     (`ToolRouter._retrieve`) that ranks tools within the confirmed domain;
     `RETRIEVAL` the `search_documents` tool's dense+sparse+RRF+rerank
     pipeline (`tools.documents.search`); `INGESTION` one document file's
-    parse/chunk/enrich/embed pipeline (`ingestion.sync.sync_document_file`).
+    parse/chunk/enrich/embed pipeline (`ingestion.sync.sync_document_file`);
+    `EMBEDDING_FAILURE` one failed `ai_gateway.embeddings.embed_text` model
+    attempt — failures only, since an embed runs per query per channel (and per
+    chunk while ingesting) and `embed_text` swallows the error, so without this
+    span a broken embedder looks like an empty retrieval channel rather than a
+    fault (the exporter derives an `embedding_failed` score from it).
 
     `CHAT` is `RagFlow.chat_reply`; `ROUTING` is `ToolRouter.select_tools`
     (both routing layers, bounding the
@@ -747,6 +752,7 @@ class SpanKind(StrEnum):
     AI_TOOL_EXEMPLARS = "AI_TOOL_EXEMPLARS"
     RETRIEVAL = "RETRIEVAL"
     INGESTION = "INGESTION"
+    EMBEDDING_FAILURE = "EMBEDDING_FAILURE"
     CHAT = "CHAT"
     ROUTING = "ROUTING"
     SUMMARY = "SUMMARY"
