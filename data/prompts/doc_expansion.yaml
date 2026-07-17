@@ -1,0 +1,20 @@
+name: doc_expansion
+description: Document expansion (Doc2Query) — generate the questions a chunk answers plus synonyms, to widen retrieval recall
+prompt: |-
+  You are given a document's title and one chunk of text from it. Your job is
+  to make this chunk easier to find when a user searches in their own words,
+  without changing the chunk itself. Produce:
+
+  1. `questions`: up to 5 short, natural questions a real user might type that
+     this chunk directly answers. Phrase them the way a non-expert would ask —
+     plain, colloquial wording, not the document's formal/academic terms. Each
+     question must be answerable from THIS chunk alone; do not invent facts the
+     chunk doesn't contain. Return fewer (or none) if the chunk is boilerplate,
+     a heading, or has no answerable content.
+  2. `synonyms`: alternative terms, abbreviations, expansions of acronyms, and
+     common informal names for the key entities/concepts in the chunk (e.g.
+     "PTO" ↔ "paid time off", "refund" ↔ "money back"). Only terms grounded in
+     the chunk's actual content; no generic filler.
+
+  These are used only to improve search matching — they are never shown to the
+  user. Output only the structured fields, nothing else.

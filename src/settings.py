@@ -66,6 +66,7 @@ class RagSettings(BaseSettings):
             # a fast, cheap generation task on the critical retrieval path;
             # LIGHT keeps the added per-search latency/cost small.
             TaskType.QUERY_EXPANSION: ModelTier.LIGHT,
+            TaskType.DOC_EXPANSION: ModelTier.LIGHT,
         }
     )
 
@@ -87,6 +88,8 @@ class RagSettings(BaseSettings):
             TaskType.ENTITY_EXTRACTION: 1024,
             # A few short alternate queries + one paragraph-ish HyDE passage.
             TaskType.QUERY_EXPANSION: 400,
+            # Up to ~5 short questions + a handful of synonym terms.
+            TaskType.DOC_EXPANSION: 400,
         }
     )
 
@@ -259,6 +262,23 @@ class RagSettings(BaseSettings):
     query_expansion_max_queries: int = 3
     hyde_enabled: bool = True
 
+    # Document expansion / Doc2Query (ingestion-time, ingestion.expand): one
+    # cheap LLM call per chunk generates the questions a user might ask that the
+    # chunk answers, plus synonyms/abbreviations, concatenated into the chunk's
+    # *embedded* text and full-text index (`context_header || expansion ||
+    # text`) — widening recall when a user's colloquial wording shares no terms
+    # with terse/academic source prose. Excluded from the reranker input and the
+    # text shown to the user (those see only `context_header + text`), so it
+    # never distorts scoring or display. On by default; best-effort per chunk
+    # (a failure leaves that chunk unexpanded, never aborts the file). It is not
+    # part of the content hash (LLM output is non-deterministic, like
+    # `context_header`/entities), so toggling it takes effect on the next real
+    # re-ingest of a file, not a no-op hash re-check. `doc_expansion_max_questions`
+    # caps how many generated questions are kept. Env: DOC_EXPANSION_ENABLED /
+    # DOC_EXPANSION_MAX_QUESTIONS.
+    doc_expansion_enabled: bool = True
+    doc_expansion_max_questions: int = 5
+
     # Per-channel candidate caps for `search_documents` (tools.documents.search).
     # `retrieval_dense_limit`/`retrieval_sparse_limit` bound how many rows each
     # dense (incl. every expansion query) and sparse search returns before RRF
@@ -341,6 +361,11 @@ class HatchetSettings(BaseSettings):
     # engine broadcasts — e.g. the containerized backend under `just up-app`
     # (hatchet:7077 on the compose network, not the token's localhost:7077).
     hatchet_client_host_port: str = ""
+    # gRPC TLS strategy: "none" (plaintext) matches the local hatchet-lite
+    # engine, which runs insecure (`SERVER_GRPC_INSECURE`) — the default here
+    # so `just up` works out of the box. A TLS-terminated production engine
+    # sets this to "tls" via env.
+    hatchet_client_tls_strategy: str = "none"
     # Engine gRPC + dashboard/API addresses baked into the fabricated local-dev
     # token (`orchestrator.client._dev_token`) when HATCHET_CLIENT_TOKEN is
     # unset. Only ever used offline — a real token carries its own address in

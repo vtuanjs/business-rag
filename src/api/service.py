@@ -264,7 +264,7 @@ async def stream_chat_events(
 
     Yields the same `{"event", "data"}` shape sse-starlette wants, but no
     longer goes straight to the client: this runs inside the chat task
-    (`api.chat_task`) on the embedded worker, which forwards each event over
+    (`api.chat_task`) on the Hatchet worker, which forwards each event over
     Hatchet's stream for `api.app`'s route to re-frame as SSE. The `thread`
     event is deliberately *not* emitted here — the route already knows the
     thread id and sends it before subscribing, so it can't be lost to

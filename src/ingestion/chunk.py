@@ -23,6 +23,9 @@ class ChunkRecord:
     page_no: int | None = None
     section_path: str | None = None
     context_header: str | None = None
+    # Doc2Query text (ingestion.expand): predicted questions + synonyms folded
+    # into the embed input and full-text index only, never shown/reranked.
+    expansion: str | None = None
     figure_key: str | None = None
     _is_table: bool = field(default=False, repr=False)
 

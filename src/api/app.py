@@ -27,19 +27,15 @@ from sse_starlette.sse import EventSourceResponse
 from ai_gateway.embeddings import prewarm_embeddings
 from ai_gateway.settings import get_settings as get_gateway_settings
 from agents.graph import graph_builder
-from evals.retrieval_tasks import reconcile_stale_retrieval_eval_runs, run_retrieval_eval_run_task
-from evals.tasks import reconcile_stale_eval_runs, run_eval_case_task
-from experiments.tasks import run_canary_check
-from feedback.tasks import harvest_all, run_harvest
+from evals.retrieval_tasks import reconcile_stale_retrieval_eval_runs
+from evals.tasks import reconcile_stale_eval_runs
+from feedback.tasks import harvest_all
 from finetune import resync_finetuned_models
-from finetune.tasks import run_finetune_job_task
 from observability.scheduler import run_daily_stats_if_due, run_drift_if_due
-from observability.tasks import run_daily_stats, run_drift_detection
-from orchestrator import embedded_worker
 from settings import get_settings
 from api import service
 from api.admin import router as admin_router
-from api.chat_task import chat_turn, stream_chat_via_orchestrator
+from api.chat_task import stream_chat_via_orchestrator
 from api.runtime import get_chat_graph, set_chat_graph
 from api.documents import router as documents_router
 from api.platform import router as platform_router
@@ -80,22 +76,10 @@ configure_app_logging(
 logger = logging.getLogger(__name__)
 
 
-# Every task the embedded worker executes (ADR 0020). Listed here, in the
-# composition root, rather than discovered by `orchestrator.worker` importing
-# the task modules itself — that would drag business-domain imports into a
-# package that must stay standalone/extractable (`.claude/rules/architecture.md`).
-# A task missing from this list is registered with the engine by its decorator
-# but never picked up by any worker, so it would queue forever.
-WORKER_TASKS = [
-    run_eval_case_task,
-    run_retrieval_eval_run_task,
-    run_finetune_job_task,
-    run_harvest,
-    run_canary_check,
-    run_daily_stats,
-    run_drift_detection,
-    chat_turn,
-]
+# The Hatchet worker that executes background jobs and chat turns runs as its
+# own process (`python -m orchestrator`, ADR 0020) — the V1 SDK doesn't
+# support embedding it in the web server. This process only *dispatches* to
+# the engine (chat via `api.chat_task`, admin evals/finetune via `api.admin`).
 
 
 @asynccontextmanager
@@ -175,15 +159,8 @@ async def lifespan(app: FastAPI):
         await resync_finetuned_models()
     except Exception:  # noqa: BLE001 — best-effort, must not block startup
         logger.exception("fine-tuned model registry re-sync failed at startup")
-    # The Hatchet worker runs *in this process*, on this event loop (ADR
-    # 0020) — there is no worker container any more. It starts last, once
-    # everything a task might touch (embeddings, checkpointer, gateway
-    # registry) is ready, so the first task off the queue can't race startup.
-    # A no-op without a real HATCHET_CLIENT_TOKEN, which is what keeps the
-    # offline test suite and keyless dev from spawning one.
     try:
-        async with embedded_worker(WORKER_TASKS):
-            yield
+        yield
     finally:
         await pool.close()
 

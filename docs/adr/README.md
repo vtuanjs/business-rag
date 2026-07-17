@@ -25,3 +25,4 @@ Read the relevant record before reworking the area it covers.
 - [0019 — Knowledge-base maintenance: staleness and supersession](0019-knowledge-base-maintenance-staleness-and-supersession.md)
 - [0020 — Hatchet orchestration replaces Celery; chat back-pressure](0020-hatchet-orchestration-replaces-celery.md)
 - [0021 — App DB keeps usage + scores; Jaeger owns span waterfalls](0021-app-db-keeps-usage-and-scores-jaeger-owns-spans.md) (supersedes 0010)
+- [0022 — Document expansion (Doc2Query) at ingestion](0022-document-expansion-doc2query.md)

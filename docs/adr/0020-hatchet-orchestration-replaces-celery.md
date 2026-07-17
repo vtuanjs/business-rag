@@ -35,15 +35,21 @@ whose tasks are natively `async`, and route **chat through it too**.
   `hatchet`/`Context`/`EmptyModel`/concurrency+rate-limit types from its
   public seam, so an SDK upgrade or an orchestrator swap is a change to one
   package rather than to six. `client.py` builds the one shared client;
-  `worker.py` runs the embedded worker; `__init__.py` re-exports the seam.
-- **The worker is embedded in the app process** (`api.app`'s lifespan), on
-  FastAPI's own event loop — there is no worker container. The public
-  `Worker.start()` insists on owning a fresh event loop (`_setup_loop()`
-  raises `LoopAlreadyRunningError`), and a worker on its own thread+loop
-  would break the `@lru_cache`d, loop-bound asyncpg engine every task uses,
-  so `orchestrator.worker` drives the SDK's `_aio_start()` coroutine on the
-  existing loop instead. That one private-API dependency is pinned by
-  `tests/test_orchestrator.py` so an SDK change fails in CI, not at runtime.
+  `worker.py` runs the worker (`run_worker`); `__init__.py` re-exports the seam.
+- **The worker runs as its own process** (`python -m orchestrator`), not
+  embedded in uvicorn. This is the only shape the V1 SDK supports:
+  `Worker.start()` owns its event loop and spawns the action listener as a
+  `multiprocessing` subprocess (docs: *"workers as separate, dedicated
+  processes rather than embedded within web servers"*). An earlier attempt to
+  embed it in `api.app`'s lifespan failed — the listener's `spawn` re-imports
+  `__main__` (uvicorn) and crashes, and forcing `fork` left tasks failing. As
+  its own process, `__main__` is the guarded `orchestrator` entry, so spawn
+  works cleanly on macOS and Linux. Same codebase, same Docker image (the
+  compose `worker` service just runs a different command), one `just up`
+  story — it's a separate *process*, not a separate artifact. `orchestrator`
+  stays standalone: its library modules take the task list as an argument;
+  only `orchestrator.__main__` (the entry, imported by nothing) assembles it
+  from the task modules, the same way `api.app` is a composition root.
 - **All seven background tasks** (`evals`, `retrieval-eval`, `finetune`,
   `harvest`, `canary`, `daily-stats`, `drift`) become `@hatchet.task`; the
   three former Beat schedules become `on_crons`. Each carries an explicit
@@ -64,8 +70,8 @@ whose tasks are natively `async`, and route **chat through it too**.
 - **`JobCheckpointStore` and the `reconcile_stale_*` sweeps stay.** Hatchet's
   own worker-loss reassignment covers a dead worker, but the startup
   catch-up still guards against the engine being down over a cron fire, and
-  the two-phase claim still matters because every backend replica now embeds
-  a worker (so a cron fire and a startup check can still race). `run_async`
+  the two-phase claim still matters because the cron fire and the backend's
+  startup catch-up (and multiple replicas) can still race. `run_async`
   is **deleted** — nothing wraps async in sync any more.
 - **Deployment**: `hatchet-lite` (engine + API + dashboard in one container,
   Postgres as its queue) on a `hatchet` database co-located on the app's
@@ -82,14 +88,14 @@ JWT (its claims carry the compose engine's address, from `HatchetSettings`)
 when `HATCHET_CLIENT_TOKEN` is unset — because constructing the client
 decodes the token's claims, and a plain placeholder raises at import. This
 keeps `import api.app`, and the whole offline test suite, working with no
-token and no engine. It is not a working credential: the embedded worker
+token and no engine. It is not a working credential: the worker process
 refuses to start without a real token, and a dispatch with no engine fails
 loudly at call time, the way Celery did with no broker. Hatchet is a hard
 requirement once anything is enqueued, unlike the optional `REDIS_URL` cache.
 
 ## Consequences
 
-- One fewer moving part in the deployment (no worker container), and one
+- Same worker-container shape as before (Celery had one too), but one
   fewer conceptual layer (no broker-vs-result-backend, no `run_async`).
 - The chat request path now spans a queue hop. The main risk is Hatchet's
   documented rule that **stream events published before a consumer subscribes
@@ -100,7 +106,6 @@ requirement once anything is enqueued, unlike the optional `REDIS_URL` cache.
 - A queued turn genuinely waits (FIFO per user). The frontend can surface a
   "queued" state later; `statusText()` maps unknown statuses to nothing, so
   it degrades silently until then.
-- The embedded worker shares the API's event loop and process, so its slot
-  count (`orchestrator.worker._DEFAULT_SLOTS`) bounds cross-user parallelism
-  against request handling. Fine at this scale; a separate worker deployment
-  is the escape hatch if that ever bites.
+- The worker's slot count (`orchestrator.worker._DEFAULT_SLOTS`) bounds
+  cross-user task parallelism on the one worker process. Fine at this scale;
+  scale out by running more worker processes if it ever bites.

@@ -216,13 +216,13 @@ services:
       # and unresolvable (spans just fail to send, best-effort) unless the
       # "obs" profile's jaeger service is also up (`just up-obs`).
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
-      # The embedded Hatchet worker lives in this process. HATCHET_CLIENT_TOKEN
-      # itself comes from the mounted .env (`just hatchet-token` mints it), but
-      # the address baked into that token's claims is the engine's
-      # SERVER_GRPC_BROADCAST_ADDRESS — localhost:7077, correct for `just dev`
-      # on the host and wrong from inside the compose network. ClientConfig
-      # reads env with prefix HATCHET_CLIENT_, so this overrides just the
-      # address without reissuing a different token per environment.
+      # This process only *dispatches* to Hatchet (chat + admin evals); the
+      # worker that executes runs as its own `worker` service below.
+      # HATCHET_CLIENT_TOKEN comes from the mounted .env (`just hatchet-token`
+      # mints it), but the address in the token's claims is the engine's
+      # SERVER_GRPC_BROADCAST_ADDRESS (localhost:7077, right for `just dev` on
+      # the host, wrong from inside the compose network). ClientConfig reads
+      # env with prefix HATCHET_CLIENT_, so this overrides just the address.
       HATCHET_CLIENT_HOST_PORT: hatchet:7077
       # Web is a separate origin (nginx on :8000, see below) — the browser
       # calls this backend directly (web/src/lib/config.js), so it needs
@@ -231,10 +231,39 @@ services:
     ports:
       - "3000:3000"
 
-  # (No worker service: the Hatchet worker is embedded in the backend process
-  # — `api.app`'s lifespan — so every background job and chat turn runs in the
-  # container above. This deliberately replaces the Celery worker + Beat
-  # container that used to live here; see ADR 0020.)
+  # Worker — the Hatchet worker that executes every background job and chat
+  # turn (ADR 0020). Same image as `backend`, just a different command
+  # (`python -m orchestrator`) — the V1 SDK runs the worker as its own
+  # process, never embedded in the web server. Replaces the old Celery worker
+  # container. Without this service, dispatched tasks queue on the engine but
+  # never execute.
+  worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    profiles: ["app"]
+    restart: unless-stopped
+    command: ["python", "-m", "orchestrator"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+      redis:
+        condition: service_started
+      hatchet:
+        condition: service_started
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://rag:rag@postgres:5432/rag
+      CHECKPOINT_DATABASE_URL: postgresql://rag:rag@postgres:5432/rag
+      RUSTFS_ENDPOINT_URL: http://rustfs:9000
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+      REDIS_URL: redis://redis:6379/0
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      HATCHET_CLIENT_HOST_PORT: hatchet:7077
 
   # Web — nginx serving the built React UI. No proxy config: the browser
   # calls the backend directly at VITE_API_URL (baked in at build time, see

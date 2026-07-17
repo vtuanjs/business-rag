@@ -26,6 +26,7 @@ from ingestion.entities import (
     link_chunk_entities,
 )
 from ingestion.enrich import enrich_chunks
+from ingestion.expand import expand_chunks
 from ingestion.figures import extract_figures
 from ingestion.parse import ParsedDocument, parse_document
 from ingestion.status import aggregate_document_status
@@ -95,9 +96,15 @@ async def _embed_chunks(
 ) -> list[Chunk]:
     chunks: list[Chunk] = []
     for record in records:
-        embed_text_input = (
-            f"{record.context_header}\n\n{record.text}" if record.context_header else record.text
-        )
+        # Doc2Query text (record.expansion) is folded into the *embedded* text
+        # here and into the `tsv` generated column in Postgres — the same
+        # `context_header || expansion || text` order in both, so dense and
+        # sparse are indexed over identical text. The reranker and the
+        # user-visible chunk still use only `context_header + text`.
+        embed_parts = [
+            part for part in (record.context_header, record.expansion, record.text) if part
+        ]
+        embed_text_input = "\n\n".join(embed_parts)
         try:
             embedding = await embed_text(
                 embed_text_input,
@@ -117,6 +124,7 @@ async def _embed_chunks(
                 ordinal=record.ordinal,
                 text=record.text,
                 context_header=record.context_header,
+                expansion=record.expansion,
                 embedding=embedding,
                 page_no=record.page_no,
                 section_path=record.section_path,
@@ -141,6 +149,7 @@ async def sync_document_file(
     parse: Callable[[str], ParsedDocument] = parse_document,
     chunk: Callable[[ParsedDocument], list[ChunkRecord]] = chunk_document,
     enrich: Callable[..., Awaitable[list[ChunkRecord]]] = enrich_chunks,
+    expand: Callable[..., Awaitable[list[ChunkRecord]]] = expand_chunks,
     process_figures: Callable[..., Awaitable[list[Figure]]] = extract_figures,
     process_entities: Callable[..., Awaitable[tuple[list, list]]] = extract_entities,
 ) -> SyncResult:
@@ -180,6 +189,7 @@ async def sync_document_file(
     )
 
     try:
+        settings = get_settings()
         records = chunk(parsed)
         records = await enrich(
             records,
@@ -187,6 +197,16 @@ async def sync_document_file(
             valid_from=document_file.valid_from,
             gateway=gateway,
         )
+        # Doc2Query expansion (best-effort, gated) — folds predicted questions +
+        # synonyms into each chunk's `expansion`, picked up by `_embed_chunks`
+        # and the `tsv` generated column. Runs after enrich so it operates on
+        # the same records; a failed chunk just stays unexpanded.
+        if settings.doc_expansion_enabled:
+            records = await expand(
+                records,
+                document_title=title or source_uri,
+                gateway=gateway,
+            )
         figures = await process_figures(
             parsed,
             records,
@@ -195,7 +215,6 @@ async def sync_document_file(
             object_store=object_store,
             gateway=gateway,
         )
-        settings = get_settings()
         entity_records, relation_records = await process_entities(
             records, document_title=title or source_uri, gateway=gateway
         )

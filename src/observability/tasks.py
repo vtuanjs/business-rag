@@ -1,9 +1,8 @@
 """Hatchet cron schedule for the self-scheduled daily jobs (daily-stats
-rollup, drift detection), run by the same embedded worker as `evals.tasks`'s
-eval-run task — `api.app`'s lifespan, in the backend process itself. There is
-no separate worker container any more (ADR 0020); the engine owns the
-schedule rather than a Beat sidecar, which is also what removes the "Beat is
-the local stand-in for a k8s CronJob" caveat this module used to carry.
+rollup, drift detection), run by the Hatchet worker process
+(`python -m orchestrator`, ADR 0020) — the engine owns the cron schedule
+rather than a Beat sidecar, which also removes the "Beat is the local
+stand-in for a k8s CronJob" caveat this module used to carry.
 
 Registers on the *shared* client (`orchestrator.client`), not its own — see that
 module's docstring for why one client lives in a standalone module rather

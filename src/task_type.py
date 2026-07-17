@@ -40,3 +40,10 @@ class TaskType(str, Enum):
     # widening dense-retrieval recall (retrieval, modules.query_expansion).
     # A short, structured call — LIGHT tier by default.
     QUERY_EXPANSION = "query_expansion"
+    # Ingestion-time: one cheap LLM call per chunk that generates the questions
+    # a user might ask that the chunk answers, plus synonyms/abbreviations
+    # (Doc2Query / document expansion, ingestion.expand). The generated text is
+    # concatenated into the chunk's *embedded* text and full-text index (never
+    # shown to the user or fed to the reranker), widening recall for colloquial
+    # or keyword queries against academic/terse source text. LIGHT tier.
+    DOC_EXPANSION = "doc_expansion"

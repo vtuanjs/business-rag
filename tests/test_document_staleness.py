@@ -60,6 +60,9 @@ def _stub_stages(markdown: str, *, chunk_text: str):
     async def enrich(records, **kwargs):
         return records
 
+    async def expand(records, **kwargs):
+        return records
+
     async def process_figures(*args, **kwargs):
         return []
 
@@ -70,6 +73,7 @@ def _stub_stages(markdown: str, *, chunk_text: str):
         parse=parse,
         chunk=chunk,
         enrich=enrich,
+        expand=expand,
         process_figures=process_figures,
         process_entities=process_entities,
     )

@@ -153,6 +153,83 @@ result, `document_id`/`document_title`/`chunk_id`/`page_no`/`section_path`/
 `figure_key`/`score` — so a trace answers not just "did a search happen" but
 "which document/chunk did this reply actually ground on."
 
+## Tuning: optional retrieval features (read before flipping a flag)
+
+Beyond the always-on dense + sparse channels above, the pipeline
+(`retrieval/pipeline.py`, the shared core behind both `search_documents` and
+`just eval-retrieval`) has extra channels and gates, each a `RagSettings`
+toggle. Two are **on** by default because they lift recall at low risk; two
+are **off** by default because enabling them blindly can make results *worse*.
+This section is the decision guide for the two off-by-default ones — the
+rationale lives in [ADR 0017](adr/0017-graph-retrieval.md) (graph) and
+[ADR 0018](adr/0018-retrieval-quality-query-transformation-confidence-eval.md)
+(expansion + confidence).
+
+| Feature | Setting | Default | What it adds |
+|---|---|---|---|
+| Graph channel | `graph_retrieval_enabled` | **on** | 3rd channel: query → nearest entities → hop over relations → their chunks (multi-hop recall) |
+| Cross-document graph bridge | `graph_retrieval_cross_document` | **on** | Graph hops bridge entities with the *same exact* `(name, type)` across separate uploads |
+| Query expansion | `query_expansion_enabled` | **on** | LLM rewrites/decomposes the query + drafts a HyDE passage; each runs an extra dense search, all fused |
+| **Fuzzy entity bridge** | `graph_retrieval_fuzzy` | **off** | Also bridges entities whose *embeddings* are within `graph_retrieval_fuzzy_threshold` (0.85) — catches "Alice Smith" ≈ "A. Smith" |
+| **Confidence gate** | `retrieval_min_confidence` | **off** | If the top reranked score is below this, prefixes a caution note so the model hedges (never drops passages) |
+
+### Should I enable `graph_retrieval_fuzzy`?
+
+- **Upside:** higher recall on multi-hop questions where one real entity
+  appears under name variants across different files, which the exact
+  `(name, type)` bridge misses.
+- **Risk — false merges:** two *distinct* entities with similar
+  names/descriptions get merged, so the graph channel pulls the wrong chunks
+  in. The `0.85` threshold is corpus-dependent and wants tuning.
+- **Cost:** a nearest-entity scan per frontier node during hop expansion —
+  slower graph searches.
+- **What mitigates it:** graph is only one of several fused channels; the
+  cross-encoder rerank tends to sink spurious matches. Real-world risk is
+  lower than the theoretical worst case, but non-zero.
+- **Verdict: worth an A/B.** It's a recall feature, so measure it with the
+  retrieval harness (below). Keep it on only if recall@k / MRR / nDCG improve
+  without precision regressing; retune `graph_retrieval_fuzzy_threshold` per
+  corpus if needed.
+
+### Should I enable `retrieval_min_confidence`?
+
+- **The trap — the threshold is on the reranker's raw score scale, not
+  [0, 1].** The gate compares `reranked[0].rrf_score` *after* a real rerank,
+  where that field has been overwritten with the cross-encoder's **raw score**
+  (`retrieval/rerank.py`). `BAAI/bge-reranker-v2-m3` emits raw logits (can be
+  negative), **not** a 0–1 probability. The `0.3` in the settings comment is
+  an illustration, not a recommended value.
+- **Consequence of guessing:** set it too high and *almost every* answer gets
+  the caution note → the model over-hedges and perceived quality drops. Too
+  low and it never fires. There is no safe default, which is why it ships
+  disabled.
+- **What mitigates it:** the note never *drops* passages, so a mis-set
+  threshold degrades gracefully (over-hedging, not lost data).
+- **Verdict: don't enable until you've looked at real scores.** First observe
+  the distribution of the `retrieval_confidence` trace score
+  (`trace_scores`, via the `/trace` skill or `/admin`) on live traffic, pick a
+  threshold from that distribution, then evaluate the *effect* with the
+  answer-quality golden set (`just eval`) — specifically the
+  `honest_when_unknown` / `hallucination` criteria — because this is a
+  hedging/answer-quality knob, **not** a recall knob. `just eval-retrieval`
+  won't measure it.
+
+### How to A/B a retrieval flag (no env change, no restart)
+
+Both flags are `RagSettings`, and the retrieval-eval harness takes an injected
+`RagSettings`, so an admin can A/B per run:
+
+1. Import a labelled dataset (`{id, query, relevant_chunk_ids}`):
+   `POST /admin/retrieval-datasets/import`.
+2. Run it twice with per-run overrides — `POST /admin/retrieval-evals/runs`
+   with `config` set to `{"graph_retrieval_fuzzy": false}` then `true`.
+3. Compare aggregate recall@k / precision@k / MRR / nDCG across the two runs
+   in `/admin` (or `GET /admin/retrieval-evals/runs/{id}`).
+
+CLI equivalent (needs a live corpus + labels): `just eval-retrieval <dataset>`,
+flip the flag, run twice, compare. Same shared pipeline either way, so the
+harness measures production, not a lookalike.
+
 ## Why this design
 
 - **Two independent strategies, fused by rank not score** — embedding search

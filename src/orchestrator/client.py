@@ -16,7 +16,7 @@ suite — working with no token, no engine and no network, exactly as
 `.claude/rules/style-and-tests.md` requires.
 
 It is not a working credential, though, and nothing pretends otherwise: the
-embedded worker refuses to start without a real token
+worker process refuses to start without a real token
 (`orchestrator.worker`), and a dispatch with no engine fails loudly at call
 time the way Celery's would with no broker. Unlike `REDIS_URL` (an optional
 cache), Hatchet is a hard requirement once anything is actually enqueued.
@@ -27,6 +27,7 @@ import json
 import logging
 
 from hatchet_sdk import ClientConfig, Hatchet
+from hatchet_sdk.config import ClientTLSConfig
 
 from settings import get_hatchet_settings
 
@@ -98,6 +99,10 @@ def _build_config() -> ClientConfig:
     host_port = settings.hatchet_client_host_port
     return ClientConfig(
         token=settings.hatchet_client_token or _dev_token(),
+        # Built explicitly (not from the HATCHET_CLIENT_TLS_ env prefix) since
+        # this ClientConfig is constructed by hand, which bypasses the nested
+        # config's own env loading. "none" matches the insecure local engine.
+        tls_config=ClientTLSConfig(strategy=settings.hatchet_client_tls_strategy),
         # Only override when set — otherwise leave the address the token's
         # own claims carry, which is right everywhere except the compose
         # network (see HatchetSettings.hatchet_client_host_port).

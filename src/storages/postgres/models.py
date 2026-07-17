@@ -480,8 +480,10 @@ class Chunk(SQLModel, table=True):
     `sa.Computed(...)` in the Alembic migration, not here — SQLModel has no
     portable way to express a generated column, so this field is
     `server_default`d instead of written by the ORM) backing full-text
-    search (`retrieval.sparse`); `embedding` backs dense search
-    (`retrieval.dense`). `figure_key` links to the nearest `Figure` by page
+    search (`retrieval.sparse`), spanning `context_header || expansion ||
+    text`; `embedding` backs dense search (`retrieval.dense`), over the same
+    three concatenated (`ingestion.sync`). `expansion` is the Doc2Query text
+    (see its field comment). `figure_key` links to the nearest `Figure` by page
     proximity, when one exists on the same page."""
 
     __tablename__ = "chunks"
@@ -500,6 +502,14 @@ class Chunk(SQLModel, table=True):
     ordinal: int
     text: str
     context_header: str | None = Field(default=None)
+    # Document-expansion (Doc2Query) text from `ingestion.expand`: predicted
+    # user questions + synonyms. Concatenated into the *embedded* text and the
+    # `tsv` generated column (`context_header || expansion || text`), so it
+    # widens both dense and full-text recall — but deliberately excluded from
+    # the reranker input and the text shown to the user/judge (those see only
+    # `context_header + text`), so synthetic queries never distort scoring or
+    # display. Nullable/best-effort: a skipped or failed expansion is `None`.
+    expansion: str | None = Field(default=None)
     embedding: list[float] | None = Field(
         default=None, sa_column=Column(RagEmbeddingType, nullable=True)
     )

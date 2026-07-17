@@ -1,17 +1,14 @@
 """Tests for the orchestration seam (`orchestrator/`, ADR 0020).
 
-Everything here runs with no engine, no token and no network, which is the
-property the rest of the suite depends on: `api.app` imports every task
-module at import time, so if constructing the client or registering a task
-needed a live engine, the whole suite would need one.
+Everything here runs with no engine, no token and no network — the property
+the rest of the suite depends on, since `api.app` and `orchestrator.__main__`
+import task modules at import time. If constructing the client or registering
+a task needed a live engine, the suite would need one.
 """
 
-import asyncio
-
 import pytest
-from hatchet_sdk.worker.worker import Worker
 
-from orchestrator import embedded_worker, has_real_token, hatchet
+from orchestrator import has_real_token, hatchet, run_worker
 from orchestrator.client import _dev_token
 from settings import HatchetSettings
 
@@ -43,79 +40,53 @@ class TestClient:
         assert has_real_token() is True
 
 
-class TestEmbeddedWorker:
-    async def test_is_a_no_op_without_a_real_token(self, monkeypatch):
-        """Without a credential the worker must not start — it could only
-        retry-loop against an engine it can never authenticate to, and the
-        test suite would spawn one per `api.app` lifespan."""
+class TestRunWorker:
+    def test_refuses_to_start_without_a_real_token(self, monkeypatch):
+        """A keyless worker process could only retry-loop against an engine it
+        can never authenticate to, so it must fail loudly instead."""
         monkeypatch.setattr("orchestrator.worker.has_real_token", lambda: False)
-        started = []
-        monkeypatch.setattr(
-            "orchestrator.worker.hatchet",
-            type("_H", (), {"worker": lambda *a, **k: started.append(1)})(),
-        )
+        with pytest.raises(RuntimeError, match="HATCHET_CLIENT_TOKEN"):
+            run_worker([])
 
-        async with embedded_worker([]):
-            pass
-
-        assert started == []
-
-    async def test_starts_and_stops_on_the_callers_event_loop(self, monkeypatch):
-        """The worker must run on the loop FastAPI already has — see
-        `orchestrator.worker`'s docstring for why a second loop would break
-        the process-cached asyncpg engine."""
+    def test_builds_and_starts_the_worker_with_a_token(self, monkeypatch):
+        """With a token, `run_worker` builds a worker with the given tasks and
+        calls the SDK's blocking `start()` — asserted against a fake so no
+        real engine is needed."""
         monkeypatch.setattr("orchestrator.worker.has_real_token", lambda: True)
-        events = []
-        loop = asyncio.get_running_loop()
+        calls = {}
 
         class _FakeWorker:
-            def register_workflows(self, workflows):
-                events.append(("registered", len(workflows)))
+            def start(self):
+                calls["started"] = True
 
-            async def _aio_start(self):
-                events.append(("started", asyncio.get_running_loop() is loop))
-                await asyncio.sleep(3600)
+        def _fake_worker(name, slots, workflows):
+            calls["name"] = name
+            calls["workflows"] = list(workflows)
+            return _FakeWorker()
 
-            async def exit_gracefully(self):
-                events.append(("stopped", True))
+        monkeypatch.setattr("orchestrator.worker.hatchet.worker", _fake_worker)
 
-        monkeypatch.setattr(
-            "orchestrator.worker.hatchet",
-            type("_H", (), {"worker": lambda *a, **k: _FakeWorker()})(),
-        )
+        run_worker(["task-a", "task-b"])
 
-        async with embedded_worker(["task-a", "task-b"]):
-            await asyncio.sleep(0)  # let the runner task get scheduled
-
-        assert ("registered", 2) in events
-        assert ("started", True) in events  # started on *this* loop, not a new one
-        assert ("stopped", True) in events
+        assert calls["started"] is True
+        assert calls["workflows"] == ["task-a", "task-b"]
 
 
-class TestSdkContract:
-    """`orchestrator.worker` drives the worker through `_aio_start()`, a
-    private SDK method — the public `start()` insists on owning the event
-    loop. These pin the assumption so an SDK upgrade fails here, loudly, in
-    CI rather than at runtime in a lifespan."""
+class TestWorkerEntryComposition:
+    def test_main_module_registers_every_task(self):
+        """`orchestrator.__main__` is the worker's composition root — a task
+        missing from `WORKER_TASKS` is registered with the engine but never
+        executed. Pin the full set so a new task can't be silently dropped."""
+        from orchestrator.__main__ import WORKER_TASKS
 
-    def test_aio_start_still_exists(self):
-        assert hasattr(Worker, "_aio_start"), (
-            "hatchet-sdk removed Worker._aio_start — orchestrator.worker "
-            "needs a new way to run on an existing event loop"
-        )
-
-    def test_public_start_still_refuses_a_running_loop(self):
-        """If `start()` ever learns to accept a running loop, drop the
-        private call and use it instead."""
-        assert hasattr(Worker, "start")
-        assert not hasattr(Worker, "async_start"), (
-            "hatchet-sdk grew Worker.async_start — prefer it over the "
-            "private _aio_start in orchestrator.worker"
-        )
-
-    async def test_setup_loop_raises_inside_a_running_loop(self):
-        """The actual reason `start()` is unusable here, asserted rather
-        than assumed."""
-        worker = Worker.__new__(Worker)
-        with pytest.raises(Exception, match="(?i)loop"):
-            worker._setup_loop()
+        names = {t.name for t in WORKER_TASKS}
+        assert names == {
+            "chat-turn",
+            "eval-case",
+            "retrieval-eval-run",
+            "finetune-job",
+            "feedback-harvest",
+            "canary-check",
+            "daily-stats",
+            "drift-detection",
+        }

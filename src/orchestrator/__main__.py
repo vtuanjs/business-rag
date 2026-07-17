@@ -1,0 +1,74 @@
+"""`python -m orchestrator` — the worker process entry point (ADR 0020).
+
+This module is the worker's **composition root**: it imports every task
+module (so each `@hatchet.task` registers on the shared client) and hands the
+resulting list to `run_worker`. Like `api.app`, it's allowed to import the
+business-domain packages — the standalone/extractable rule applies to the
+rest of `orchestrator` (`client`, `worker`), not to this executable entry,
+which nothing imports as a library.
+
+Run as its own process (never inside uvicorn): `just up` backgrounds it, and
+`local/docker-compose.yml`'s `worker` service runs it in the containerized
+profile. Needs `HATCHET_CLIENT_TOKEN` — without it `run_worker` refuses to
+start rather than retry-loop against an engine it can't authenticate to.
+
+Prewarms the embedding model before serving, the same reason `api.app`'s
+lifespan does: a chat turn's retrieval and every ingestion call embed, and
+paying the multi-second model load once at startup keeps the first task fast.
+"""
+
+import asyncio
+import logging
+
+from ai_gateway.embeddings import prewarm_embeddings
+
+# Importing each task module registers its @hatchet.task on the shared client.
+from evals.retrieval_tasks import run_retrieval_eval_run_task
+from evals.tasks import run_eval_case_task
+from experiments.tasks import run_canary_check
+from feedback.tasks import run_harvest
+from finetune.tasks import run_finetune_job_task
+from observability.tasks import run_daily_stats, run_drift_detection
+from api.chat_task import chat_turn
+from finetune import resync_finetuned_models
+from orchestrator.worker import run_worker
+
+logger = logging.getLogger(__name__)
+
+# Every task this worker executes. A task missing here is registered with the
+# engine by its decorator but never picked up, so it would queue forever.
+WORKER_TASKS = [
+    chat_turn,
+    run_eval_case_task,
+    run_retrieval_eval_run_task,
+    run_finetune_job_task,
+    run_harvest,
+    run_canary_check,
+    run_daily_stats,
+    run_drift_detection,
+]
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+
+    async def _startup() -> None:
+        if not await prewarm_embeddings():
+            raise RuntimeError(
+                "embedding model failed to load — the worker's chat/ingestion "
+                "tasks would silently degrade to no-embedding; refusing to start"
+            )
+        # Re-register any fine-tuned models with the gateway registry in this
+        # process (process-local; the durable record is `finetune_jobs`), so a
+        # task running on a tuned model prices it correctly. Best-effort.
+        try:
+            await resync_finetuned_models()
+        except Exception:  # noqa: BLE001 — best-effort, must not block startup
+            logger.exception("fine-tuned model registry re-sync failed at startup")
+
+    asyncio.run(_startup())
+    run_worker(WORKER_TASKS)
+
+
+if __name__ == "__main__":
+    main()

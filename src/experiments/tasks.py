@@ -1,5 +1,5 @@
 """Hatchet cron schedule for the canary health check, registered on the shared
-client (same embedded worker as `evals.tasks`/`observability.tasks`, see
+client (same worker process as `evals.tasks`/`observability.tasks`, see
 `orchestrator.client`).
 
 Unlike the daily stats/drift jobs, the canary check isn't a once-per-day

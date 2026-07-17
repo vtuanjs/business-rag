@@ -11,16 +11,44 @@ init:
     mise install
     cd web && npm install
 
-# Start postgres/rustfs/redis + the Hatchet engine. No worker process to
-# babysit here any more: the Hatchet worker is embedded in the app itself
-# (`just dev`), so background jobs and chat run wherever the backend runs.
-# First run needs `just hatchet-token` to mint HATCHET_CLIENT_TOKEN into .env.
+# Start postgres/rustfs/redis + the Hatchet engine, then background the
+# Hatchet worker (`python -m orchestrator`) off the host checkout — the V1
+# worker runs as its own process, not embedded in the app (ADR 0020), so it
+# runs alongside `just dev` the way the Celery worker used to. First run needs
+# `just hatchet-token` to mint HATCHET_CLIENT_TOKEN into .env, or the worker
+# refuses to start.
 up:
+    #!/usr/bin/env bash
+    set -euo pipefail
     docker compose -f local/docker-compose.yml up -d
+    mkdir -p logs
+    pid_file=/tmp/business-rag-worker.pid
+    if [[ -f "$pid_file" ]] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then
+        echo "hatchet worker already running (pid $(cat "$pid_file"))"
+        exit 0
+    fi
+    # Invoke the venv's python directly (not `uv run`) so `$!` captures the
+    # actual worker process, not a wrapper `just down` would leave orphaned.
+    .venv/bin/python -m orchestrator > logs/worker.log 2>&1 &
+    echo $! > "$pid_file"
+    disown
 
-# Stop postgres/rustfs/redis + the Hatchet engine
+# Stop postgres/rustfs/redis + the Hatchet engine, and the worker `just up`
+# backgrounded.
 down:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -f /tmp/business-rag-worker.pid ]]; then
+        kill "$(cat /tmp/business-rag-worker.pid)" 2>/dev/null || true
+        rm -f /tmp/business-rag-worker.pid
+    fi
     docker compose -f local/docker-compose.yml down
+
+# Run the Hatchet worker in the foreground — `just up` already backgrounds
+# one; use this to restart it standalone (e.g. after a crash) or to watch its
+# logs live. Needs `just up` running + HATCHET_CLIENT_TOKEN set.
+worker:
+    uv run python -m orchestrator
 
 # Mint a Hatchet API token for the default tenant and print it. Paste the
 # result into .env as HATCHET_CLIENT_TOKEN (then `just encrypt-env`) — the
