@@ -204,6 +204,20 @@ class RagSettings(BaseSettings):
     # Configurable via env: RERANKER_MODEL.
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
 
+    # Graph retrieval (ADR 0017): the third retrieval channel in
+    # `search_documents`, alongside dense + sparse. Matches the query to
+    # nearest knowledge-graph entities, expands `graph_retrieval_hops` over
+    # their relations, and pulls the chunks those entities were extracted from
+    # — recall on multi-hop questions. `graph_retrieval_enabled=False` skips
+    # the channel entirely (retrieval falls back to plain dense+sparse), so it
+    # can be A/B'd via the experiments infra. Configurable via env:
+    # GRAPH_RETRIEVAL_ENABLED / GRAPH_RETRIEVAL_ENTITY_LIMIT /
+    # GRAPH_RETRIEVAL_HOPS / GRAPH_RETRIEVAL_CHUNK_LIMIT.
+    graph_retrieval_enabled: bool = True
+    graph_retrieval_entity_limit: int = 10
+    graph_retrieval_hops: int = 1
+    graph_retrieval_chunk_limit: int = 20
+
     # Origins allowed to call this API cross-origin with credentials (the
     # refresh-token cookie, the Authorization header) — the web UI is always
     # a separate origin from this backend, e.g. local/docker-compose.yml's

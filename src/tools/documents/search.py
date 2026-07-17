@@ -22,9 +22,11 @@ from observability.otel import (
 from pkg.utils import wrap_untrusted_data
 from retrieval.dense import dense_search
 from retrieval.fuse import FusedResult, reciprocal_rank_fusion
+from retrieval.graph import graph_search
 from retrieval.rerank import get_reranker
+from settings import get_settings
 from storages.postgres.models import SpanKind
-from storages.providers import get_chunk_store, get_document_store
+from storages.providers import get_chunk_store, get_document_store, get_entity_store
 
 # The calling turn's ACL principals — `(principal_type, principal_id)` tuples
 # matching `ChunkStore.dense_search`/`sparse_search`'s `principal_ids` param.
@@ -95,6 +97,7 @@ def _format_results(results: list[FusedResult], titles: dict[str, str]) -> str:
 def _trace_metadata(
     dense_count: int,
     sparse_count: int,
+    graph_count: int,
     fused_count: int,
     reranked: list[FusedResult],
     titles: dict[str, str],
@@ -118,6 +121,7 @@ def _trace_metadata(
     return {
         "dense_count": str(dense_count),
         "sparse_count": str(sparse_count),
+        "graph_count": str(graph_count),
         "fused_count": str(fused_count),
         "result_count": str(len(results)),
         "results": json.dumps(results),
@@ -128,22 +132,36 @@ def _trace_metadata(
 async def _search(query: str) -> str:
     update_current_observation(input=query)
     principal_ids = principal_ids_var.get()
+    settings = get_settings()
+    graph_enabled = settings.graph_retrieval_enabled
     try:
-        async with get_chunk_store() as chunk_store:
-            dense_results, sparse_results = await asyncio.gather(
+        async with get_chunk_store() as chunk_store, get_entity_store() as entity_store:
+            tasks = [
                 dense_search(
                     query, chunk_store=chunk_store, limit=_DENSE_LIMIT, principal_ids=principal_ids
                 ),
                 chunk_store.sparse_search(
                     query=query, limit=_SPARSE_LIMIT, principal_ids=principal_ids
                 ),
-                return_exceptions=True,
-            )
-        if isinstance(dense_results, BaseException):
-            dense_results = []
-        if isinstance(sparse_results, BaseException):
-            sparse_results = []
-        fused = reciprocal_rank_fusion(dense_results, sparse_results)
+            ]
+            if graph_enabled:
+                tasks.append(
+                    graph_search(
+                        query,
+                        entity_store=entity_store,
+                        entity_limit=settings.graph_retrieval_entity_limit,
+                        hops=settings.graph_retrieval_hops,
+                        chunk_limit=settings.graph_retrieval_chunk_limit,
+                        principal_ids=principal_ids,
+                    )
+                )
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        dense_results = gathered[0] if not isinstance(gathered[0], BaseException) else []
+        sparse_results = gathered[1] if not isinstance(gathered[1], BaseException) else []
+        graph_results = []
+        if graph_enabled and not isinstance(gathered[2], BaseException):
+            graph_results = gathered[2]
+        fused = reciprocal_rank_fusion(dense_results, sparse_results, graph_results)
         outcome = get_reranker().rerank(query, fused, top_k=_RERANK_TOP_K)
         reranked = outcome.results
         try:
@@ -153,7 +171,12 @@ async def _search(query: str) -> str:
         if tracing_enabled():
             update_current_span(
                 metadata=_trace_metadata(
-                    len(dense_results), len(sparse_results), len(fused), reranked, titles
+                    len(dense_results),
+                    len(sparse_results),
+                    len(graph_results),
+                    len(fused),
+                    reranked,
+                    titles,
                 )
             )
             # Only a real cross-encoder pass produces a calibrated relevance

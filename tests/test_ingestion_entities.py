@@ -1,7 +1,9 @@
-"""`ingestion.entities.extract_entities`/`build_entity_rows`: one extraction
-call per chunk, best-effort (a failing chunk contributes nothing but never
-raises), entities deduped by `(name, type)` within a document, relations
-resolved against that dedup map."""
+"""`ingestion.entities.extract_entities`/`build_entity_rows`/
+`link_chunk_entities`/`embed_entities`: one extraction call per chunk,
+best-effort (a failing chunk contributes nothing but never raises), entities
+deduped by `(name, type)` within a document, relations resolved against that
+dedup map, and each entity linked back to the chunks it came from + embedded
+for graph retrieval (ADR 0017)."""
 
 from ingestion.chunk import ChunkRecord
 from ingestion.entities import (
@@ -9,8 +11,12 @@ from ingestion.entities import (
     _ExtractedRelation,
     _EntityExtractionOutput,
     build_entity_rows,
+    embed_entities,
     extract_entities,
+    link_chunk_entities,
 )
+from settings import RagSettings
+from storages.postgres.models import Entity
 
 
 class ScriptedGateway:
@@ -60,7 +66,8 @@ async def test_extract_entities_dedupes_across_chunks_and_resolves_relations():
     entity_records, relation_records = await extract_entities(
         chunks, document_title="Bio", gateway=gateway
     )
-    entities, relations = build_entity_rows("doc-1", entity_records, relation_records)
+    graph = build_entity_rows("doc-1", entity_records, relation_records)
+    entities, relations = graph.entities, graph.relations
 
     assert {e.name for e in entities} == {"Ada Lovelace", "Acme Corp", "Babbage Inc"}
     assert len(entities) == 3  # "ada lovelace"/"person" deduped against the first mention
@@ -75,6 +82,59 @@ async def test_extract_entities_dedupes_across_chunks_and_resolves_relations():
         (ada_id, acme_id, "works at"),
         (ada_id, babbage_id, "founded"),
     }
+
+    # Ada appears in both chunks (ordinals 0 and 1); Acme only in chunk 0,
+    # Babbage only in chunk 1 — the deduped entity unions its chunk ordinals.
+    assert graph.chunk_ordinals_by_entity_id[ada_id] == {0, 1}
+    assert graph.chunk_ordinals_by_entity_id[acme_id] == {0}
+    assert graph.chunk_ordinals_by_entity_id[babbage_id] == {1}
+
+
+async def test_link_chunk_entities_maps_ordinals_to_chunk_ids():
+    chunk_output = _EntityExtractionOutput(
+        entities=[
+            _ExtractedEntity(name="Ada Lovelace", type="PERSON", description=None),
+            _ExtractedEntity(name="Acme Corp", type="ORGANIZATION", description=None),
+        ],
+        relations=[],
+    )
+    gateway = ScriptedGateway([chunk_output])
+    entity_records, relation_records = await extract_entities(
+        [_chunk(0, "Ada Lovelace works at Acme Corp.")], document_title="Bio", gateway=gateway
+    )
+    graph = build_entity_rows("doc-1", entity_records, relation_records)
+
+    links = link_chunk_entities(graph, {0: "chunk-abc"})
+    assert {(link.chunk_id, link.entity_id) for link in links} == {
+        ("chunk-abc", entity.id) for entity in graph.entities
+    }
+    # An ordinal with no surviving chunk contributes no link.
+    assert link_chunk_entities(graph, {}) == []
+
+
+async def test_embed_entities_is_best_effort_on_embed_failure(monkeypatch):
+    import ingestion.entities as entities_module
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("embedding model down")
+
+    monkeypatch.setattr(entities_module, "embed_text", _boom)
+    entities = [Entity(document_id="doc-1", name="Ada", type="PERSON")]
+    await embed_entities(entities, settings=RagSettings(_env_file=None))
+    # A failed embed leaves the entity unsearchable, never raising.
+    assert entities[0].embedding is None
+
+
+async def test_embed_entities_stores_the_returned_vector(monkeypatch):
+    import ingestion.entities as entities_module
+
+    async def _fake_embed(text, **kwargs):
+        return [0.1, 0.2, 0.3]
+
+    monkeypatch.setattr(entities_module, "embed_text", _fake_embed)
+    entities = [Entity(document_id="doc-1", name="Ada", type="PERSON", description="Mathematician")]
+    await embed_entities(entities, settings=RagSettings(_env_file=None))
+    assert entities[0].embedding == [0.1, 0.2, 0.3]
 
 
 async def test_extract_entities_is_best_effort_on_a_chunk_failure():

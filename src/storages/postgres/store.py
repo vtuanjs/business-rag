@@ -25,6 +25,7 @@ from storages.postgres.models import (
     ChatMessageFeedback,
     ChatThreadOwner,
     Chunk,
+    ChunkEntity,
     DailyStat,
     Document,
     DocumentAcl,
@@ -66,6 +67,13 @@ from storages.postgres.models import (
 from storages.postgres.session import new_session_factory
 
 logger = logging.getLogger(__name__)
+
+# Score floor (`EntityStore.graph_search`) for a chunk reached only through a
+# hop-expanded neighbour entity rather than a directly query-matched seed —
+# below any real seed similarity (which is 1 - cosine_distance ∈ [0, 2]) so a
+# directly-matched chunk always outranks a purely-expanded one, but positive so
+# expanded chunks still rank among themselves and enter RRF fusion.
+_GRAPH_EXPANSION_FLOOR = 0.0
 
 
 class PostgresUserStore:
@@ -971,24 +979,27 @@ class PostgresDocumentStore:
         document = await self._session.get(Document, document_id)
         if document is None:
             return False
-        # No DB-level cascade (`ondelete=`) on these FKs — delete every
-        # child row explicitly, relations before entities before the rest,
-        # same shape as `EvalCatalogStore.delete_suite`. `DocumentFile` is
-        # deleted last of the children (after the chunks/figures/jobs that
-        # reference it via `document_file_id`).
-        relations = (
-            await self._session.exec(
-                select(EntityRelation).where(EntityRelation.document_id == document_id)
-            )
-        ).all()
-        for row in relations:
-            await self._session.delete(row)
-        for model in (Entity, Chunk, Figure, IngestionJob, DocumentAcl, DocumentFile):
-            rows = (
-                await self._session.exec(select(model).where(model.document_id == document_id))
-            ).all()
-            for row in rows:
-                await self._session.delete(row)
+        # No DB-level cascade (`ondelete=`) on these FKs — delete every child
+        # row explicitly, in FK-dependency order, as bulk statements so the
+        # ordering is this execution order (the ORM unit-of-work has no
+        # `relationship()` between these tables to infer it from, and would
+        # otherwise emit a parent delete first and trip the constraint — same
+        # reasoning as `PostgresDocumentFileStore.delete_with_children`).
+        # `chunk_entities` references both chunks and entities, so it goes
+        # first; `entity_relations` references entities; every child
+        # references `documents`, and chunks/figures/jobs also reference
+        # `document_files`, so `document_files` is deleted last of the children.
+        for model in (
+            ChunkEntity,
+            EntityRelation,
+            Entity,
+            Chunk,
+            Figure,
+            IngestionJob,
+            DocumentAcl,
+            DocumentFile,
+        ):
+            await self._session.exec(sa.delete(model).where(model.document_id == document_id))
         await self._session.delete(document)
         await self._session.commit()
         return True
@@ -1091,7 +1102,8 @@ class PostgresDocumentFileStore:
         ingestion jobs, keyed on `document_file_id`) and then the file row —
         leaving sibling files in the same container untouched. No DB-level
         cascade, so each child is deleted explicitly, in FK-dependency order:
-        entity relations (which reference entities) before entities, and every
+        `chunk_entities` (referencing both chunks and entities) first, then
+        entity relations (referencing entities) before entities, and every
         child (all referencing `document_files`) before the file row itself.
         Emitted as bulk DELETE statements rather than per-row ORM deletes so
         the ordering is the execution order here — the ORM unit-of-work has no
@@ -1100,7 +1112,7 @@ class PostgresDocumentFileStore:
         document_file = await self._session.get(DocumentFile, document_file_id)
         if document_file is None:
             return False
-        for model in (EntityRelation, Entity, Chunk, Figure, IngestionJob):
+        for model in (ChunkEntity, EntityRelation, Entity, Chunk, Figure, IngestionJob):
             await self._session.exec(
                 sa.delete(model).where(model.document_file_id == document_file_id)
             )
@@ -1291,46 +1303,63 @@ class PostgresEntityStore:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def replace_for_document(
-        self, document_id: str, entities: Sequence[Entity], relations: Sequence[EntityRelation]
+    async def _replace(
+        self,
+        *,
+        scope_column: str,
+        scope_value: str,
+        entities: Sequence[Entity],
+        relations: Sequence[EntityRelation],
+        chunk_entities: Sequence[ChunkEntity],
     ) -> None:
-        existing_relations = await self._session.exec(
-            select(EntityRelation).where(EntityRelation.document_id == document_id)
-        )
-        for row in existing_relations.all():
-            await self._session.delete(row)
-        existing_entities = await self._session.exec(
-            select(Entity).where(Entity.document_id == document_id)
-        )
-        for row in existing_entities.all():
-            await self._session.delete(row)
+        """Shared body for the document- and file-scoped replaces. Deletes the
+        existing graph and re-inserts it, both in FK-dependency order and with
+        an explicit flush between the entity inserts and the rows that
+        reference them — for the same reason `delete_with_children` uses bulk
+        deletes: there's no ORM `relationship()` here to order the flush, so
+        the ordering has to be made explicit."""
+        for model in (ChunkEntity, EntityRelation, Entity):
+            await self._session.exec(
+                sa.delete(model).where(getattr(model, scope_column) == scope_value)
+            )
         for entity in entities:
             self._session.add(entity)
+        await self._session.flush()  # entities exist before rows that FK to them
         for relation in relations:
             self._session.add(relation)
+        for chunk_entity in chunk_entities:
+            self._session.add(chunk_entity)
         await self._session.commit()
+
+    async def replace_for_document(
+        self,
+        document_id: str,
+        entities: Sequence[Entity],
+        relations: Sequence[EntityRelation],
+        chunk_entities: Sequence[ChunkEntity] = (),
+    ) -> None:
+        await self._replace(
+            scope_column="document_id",
+            scope_value=document_id,
+            entities=entities,
+            relations=relations,
+            chunk_entities=chunk_entities,
+        )
 
     async def replace_for_document_file(
         self,
         document_file_id: str,
         entities: Sequence[Entity],
         relations: Sequence[EntityRelation],
+        chunk_entities: Sequence[ChunkEntity] = (),
     ) -> None:
-        existing_relations = await self._session.exec(
-            select(EntityRelation).where(EntityRelation.document_file_id == document_file_id)
+        await self._replace(
+            scope_column="document_file_id",
+            scope_value=document_file_id,
+            entities=entities,
+            relations=relations,
+            chunk_entities=chunk_entities,
         )
-        for row in existing_relations.all():
-            await self._session.delete(row)
-        existing_entities = await self._session.exec(
-            select(Entity).where(Entity.document_file_id == document_file_id)
-        )
-        for row in existing_entities.all():
-            await self._session.delete(row)
-        for entity in entities:
-            self._session.add(entity)
-        for relation in relations:
-            self._session.add(relation)
-        await self._session.commit()
 
     async def get_graph_for_document(
         self, document_id: str
@@ -1340,6 +1369,160 @@ class PostgresEntityStore:
             select(EntityRelation).where(EntityRelation.document_id == document_id)
         )
         return entities.all(), relations.all()
+
+    async def graph_search(
+        self,
+        *,
+        embedding: list[float] | None,
+        entity_limit: int = 10,
+        hops: int = 1,
+        chunk_limit: int = 20,
+        collection_id: str | None = None,
+        principal_ids: Sequence[tuple[str, str]] | None = None,
+    ) -> list[tuple[Chunk, float]]:
+        if embedding is None:
+            return []
+        dialect = self._session.bind.dialect.name if self._session.bind is not None else ""
+        if dialect == "postgresql":
+            seed_ids, seed_scores = await self._seed_entities_pgvector(
+                embedding=embedding,
+                entity_limit=entity_limit,
+                collection_id=collection_id,
+                principal_ids=principal_ids,
+            )
+        else:
+            seed_ids, seed_scores = await self._seed_entities_in_python(
+                embedding=embedding,
+                entity_limit=entity_limit,
+                collection_id=collection_id,
+                principal_ids=principal_ids,
+            )
+        if not seed_ids:
+            return []
+        entity_ids = await self._expand_hops(seed_ids, hops=hops)
+        return await self._chunks_for_entities(
+            entity_ids=entity_ids,
+            seed_scores=seed_scores,
+            chunk_limit=chunk_limit,
+        )
+
+    async def _seed_entities_pgvector(
+        self,
+        *,
+        embedding: list[float],
+        entity_limit: int,
+        collection_id: str | None,
+        principal_ids: Sequence[tuple[str, str]] | None,
+    ) -> tuple[list[str], dict[str, float]]:
+        dist = Entity.embedding.cosine_distance(embedding).label("dist")
+        stmt = (
+            sa.select(Entity.id, dist)
+            .join(Document, Document.id == Entity.document_id)
+            .where(Entity.embedding.is_not(None))
+        )
+        if collection_id is not None:
+            stmt = stmt.where(Document.collection_id == collection_id)
+        acl_filter = _principal_filter(principal_ids)
+        if acl_filter is not None:
+            stmt = stmt.where(acl_filter)
+        result = await self._session.exec(stmt.order_by(dist).limit(entity_limit))
+        rows = result.all()
+        # similarity = 1 - cosine_distance, used to seed the fused chunk score.
+        return [row[0] for row in rows], {row[0]: 1 - row[1] for row in rows}
+
+    async def _seed_entities_in_python(
+        self,
+        *,
+        embedding: list[float],
+        entity_limit: int,
+        collection_id: str | None,
+        principal_ids: Sequence[tuple[str, str]] | None,
+    ) -> tuple[list[str], dict[str, float]]:
+        stmt = sa.select(Entity, Document).join(Document, Document.id == Entity.document_id)
+        if collection_id is not None:
+            stmt = stmt.where(Document.collection_id == collection_id)
+        result = await self._session.exec(stmt)
+        allowed_doc_ids = await self._allowed_document_ids(principal_ids)
+        scored: list[tuple[str, float]] = []
+        for entity, document in result.all():
+            if entity.embedding is None:
+                continue
+            if allowed_doc_ids is not None and document.id not in allowed_doc_ids:
+                continue
+            scored.append((entity.id, cosine_similarity(embedding, entity.embedding)))
+        scored.sort(key=lambda item: item[1], reverse=True)
+        top = scored[:entity_limit]
+        return [eid for eid, _ in top], dict(top)
+
+    async def _allowed_document_ids(
+        self, principal_ids: Sequence[tuple[str, str]] | None
+    ) -> set[str] | None:
+        if principal_ids is None:
+            return None
+        acl_result = await self._session.exec(select(DocumentAcl))
+        wanted = set(principal_ids)
+        return {
+            row.document_id
+            for row in acl_result.all()
+            if (row.principal_type, row.principal_id) in wanted
+        }
+
+    async def _expand_hops(self, seed_ids: list[str], *, hops: int) -> set[str]:
+        """One-BFS-frontier-per-hop expansion over `entity_relations` (either
+        direction), returning the seed set unioned with every entity reachable
+        within `hops` edges."""
+        reached = set(seed_ids)
+        frontier = set(seed_ids)
+        for _ in range(max(hops, 0)):
+            if not frontier:
+                break
+            result = await self._session.exec(
+                select(EntityRelation).where(
+                    sa.or_(
+                        EntityRelation.source_entity_id.in_(frontier),
+                        EntityRelation.target_entity_id.in_(frontier),
+                    )
+                )
+            )
+            neighbours: set[str] = set()
+            for relation in result.all():
+                neighbours.add(relation.source_entity_id)
+                neighbours.add(relation.target_entity_id)
+            frontier = neighbours - reached
+            reached |= neighbours
+        return reached
+
+    async def _chunks_for_entities(
+        self,
+        *,
+        entity_ids: set[str],
+        seed_scores: dict[str, float],
+        chunk_limit: int,
+    ) -> list[tuple[Chunk, float]]:
+        """Resolves the expanded entity set to its source chunks via
+        `chunk_entities`. A chunk's score is the best score among the entities
+        linking to it — a seed entity's embedding similarity, or a small fixed
+        floor for a chunk reached only through a hop-expanded (non-seed)
+        entity, so directly-matched chunks outrank purely-expanded ones."""
+        if not entity_ids:
+            return []
+        result = await self._session.exec(
+            select(ChunkEntity).where(ChunkEntity.entity_id.in_(entity_ids))
+        )
+        best_by_chunk: dict[str, float] = {}
+        for link in result.all():
+            score = seed_scores.get(link.entity_id, _GRAPH_EXPANSION_FLOOR)
+            if score > best_by_chunk.get(link.chunk_id, -1.0):
+                best_by_chunk[link.chunk_id] = score
+        if not best_by_chunk:
+            return []
+        ranked = sorted(best_by_chunk.items(), key=lambda kv: kv[1], reverse=True)[:chunk_limit]
+        chunk_ids = [cid for cid, _ in ranked]
+        chunk_rows = (
+            await self._session.exec(select(Chunk).where(Chunk.id.in_(chunk_ids)))
+        ).all()
+        by_id = {chunk.id: chunk for chunk in chunk_rows}
+        return [(by_id[cid], score) for cid, score in ranked if cid in by_id]
 
 
 class PostgresIngestionJobStore:

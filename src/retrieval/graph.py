@@ -1,0 +1,38 @@
+"""Graph-expanded retrieval over the per-document knowledge graph (ADR 0017):
+embed the query, match nearest entities, expand one hop over their relations,
+and return the chunks those entities were extracted from. A third retrieval
+channel alongside `retrieval.dense`/`retrieval.sparse`, fused into the same
+RRF ranking — its value is recall on multi-hop questions, where the answer
+lives in a chunk connected to the query's entities rather than lexically or
+semantically similar to the query itself."""
+
+from ai_gateway.embeddings import embed_text
+from settings import get_settings
+from storages.interface import EntityStore
+from storages.postgres.models import Chunk
+
+
+async def graph_search(
+    query: str,
+    *,
+    entity_store: EntityStore,
+    entity_limit: int = 10,
+    hops: int = 1,
+    chunk_limit: int = 20,
+    collection_id: str | None = None,
+    principal_ids: list[tuple[str, str]] | None = None,
+) -> list[tuple[Chunk, float]]:
+    """Embeds `query` and runs the graph traversal. Degrades to `[]` if the
+    embedding model is unavailable — never raises (same contract as
+    `retrieval.dense.dense_search`)."""
+    embedding = await embed_text(
+        query, model_chain=get_settings().rag_embedding_model_chain, is_query=True
+    )
+    return await entity_store.graph_search(
+        embedding=embedding,
+        entity_limit=entity_limit,
+        hops=hops,
+        chunk_limit=chunk_limit,
+        collection_id=collection_id,
+        principal_ids=principal_ids,
+    )

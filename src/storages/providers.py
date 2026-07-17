@@ -320,6 +320,16 @@ async def get_document_store() -> AsyncIterator[DocumentStore]:
 
 
 @asynccontextmanager
+async def get_entity_store() -> AsyncIterator[EntityStore]:
+    """`EntityStore` for the `search_documents` tool's graph-retrieval channel
+    (ADR 0017) — same own-session reasoning as `get_chunk_store`: the graph
+    traversal runs from deep in a tool-execution path with no ambient
+    request-scoped session."""
+    async with new_session_factory()() as session:
+        yield PostgresEntityStore(session)
+
+
+@asynccontextmanager
 async def get_session_store() -> AsyncIterator[SessionStore]:
     """`SessionStore` for the OTel Postgres exporter — same own-session
     reasoning as `get_chunk_store`: the exporter writes spans from a

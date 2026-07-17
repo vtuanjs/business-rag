@@ -530,9 +530,24 @@ class Entity(SQLModel, table=True):
     Document-scoped: the same real-world entity mentioned in two different
     documents gets two separate rows (no cross-document resolution in v1).
     Deduped by `(document_id, name, type)` at extraction time
-    (`ingestion.entities.build_entity_rows`), not enforced at the DB level."""
+    (`ingestion.entities.build_entity_rows`), not enforced at the DB level.
+
+    `embedding` (of `name` + `description`) is the graph's entry point for
+    retrieval (ADR 0017): a query embedding matches nearest entities, which
+    are then expanded one hop over `entity_relations` and resolved to their
+    source chunks via `chunk_entities`. Same 768-dim RAG space as `Chunk`/
+    `Figure`; best-effort like the extraction itself — a null embedding just
+    means this entity is unreachable by graph search, never a hard failure."""
 
     __tablename__ = "entities"
+    __table_args__ = (
+        Index(
+            "ix_entities_embedding",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "halfvec_cosine_ops"},
+        ),
+    )
 
     id: str = Field(default_factory=uuid7, primary_key=True)
     document_id: str = Field(foreign_key="documents.id", index=True)
@@ -540,6 +555,33 @@ class Entity(SQLModel, table=True):
     name: str = Field(index=True)
     type: str = Field(index=True)
     description: str | None = Field(default=None)
+    embedding: list[float] | None = Field(
+        default=None, sa_column=Column(RagEmbeddingType, nullable=True)
+    )
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
+class ChunkEntity(SQLModel, table=True):
+    """Association between a `Chunk` and an `Entity` extracted from it
+    (`ingestion.entities`) — the bridge that lets graph retrieval (ADR 0017)
+    turn matched/expanded entities back into retrievable chunks. Many-to-many:
+    one entity is deduped across every chunk it appears in, so it links to
+    each of them; one chunk yields several entities. Carries `document_id`/
+    `document_file_id` so it's dropped in the same per-file scope as the
+    chunks/entities it joins (`replace_for_document_file`,
+    `delete_with_children`)."""
+
+    __tablename__ = "chunk_entities"
+    __table_args__ = (
+        Index("ix_chunk_entities_entity", "entity_id"),
+        Index("ix_chunk_entities_chunk", "chunk_id"),
+    )
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    chunk_id: str = Field(foreign_key="chunks.id", index=True)
+    entity_id: str = Field(foreign_key="entities.id", index=True)
+    document_id: str = Field(foreign_key="documents.id", index=True)
+    document_file_id: str | None = Field(default=None, foreign_key="document_files.id", index=True)
     created_at: datetime = Field(default_factory=naive_utcnow)
 
 

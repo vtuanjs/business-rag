@@ -20,3 +20,4 @@ Read the relevant record before reworking the area it covers.
 - [0014 — Online experiments: A/B tests and canary rollouts](0014-online-experiments-ab-and-canary.md)
 - [0015 — Feedback → training-data → fine-tuning pipeline](0015-feedback-to-finetuning-pipeline.md)
 - [0016 — Drift detection](0016-drift-detection.md)
+- [0017 — Knowledge-graph retrieval (GraphRAG)](0017-graph-retrieval.md)

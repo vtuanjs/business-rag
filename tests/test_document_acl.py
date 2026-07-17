@@ -203,6 +203,22 @@ def _document_store_provider():
     return cm
 
 
+def _entity_store_provider():
+    @asynccontextmanager
+    async def cm():
+        yield object()  # graph_search is monkeypatched, so the store is unused
+
+    return cm
+
+
+def _graph_search_provider(captured):
+    async def _fake_graph_search(query, *, entity_store, principal_ids=None, **kwargs):
+        captured["graph_principal_ids"] = principal_ids
+        return []
+
+    return _fake_graph_search
+
+
 class _StubReranker:
     def rerank(self, query, candidates, top_k):
         from retrieval.rerank import RerankOutcome
@@ -210,12 +226,18 @@ class _StubReranker:
         return RerankOutcome(results=[], reranked=False)
 
 
-async def test_search_documents_passes_contextvar_principal_ids_to_retrieval(monkeypatch):
-    captured = {}
+def _patch_search_providers(monkeypatch, captured):
     monkeypatch.setattr("tools.documents.search.dense_search", _dense_search_provider(captured))
     monkeypatch.setattr("tools.documents.search.get_chunk_store", _chunk_store_provider(captured))
     monkeypatch.setattr("tools.documents.search.get_document_store", _document_store_provider())
+    monkeypatch.setattr("tools.documents.search.get_entity_store", _entity_store_provider())
+    monkeypatch.setattr("tools.documents.search.graph_search", _graph_search_provider(captured))
     monkeypatch.setattr("tools.documents.search.get_reranker", lambda: _StubReranker())
+
+
+async def test_search_documents_passes_contextvar_principal_ids_to_retrieval(monkeypatch):
+    captured = {}
+    _patch_search_providers(monkeypatch, captured)
 
     token = principal_ids_var.set([(DocumentAclPrincipalType.USER, "7")])
     try:
@@ -225,16 +247,32 @@ async def test_search_documents_passes_contextvar_principal_ids_to_retrieval(mon
 
     assert captured["dense_principal_ids"] == [(DocumentAclPrincipalType.USER, "7")]
     assert captured["sparse_principal_ids"] == [(DocumentAclPrincipalType.USER, "7")]
+    assert captured["graph_principal_ids"] == [(DocumentAclPrincipalType.USER, "7")]
 
 
 async def test_search_documents_defaults_to_unscoped_when_contextvar_unset(monkeypatch):
     captured = {}
-    monkeypatch.setattr("tools.documents.search.dense_search", _dense_search_provider(captured))
-    monkeypatch.setattr("tools.documents.search.get_chunk_store", _chunk_store_provider(captured))
-    monkeypatch.setattr("tools.documents.search.get_document_store", _document_store_provider())
-    monkeypatch.setattr("tools.documents.search.get_reranker", lambda: _StubReranker())
+    _patch_search_providers(monkeypatch, captured)
 
     await _search("q")
 
     assert captured["dense_principal_ids"] is None
     assert captured["sparse_principal_ids"] is None
+    assert captured["graph_principal_ids"] is None
+
+
+async def test_search_documents_skips_graph_channel_when_disabled(monkeypatch):
+    from settings import RagSettings
+
+    captured = {}
+    _patch_search_providers(monkeypatch, captured)
+    monkeypatch.setattr(
+        "tools.documents.search.get_settings",
+        lambda: RagSettings(_env_file=None, graph_retrieval_enabled=False),
+    )
+
+    await _search("q")
+
+    # Dense + sparse still ran; the graph channel was never invoked.
+    assert "dense_principal_ids" in captured
+    assert "graph_principal_ids" not in captured

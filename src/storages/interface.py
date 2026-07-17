@@ -19,6 +19,7 @@ from storages.postgres.models import (
     ChatMessageFeedback,
     ChatThreadOwner,
     Chunk,
+    ChunkEntity,
     DailyStat,
     Document,
     DocumentAcl,
@@ -687,12 +688,16 @@ class FigureStore(Protocol):
 
 
 class EntityStore(Protocol):
-    """Contract for `entities`/`entity_relations` — the lightweight,
-    document-scoped knowledge graph extracted per document
-    (`ingestion.entities`)."""
+    """Contract for `entities`/`entity_relations`/`chunk_entities` — the
+    lightweight, document-scoped knowledge graph extracted per document
+    (`ingestion.entities`), and its retrieval channel (ADR 0017)."""
 
     async def replace_for_document(
-        self, document_id: str, entities: Sequence[Entity], relations: Sequence[EntityRelation]
+        self,
+        document_id: str,
+        entities: Sequence[Entity],
+        relations: Sequence[EntityRelation],
+        chunk_entities: Sequence[ChunkEntity] = (),
     ) -> None: ...
 
     async def replace_for_document_file(
@@ -700,11 +705,29 @@ class EntityStore(Protocol):
         document_file_id: str,
         entities: Sequence[Entity],
         relations: Sequence[EntityRelation],
+        chunk_entities: Sequence[ChunkEntity] = (),
     ) -> None: ...
 
     async def get_graph_for_document(
         self, document_id: str
     ) -> tuple[Sequence[Entity], Sequence[EntityRelation]]: ...
+
+    async def graph_search(
+        self,
+        *,
+        embedding: list[float] | None,
+        entity_limit: int = 10,
+        hops: int = 1,
+        chunk_limit: int = 20,
+        collection_id: str | None = None,
+        principal_ids: Sequence[tuple[str, str]] | None = None,
+    ) -> list[tuple[Chunk, float]]:
+        """Graph-expanded retrieval: rank entities by embedding similarity to
+        the query, expand `hops` over `entity_relations` to their neighbours,
+        and return the chunks those entities were extracted from (via
+        `chunk_entities`), ACL-scoped by the owning document. `None` embedding
+        (or no entity match) returns `[]` — never raises."""
+        ...
 
 
 class IngestionJobStore(Protocol):

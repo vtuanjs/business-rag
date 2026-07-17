@@ -17,7 +17,7 @@ from typing import Awaitable, Callable
 from ai_gateway import AIGateway
 from ai_gateway.embeddings import embed_text
 from ingestion.chunk import ChunkRecord, chunk_document
-from ingestion.entities import build_entity_rows, extract_entities
+from ingestion.entities import build_entity_rows, embed_entities, extract_entities, link_chunk_entities
 from ingestion.enrich import enrich_chunks
 from ingestion.figures import extract_figures
 from ingestion.parse import ParsedDocument, parse_document
@@ -176,24 +176,30 @@ async def sync_document_file(
             object_store=object_store,
             gateway=gateway,
         )
+        settings = get_settings()
         entity_records, relation_records = await process_entities(
             records, document_title=title or source_uri, gateway=gateway
         )
-        entities, relations = build_entity_rows(
+        graph = build_entity_rows(
             document_id, entity_records, relation_records, document_file_id=document_file.id
         )
+        # Best-effort — a failed entity embedding leaves that node unsearchable
+        # but never aborts the file (unlike chunk embedding below).
+        await embed_entities(graph.entities, settings=settings)
 
-        settings = get_settings()
         chunks = await _embed_chunks(
             records,
             document_id=document_id,
             document_file_id=document_file.id,
             settings=settings,
         )
+        chunk_entities = link_chunk_entities(graph, {c.ordinal: c.id for c in chunks})
 
         await chunk_store.replace_for_document_file(document_file.id, chunks)
         await figure_store.replace_for_document_file(document_file.id, figures)
-        await entity_store.replace_for_document_file(document_file.id, entities, relations)
+        await entity_store.replace_for_document_file(
+            document_file.id, graph.entities, graph.relations, chunk_entities
+        )
         document_file = await document_file_store.set_status(
             document_file.id,
             status=DocumentStatus.READY,
@@ -217,5 +223,5 @@ async def sync_document_file(
         skipped=False,
         chunk_count=len(chunks),
         figure_count=len(figures),
-        entity_count=len(entities),
+        entity_count=len(graph.entities),
     )
