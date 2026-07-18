@@ -13,7 +13,7 @@ interface TokenResponse {
   token_type: string;
 }
 
-const TOKEN_KEY = "ai_tutor_access_token";
+const TOKEN_KEY = "business_rag_access_token";
 
 let accessToken: string | null = localStorage.getItem(TOKEN_KEY);
 let state: AuthState = { status: "loading", user: null };

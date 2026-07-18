@@ -21,6 +21,7 @@ import logging
 from collections.abc import AsyncIterator
 
 from ai_gateway.embeddings import prewarm_embeddings
+from ai_gateway.reranking import prewarm_reranker
 
 # Importing each task module registers its @hatchet.task on the shared client.
 from evals.retrieval_tasks import run_retrieval_eval_run_task
@@ -35,6 +36,7 @@ from finetune import resync_finetuned_models
 from observability.otel import configure as configure_tracing
 from observability.otel import tracing_enabled
 from orchestrator.worker import run_worker
+from settings import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,12 @@ async def _lifespan() -> AsyncIterator[None]:
             "embedding model failed to load — the worker's chat/ingestion "
             "tasks would silently degrade to no-embedding; refusing to start"
         )
+    # Best-effort (unlike embeddings): the reranker degrades to RRF order, so a
+    # load failure mustn't block startup. But this process *runs* the chat turn,
+    # so warming it here is what keeps the first `search_documents` from paying
+    # the cross-encoder load inside its `retrieval.rerank` span.
+    if await prewarm_reranker(get_settings().reranker_model):
+        logger.info("reranker model pre-warmed")
     # This process *runs* the chat turn, so it must checkpoint into the same
     # Postgres the API serves history from — otherwise a turn's messages land
     # in the import-time `InMemorySaver` and the sidebar/history stay empty

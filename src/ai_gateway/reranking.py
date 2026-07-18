@@ -45,10 +45,15 @@ def _semaphore() -> threading.Semaphore:
 def _load_cross_encoder(model_name: str) -> _CrossEncoderLike:
     """Loads (and caches, once per process) a `sentence_transformers.
     CrossEncoder` — deferred import, same optional-`huggingface`-extra
-    reasoning as `ai_gateway.embeddings.build_embeddings_model`."""
+    reasoning as `ai_gateway.embeddings.build_embeddings_model`.
+
+    `max_length` is capped from `Settings.reranker_max_length`: a reranker like
+    bge-reranker-v2-m3 otherwise tokenizes to its full (multi-thousand-token)
+    context window, and cross-encoder cost scales ~quadratically with sequence
+    length — so the cap is the dominant lever on rerank latency."""
     from sentence_transformers import CrossEncoder
 
-    return CrossEncoder(model_name)
+    return CrossEncoder(model_name, max_length=get_settings().reranker_max_length)
 
 
 def _predict_bounded(model_name: str, pairs: list[tuple[str, str]]) -> list[float]:
@@ -58,6 +63,17 @@ def _predict_bounded(model_name: str, pairs: list[tuple[str, str]]) -> list[floa
     with _semaphore():
         model = _load_cross_encoder(model_name)
         return [float(s) for s in model.predict(pairs)]
+
+
+async def prewarm_reranker(model_name: str) -> bool:
+    """Load and cache the cross-encoder ahead of the first request, by running
+    one throwaway `predict` — so no search pays the (seconds-long, 568M-param)
+    model load *inside* its `retrieval.rerank` span. Best-effort like
+    `ai_gateway.embeddings.prewarm_embeddings`: returns whether the model is
+    usable (`False` if `sentence-transformers` isn't installed or the model
+    can't load), never raises. Meant to be called once from startup/lifespan."""
+    scores = await rerank_scores(model_name, [("warmup", "warmup")])
+    return scores is not None
 
 
 async def rerank_scores(model_name: str, pairs: list[tuple[str, str]]) -> list[float] | None:

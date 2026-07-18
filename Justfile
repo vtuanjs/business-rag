@@ -125,7 +125,7 @@ canary-check:
 seed:
     #!/usr/bin/env bash
     set -euo pipefail
-    url="${DATABASE_URL:-postgresql+asyncpg://ai_tutor:ai_tutor@localhost:5433/ai_tutor}"
+    url="${DATABASE_URL:-postgresql+asyncpg://rag:rag@localhost:5433/rag}"
     dsn="postgres://${url#*://}"
     [[ "$dsn" == *"?"* ]] || dsn="${dsn}?sslmode=disable"
     GOOSE_TABLE=goose_seed_revisions goose -dir db/seed postgres "$dsn" up
@@ -134,7 +134,7 @@ seed:
 seed-down:
     #!/usr/bin/env bash
     set -euo pipefail
-    url="${DATABASE_URL:-postgresql+asyncpg://ai_tutor:ai_tutor@localhost:5433/ai_tutor}"
+    url="${DATABASE_URL:-postgresql+asyncpg://rag:rag@localhost:5433/rag}"
     dsn="postgres://${url#*://}"
     [[ "$dsn" == *"?"* ]] || dsn="${dsn}?sslmode=disable"
     GOOSE_TABLE=goose_seed_revisions goose -dir db/seed postgres "$dsn" down

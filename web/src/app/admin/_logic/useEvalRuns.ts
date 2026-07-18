@@ -5,7 +5,7 @@ import type { EvalRunPage, EvalRunSummary } from "../../../lib/types";
 const PAGE_SIZE = 20;
 
 // Loads a page of eval runs for the /admin Runs list. Mirrors the backend's
-// limit/offset + has_more contract (ai_tutor.api.admin.list_eval_runs).
+// limit/offset + has_more contract (api.admin.list_eval_runs).
 export function useEvalRuns() {
   const [items, setItems] = useState<EvalRunSummary[]>([]);
   const [hasMore, setHasMore] = useState(false);

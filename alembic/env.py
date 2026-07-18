@@ -25,7 +25,7 @@ target_metadata = SQLModel.metadata
 
 
 # Tables LangGraph's AsyncPostgresSaver.setup() creates/owns for its own
-# checkpointing (see `lifespan` in ai_tutor/api/app.py) — not modeled in
+# checkpointing (see `lifespan` in api/app.py) — not modeled in
 # SQLModel.metadata, so autogenerate would otherwise propose dropping them
 # every time, same reasoning as goose_seed_revisions below.
 _LANGGRAPH_CHECKPOINT_TABLES = {

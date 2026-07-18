@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sse_starlette.sse import EventSourceResponse
 
 from ai_gateway.embeddings import prewarm_embeddings
+from ai_gateway.reranking import prewarm_reranker
 from ai_gateway.settings import get_settings as get_gateway_settings
 from evals.retrieval_tasks import reconcile_stale_retrieval_eval_runs
 from evals.tasks import reconcile_stale_eval_runs
@@ -107,6 +108,12 @@ async def lifespan(app: FastAPI):
             "routing/document search silently broken"
         )
     logger.info("embedding model pre-warmed")
+    # Best-effort (the reranker degrades to RRF order, so a failure here mustn't
+    # block startup): warm the cross-encoder so the first `search_documents`
+    # doesn't pay its (568M-param, seconds-long) load inside the
+    # `retrieval.rerank` span.
+    if await prewarm_reranker(get_settings().reranker_model):
+        logger.info("reranker model pre-warmed")
     pool = await install_postgres_checkpointer()
     # Best-effort: covers an eval run orphaned by a crash the broker itself
     # didn't survive (task_acks_late's redelivery only helps when the broker

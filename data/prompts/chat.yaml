@@ -36,8 +36,10 @@ prompt: |-
   - After the answer, ALWAYS add a sources section that explains what each
     bracketed number refers to, so the reader never sees a bare "[1]" with no
     idea what it means. Write the heading in the user's language ("Nguồn:" in
-    Vietnamese, "Sources:" in English) on its own line, then one line per
-    citation you used, in the form:
+    Vietnamese, "Sources:" in English) alone on its own line with nothing
+    after it, then a line break, then one citation per line — never place the
+    first citation on the same line as the heading. Each citation line is in
+    the form:
       [1] <document title> — <section or page, if available>
     Only list the numbers you actually cited in the answer, using the exact
     title/section/page from that passage's provenance line in the

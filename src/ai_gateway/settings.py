@@ -398,6 +398,16 @@ class Settings(BaseSettings):
     # pass leaves the device underutilized. Env: RERANK_MAX_CONCURRENCY.
     rerank_max_concurrency: int = 2
 
+    # Max token sequence length the cross-encoder tokenizes each
+    # `(query, candidate)` pair to. Cross-encoder cost scales ~quadratically
+    # with sequence length, and a reranker like bge-reranker-v2-m3 defaults to
+    # a very long context (thousands of tokens) — so an uncapped pass over a
+    # chunk with a long `context_header + text` is far more expensive than the
+    # relevance signal needs. 512 is the standard reranking window and the
+    # dominant lever on rerank latency; raise only if candidates are genuinely
+    # longer and the extra tokens carry signal. Env: RERANKER_MAX_LENGTH.
+    reranker_max_length: int = 512
+
     # Circuit breaker tuning (per model). circuit_recovery_seconds is how
     # long an OPEN circuit stays open before a probe (HALF_OPEN) is allowed
     # — defaults to 30 minutes; override via env e.g. CIRCUIT_RECOVERY_SECONDS=60.

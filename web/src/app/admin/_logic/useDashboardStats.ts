@@ -4,7 +4,7 @@ import type { DashboardRange, DashboardStatsResponse } from "../../../lib/types"
 
 // Loads chart 1 (daily totals) + chart 2 (per-model breakdown) for the
 // /admin Dashboard tab, re-fetching whenever the selected range changes.
-// Mirrors the backend's range query param contract (ai_tutor.api.admin.get_dashboard_stats).
+// Mirrors the backend's range query param contract (api.admin.get_dashboard_stats).
 export function useDashboardStats() {
   const [range, setRange] = useState<DashboardRange>("7d");
   const [data, setData] = useState<DashboardStatsResponse | null>(null);

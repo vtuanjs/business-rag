@@ -3,7 +3,7 @@ import { getJSON, sendNoContent } from "../../../lib/api";
 import type { CircuitBreakerListResponse, CircuitBreakerSummary } from "../../../lib/types";
 
 // Loads the gateway's per-model circuit breaker state for the AI Gateway
-// tab's Circuit Breakers panel (ai_tutor.api.admin's
+// tab's Circuit Breakers panel (api.admin's
 // GET/POST /admin/ai-gateway/circuit-breakers*) and exposes a resetBreaker
 // action (Force Close) — the set of models is small and bounded (one per
 // configured chain), so this is unpaginated, reloaded in full each time.
