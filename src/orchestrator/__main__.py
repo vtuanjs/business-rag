@@ -32,6 +32,8 @@ from observability.tasks import run_daily_stats, run_drift_detection
 from api.chat_task import chat_turn
 from api.runtime import install_postgres_checkpointer
 from finetune import resync_finetuned_models
+from observability.otel import configure as configure_tracing
+from observability.otel import tracing_enabled
 from orchestrator.worker import run_worker
 
 logger = logging.getLogger(__name__)
@@ -56,6 +58,18 @@ async def _lifespan() -> AsyncIterator[None]:
     serves tasks — the only safe place to touch the DB, so the process-cached
     asyncpg engine binds to the loop tasks actually run on (see
     `orchestrator.worker.Lifespan`)."""
+    # Attach the OTel provider + `HatchetInstrumentor` *before* the first task
+    # runs. The instrumentor propagates each Hatchet run's trace context into
+    # the `@observe`/`gateway_call`/`model_attempt` spans (which already carry
+    # the system prompt, input, output, tokens and cost) and — with
+    # `hatchet_otel_collector_enabled` — ships them to the engine's own OTLP
+    # collector, so the dashboard's per-run Traces tab shows the full waterfall
+    # instead of the "engine-generated spans only" banner. Configured lazily
+    # (on the first `@observe`), the instrumentor would attach mid-task, too
+    # late to correlate that run's custom spans. Guarded so tracing stays
+    # keyless-is-free (`observability.otel`'s contract).
+    if tracing_enabled():
+        configure_tracing()
     if not await prewarm_embeddings():
         raise RuntimeError(
             "embedding model failed to load — the worker's chat/ingestion "

@@ -27,6 +27,8 @@ from evals.retrieval_tasks import reconcile_stale_retrieval_eval_runs
 from evals.tasks import reconcile_stale_eval_runs
 from feedback.tasks import harvest_all
 from finetune import resync_finetuned_models
+from observability.otel import configure as configure_tracing
+from observability.otel import tracing_enabled
 from observability.scheduler import run_daily_stats_if_due, run_drift_if_due
 from settings import get_settings
 from api import service
@@ -80,6 +82,14 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Stand up the OTel provider (and, with a real Hatchet token, the
+    # `HatchetInstrumentor`) at startup rather than lazily on the first
+    # `@observe`, so background document-ingestion spans and any API-side
+    # sessions export from the first request. The worker process does the same
+    # in its own lifespan — that is the one that matters for chat-turn traces,
+    # since chat runs there. Guarded: keyless-is-free.
+    if tracing_enabled():
+        configure_tracing()
     await ensure_bucket()
     # Load the embedding model now, not on the first request that routes a
     # tool or does a document search — construction loads weights (seconds)
