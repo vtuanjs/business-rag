@@ -49,6 +49,26 @@ def _disable_secure_cookies(monkeypatch):
     get_auth_settings.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_observability_settings(monkeypatch):
+    """Keep the suite offline. `observability.otel` now reads OTEL_* through
+    `ObservabilitySettings`, whose `env_file=(".env", ".env.local")` would
+    otherwise pick up a developer's real `.env` (`OTEL_TRACING_ENABLED=1`) and
+    switch tracing on mid-test — triggering real trace-store connections. Force
+    it to read only the process env (which `monkeypatch.setenv/delenv` in the
+    tracing tests control), never the `.env`/`.env.local` files."""
+    from observability import otel as otel_mod
+    from observability import settings as obs_settings
+
+    obs_settings.get_observability_settings.cache_clear()
+
+    def _process_env_only() -> obs_settings.ObservabilitySettings:
+        return obs_settings.ObservabilitySettings(_env_file=None)
+
+    monkeypatch.setattr(otel_mod, "get_observability_settings", _process_env_only)
+    monkeypatch.setattr(obs_settings, "get_observability_settings", _process_env_only)
+
+
 # Every env var that flips a provider/backend from "unconfigured" to
 # "configured" (an API key, or a base-URL override that itself counts as
 # credentials — e.g. OLLAMA_API_URL makes self-hosted Ollama credentialed).

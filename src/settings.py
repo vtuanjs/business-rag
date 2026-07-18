@@ -27,7 +27,7 @@ from task_type import TaskType
 
 class RagSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", ".env.local"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -344,7 +344,7 @@ class HatchetSettings(BaseSettings):
     `orchestrator/`, which is the only package that imports `hatchet_sdk`."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", ".env.local"),
         env_file_encoding="utf-8",
         extra="ignore",
     )

@@ -1,7 +1,7 @@
 {
   "dependencies": ["."],
   "graphs": {
-    "ai_tutor": "./src/agents/graph.py:graph"
+    "business-rag": "./src/agents/graph.py:graph"
   },
   "http": {
     "app": "./src/api/app.py:app"

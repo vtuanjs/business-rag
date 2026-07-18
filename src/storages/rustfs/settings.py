@@ -10,7 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class RustfsSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", ".env.local"),
         env_file_encoding="utf-8",
         env_prefix="RUSTFS_",
         extra="ignore",
@@ -21,7 +21,7 @@ class RustfsSettings(BaseSettings):
     endpoint_url: str = "http://localhost:9000"
     access_key: str = "rustfsadmin"
     secret_key: str = "rustfsadmin"
-    bucket: str = "ai-tutor-uploads"
+    bucket: str = "business-rag-uploads"
     # RustFS ignores this, but boto3's S3 client requires some region string.
     region: str = "us-east-1"
 

@@ -34,7 +34,6 @@ import asyncio
 import functools
 import inspect
 import logging
-import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
@@ -50,6 +49,7 @@ from opentelemetry.trace import Span, Status, StatusCode
 from ai_gateway.tracing import _COST_SCORE as COST_SCORE
 from ai_gateway.tracing import _EMBEDDING_FAILED_SCORE as EMBEDDING_FAILED_SCORE
 from ai_gateway.tracing import SPAN_KIND_ATTR
+from observability.settings import get_observability_settings
 from pkg.utils import naive_utcnow, redact_pii, uuid7
 from storages.interface import SessionStore, TraceStore
 from storages.postgres.models import (
@@ -63,27 +63,26 @@ from storages.postgres.models import (
 
 logger = logging.getLogger(__name__)
 
+# Env-var names the OTel config maps to — the values are read through
+# `ObservabilitySettings` (observability/settings.py), not `os.environ`; these
+# name the same vars so tests can set/clear them and readers see the mapping.
 _ENV_FLAG = "OTEL_TRACING_ENABLED"
 _SAMPLE_RATE_ENV = "OTEL_SAMPLE_RATE"
-# Traces are for debugging, and a chat turn's tree is large; 10% is enough to
-# characterise behaviour without paying to store every one. Deliberately
-# *not* applied to llm_usage/trace_scores (ADR 0021).
-_DEFAULT_OTEL_SAMPLE_RATE = 0.1
+_OTLP_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
 # Stamped onto every span inside a step-run by HatchetInstrumentor.
 _HATCHET_RUN_ID_ATTR = "hatchet.workflow_run_id"
-_OTLP_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
 # The OTLP/HTTP signal path the collector (Jaeger's receiver) listens on. Per
 # the OTel spec, `OTEL_EXPORTER_OTLP_ENDPOINT` is a *base* URL to which this is
 # appended; the HTTP exporter, when handed an explicit `endpoint=`, uses it
 # verbatim instead — so a bare `http://host:4318` would POST to `/` and 404,
 # and BatchSpanProcessor swallows that silently (no spans, no error). We
-# normalize the base URL to spare that trap.
+# normalize the base URL to spare that trap. (Protocol constant, not config.)
 _OTLP_TRACES_PATH = "/v1/traces"
-_TRACER_NAME = "ai_tutor"
-# `service.name` on the exported resource — what Jaeger's service dropdown shows.
-# Distinct from the instrumentation-scope tracer name (`_TRACER_NAME`).
-_SERVICE_NAME = "business-rag"
-_SESSION_ATTR = "ai_tutor.session_id"
+# Instrumentation-scope tracer name — an internal span-source identifier,
+# distinct from the exported resource's `service.name` (that's config, read
+# from `ObservabilitySettings.otel_service_name`).
+_TRACER_NAME = "business-rag"
+_SESSION_ATTR = "business-rag.session_id"
 _RESERVED_ATTRS = {_SESSION_ATTR, SPAN_KIND_ATTR}
 
 TraceStoreFactory = Callable[[], AbstractAsyncContextManager[TraceStore]]
@@ -99,7 +98,7 @@ T = TypeVar("T")
 
 
 def _enabled() -> bool:
-    return bool(os.environ.get(_ENV_FLAG))
+    return get_observability_settings().otel_tracing_enabled
 
 
 def tracing_enabled() -> bool:
@@ -111,21 +110,14 @@ def tracing_enabled() -> bool:
 
 
 def _otel_sample_rate() -> float:
-    """Fraction of *traces* to export to Jaeger, in `[0.0, 1.0]`. Unset or
-    unparsable defaults to `_DEFAULT_OTEL_SAMPLE_RATE` — same fail-open
-    stance as every other best-effort function in this module.
+    """Fraction of *traces* to export to Jaeger, in `[0.0, 1.0]` — read from
+    `ObservabilitySettings.otel_sample_rate`, which clamps/fails-open on a
+    typo'd env.
 
     Applies to the OTLP export only. `llm_usage`/`trace_scores` are written
     for every session regardless: this knob trades away debugging detail,
     never billing or quality data (ADR 0021)."""
-    raw = os.environ.get(_SAMPLE_RATE_ENV)
-    if raw is None:
-        return _DEFAULT_OTEL_SAMPLE_RATE
-    try:
-        rate = float(raw)
-    except ValueError:
-        return _DEFAULT_OTEL_SAMPLE_RATE
-    return min(max(rate, 0.0), 1.0)
+    return get_observability_settings().otel_sample_rate
 
 
 def _instrument_hatchet(provider: TracerProvider) -> None:
@@ -192,7 +184,8 @@ def configure(
     # data ADR 0021 says must be complete. Sampling is instead applied only to
     # the OTLP/Jaeger export (`_add_otlp_span_processor`), so every span still
     # reaches `UsageSpanProcessor` while only a fraction ships to Jaeger.
-    provider = TracerProvider(resource=Resource.create({"service.name": _SERVICE_NAME}))
+    service_name = get_observability_settings().otel_service_name
+    provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
     provider.add_span_processor(UsageSpanProcessor(trace_store_factory))
     _add_otlp_span_processor(provider)
     _provider = provider
@@ -208,7 +201,7 @@ def _add_otlp_span_processor(provider: TracerProvider) -> None:
     `_ENV_FLAG` above — if unset, so tests and local dev never try to reach a
     collector; the `llm_usage`/`trace_scores` writes are unaffected either
     way."""
-    endpoint = os.environ.get(_OTLP_ENDPOINT_ENV)
+    endpoint = get_observability_settings().otel_exporter_otlp_endpoint
     if not endpoint:
         return
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter

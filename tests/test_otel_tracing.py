@@ -32,6 +32,7 @@ from agents.flows.rag_flow import RagFlow
 from agents.state import RagState
 from evals.runner import EvalCase, run_golden_set
 from observability import otel
+from observability.settings import DEFAULT_OTEL_SAMPLE_RATE
 from storages.postgres.models import SpanKind, TraceSession, TraceSessionKind
 from storages.postgres.store import PostgresSessionStore, PostgresTraceStore
 
@@ -619,7 +620,7 @@ class TestOtelSampling:
 
     def test_unset_rate_defaults_to_ten_percent(self, monkeypatch):
         monkeypatch.delenv(otel._SAMPLE_RATE_ENV, raising=False)
-        assert otel._otel_sample_rate() == otel._DEFAULT_OTEL_SAMPLE_RATE
+        assert otel._otel_sample_rate() == DEFAULT_OTEL_SAMPLE_RATE
 
     def test_rate_is_clamped_to_valid_range(self, monkeypatch):
         monkeypatch.setenv(otel._SAMPLE_RATE_ENV, "5")
@@ -629,7 +630,7 @@ class TestOtelSampling:
 
     def test_unparsable_rate_defaults(self, monkeypatch):
         monkeypatch.setenv(otel._SAMPLE_RATE_ENV, "not-a-float")
-        assert otel._otel_sample_rate() == otel._DEFAULT_OTEL_SAMPLE_RATE
+        assert otel._otel_sample_rate() == DEFAULT_OTEL_SAMPLE_RATE
 
     async def test_session_opens_regardless_of_sample_rate(
         self, monkeypatch, sqlite_trace_store_factory, sqlite_session_store_factory
