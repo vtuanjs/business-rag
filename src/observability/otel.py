@@ -72,6 +72,13 @@ _DEFAULT_OTEL_SAMPLE_RATE = 0.1
 # Stamped onto every span inside a step-run by HatchetInstrumentor.
 _HATCHET_RUN_ID_ATTR = "hatchet.workflow_run_id"
 _OTLP_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
+# The OTLP/HTTP signal path the collector (Jaeger's receiver) listens on. Per
+# the OTel spec, `OTEL_EXPORTER_OTLP_ENDPOINT` is a *base* URL to which this is
+# appended; the HTTP exporter, when handed an explicit `endpoint=`, uses it
+# verbatim instead — so a bare `http://host:4318` would POST to `/` and 404,
+# and BatchSpanProcessor swallows that silently (no spans, no error). We
+# normalize the base URL to spare that trap.
+_OTLP_TRACES_PATH = "/v1/traces"
 _TRACER_NAME = "ai_tutor"
 # `service.name` on the exported resource — what Jaeger's service dropdown shows.
 # Distinct from the instrumentation-scope tracer name (`_TRACER_NAME`).
@@ -209,10 +216,25 @@ def _add_otlp_span_processor(provider: TracerProvider) -> None:
 
     provider.add_span_processor(
         _TraceSampledProcessor(
-            BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)),
+            BatchSpanProcessor(OTLPSpanExporter(endpoint=_normalize_otlp_endpoint(endpoint))),
             rate=_otel_sample_rate(),
         )
     )
+
+
+def _normalize_otlp_endpoint(endpoint: str) -> str:
+    """Append the `/v1/traces` signal path to a base OTLP/HTTP URL so the
+    intuitive `OTEL_EXPORTER_OTLP_ENDPOINT=http://host:4318` works, while
+    leaving a value that already targets the path (or any other explicit path)
+    untouched — see `_OTLP_TRACES_PATH`."""
+    trimmed = endpoint.rstrip("/")
+    if trimmed.endswith(_OTLP_TRACES_PATH):
+        return trimmed
+    from urllib.parse import urlsplit
+
+    # Only the bare base form (host[:port], no path) gets the path appended; a
+    # caller who set some other explicit path meant it, so pass that through.
+    return trimmed + _OTLP_TRACES_PATH if not urlsplit(trimmed).path else endpoint
 
 
 # 2^64 — `trace_id`'s low 64 bits, the space the ratio decision is drawn from

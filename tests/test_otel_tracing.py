@@ -236,6 +236,16 @@ class TestSpanProcessorWiring:
     export is additive, gated on `OTEL_EXPORTER_OTLP_ENDPOINT`
     (`_add_otlp_span_processor`)."""
 
+    @pytest.fixture(autouse=True)
+    def _no_hatchet_instrumentation(self, monkeypatch):
+        """`configure()` also calls `_instrument_hatchet`, which adds a
+        `HatchetInstrumentor` span processor whenever `has_real_token()` is
+        true — and that reads `HATCHET_CLIENT_TOKEN` from the `.env` *file*, so
+        a dev with a real token would see an extra processor these count
+        assertions don't expect. Neutralize it so this class tests only the
+        OTLP wiring, matching the keyless CI environment."""
+        monkeypatch.setattr(otel, "_instrument_hatchet", lambda provider: None)
+
     def test_no_otlp_processor_when_endpoint_unset(self, monkeypatch, sqlite_trace_store_factory):
         monkeypatch.delenv(otel._OTLP_ENDPOINT_ENV, raising=False)
         otel.configure(trace_store_factory=sqlite_trace_store_factory)
@@ -252,6 +262,23 @@ class TestSpanProcessorWiring:
         # The OTLP export is wrapped in the per-trace sampling filter, so usage
         # stays 100% while Jaeger only gets a fraction (ADR 0021).
         assert isinstance(processors[1], otel._TraceSampledProcessor)
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            # A bare base URL gains the signal path (Jaeger 404s a POST to `/`).
+            ("http://localhost:4318", "http://localhost:4318/v1/traces"),
+            ("http://localhost:4318/", "http://localhost:4318/v1/traces"),
+            # Already-correct paths pass through (no double-append).
+            ("http://localhost:4318/v1/traces", "http://localhost:4318/v1/traces"),
+            ("http://localhost:4318/v1/traces/", "http://localhost:4318/v1/traces"),
+            # An explicit non-default path (e.g. a collector behind a prefix) is
+            # the caller's intent — left untouched.
+            ("http://gw/otel", "http://gw/otel"),
+        ],
+    )
+    def test_normalize_otlp_endpoint(self, raw, expected):
+        assert otel._normalize_otlp_endpoint(raw) == expected
 
 
 class TestUsageAndScoresWritten:
