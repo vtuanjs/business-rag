@@ -20,6 +20,7 @@ import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from observability.otel import span, traced, update_current_span
 from retrieval.dense import dense_search
 from retrieval.embed import embed_query
 from retrieval.fuse import FusedResult, reciprocal_rank_fusion
@@ -27,6 +28,7 @@ from retrieval.graph import graph_search
 from retrieval.rerank import RerankOutcome, get_reranker
 from settings import RagSettings
 from storages.interface import ChunkStore, EntityStore
+from storages.postgres.models import SpanKind
 
 
 @dataclass
@@ -64,56 +66,94 @@ async def retrieve_chunks(
     # serializes per-process anyway (`ai_gateway.embeddings._MODEL_LOCKS`).
     # `None` (the model is unavailable) is passed through unchanged — both
     # channels already degrade to an empty list on it.
-    query_embedding = await embed_query(query)
+    with span("retrieval.embed_query", kind=SpanKind.EMBEDDING):
+        query_embedding = await embed_query(query)
 
+    # Every channel is awaited inside its own span (`traced`) so the waterfall
+    # attributes the wall-clock time to the channel that actually spent it —
+    # they run concurrently, so the parent's duration is just the slowest one
+    # and says nothing about which that was.
     labels: list[str] = ["dense", "sparse"]
     tasks = [
-        dense_search(
-            query,
-            chunk_store=chunk_store,
-            limit=settings.retrieval_dense_limit,
-            principal_ids=principal_ids,
-            embedding=query_embedding,
+        traced(
+            "retrieval.dense",
+            dense_search(
+                query,
+                chunk_store=chunk_store,
+                limit=settings.retrieval_dense_limit,
+                principal_ids=principal_ids,
+                embedding=query_embedding,
+            ),
+            kind=SpanKind.RETRIEVAL,
         ),
-        chunk_store.sparse_search(
-            query=query, limit=settings.retrieval_sparse_limit, principal_ids=principal_ids
+        traced(
+            "retrieval.sparse",
+            chunk_store.sparse_search(
+                query=query, limit=settings.retrieval_sparse_limit, principal_ids=principal_ids
+            ),
+            kind=SpanKind.RETRIEVAL,
         ),
     ]
     if settings.graph_retrieval_enabled:
         labels.append("graph")
         tasks.append(
-            graph_search(
-                query,
-                entity_store=entity_store,
-                entity_limit=settings.graph_retrieval_entity_limit,
-                hops=settings.graph_retrieval_hops,
-                chunk_limit=settings.graph_retrieval_chunk_limit,
-                cross_document=settings.graph_retrieval_cross_document,
-                fuzzy=settings.graph_retrieval_fuzzy,
-                fuzzy_threshold=settings.graph_retrieval_fuzzy_threshold,
-                principal_ids=principal_ids,
-                embedding=query_embedding,
+            traced(
+                "retrieval.graph",
+                graph_search(
+                    query,
+                    entity_store=entity_store,
+                    entity_limit=settings.graph_retrieval_entity_limit,
+                    hops=settings.graph_retrieval_hops,
+                    chunk_limit=settings.graph_retrieval_chunk_limit,
+                    cross_document=settings.graph_retrieval_cross_document,
+                    fuzzy=settings.graph_retrieval_fuzzy,
+                    fuzzy_threshold=settings.graph_retrieval_fuzzy_threshold,
+                    principal_ids=principal_ids,
+                    embedding=query_embedding,
+                ),
+                kind=SpanKind.RETRIEVAL,
             )
         )
-    for expanded in extra_queries:
+    # Numbered per expanded query: they're separate dense searches with
+    # different latencies, and an unnumbered name makes N identical rows.
+    for index, expanded in enumerate(extra_queries):
         labels.append("expansion")
         tasks.append(
-            dense_search(
-                expanded,
-                chunk_store=chunk_store,
-                limit=settings.retrieval_dense_limit,
-                principal_ids=principal_ids,
+            traced(
+                f"retrieval.expansion[{index}]",
+                dense_search(
+                    expanded,
+                    chunk_store=chunk_store,
+                    limit=settings.retrieval_dense_limit,
+                    principal_ids=principal_ids,
+                ),
+                kind=SpanKind.RETRIEVAL,
             )
         )
     gathered = await asyncio.gather(*tasks, return_exceptions=True)
 
     result_lists: list[list] = []
     counts = {"dense": 0, "sparse": 0, "graph": 0, "expansion": 0}
+    failures: dict[str, str] = {}
     for label, res in zip(labels, gathered):
-        rows = res if not isinstance(res, BaseException) else []
+        if isinstance(res, BaseException):
+            # A channel degrading to [] is invisible in the counts alone —
+            # an empty channel and a broken one look identical.
+            failures[label] = f"{type(res).__name__}: {res}"
+            rows = []
+        else:
+            rows = res
         result_lists.append(rows)
         counts[label] += len(rows)
-    fused = reciprocal_rank_fusion(*result_lists)
+    with span("retrieval.fuse", kind=SpanKind.RETRIEVAL):
+        fused = reciprocal_rank_fusion(*result_lists)
+    update_current_span(
+        metadata={
+            **{f"{label}_count": count for label, count in counts.items()},
+            "fused_count": len(fused),
+            "channel_failures": failures or "none",
+        }
+    )
     # Truncate *after* fusion, not per channel: RRF needs each channel's full
     # ranking to score agreement across them, but the cross-encoder — the
     # expensive step — only needs the head that could plausibly survive into
@@ -123,5 +163,19 @@ async def retrieve_chunks(
         if settings.retrieval_rerank_candidates > 0
         else fused
     )
-    rerank = await get_reranker().rerank(query, candidates, top_k=settings.retrieval_rerank_top_k)
+    # The cross-encoder is the pipeline's CPU-bound hot spot (tens of ms per
+    # pair, bounded by `rerank_max_concurrency`), so its own span — with the
+    # candidate count that drives the cost — is the first thing to look at
+    # when retrieval is slow.
+    with span("retrieval.rerank", kind=SpanKind.RETRIEVAL):
+        update_current_span(
+            metadata={
+                "candidate_count": len(candidates),
+                "top_k": settings.retrieval_rerank_top_k,
+            }
+        )
+        rerank = await get_reranker().rerank(
+            query, candidates, top_k=settings.retrieval_rerank_top_k
+        )
+        update_current_span(metadata={"reranked": rerank.reranked})
     return RetrievalOutcome(rerank=rerank, fused=fused, counts=counts)

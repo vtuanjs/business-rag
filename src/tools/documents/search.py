@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from observability.otel import (
     observe,
     score_current_trace,
+    span,
     tracing_enabled,
     update_current_observation,
     update_current_span,
@@ -134,6 +135,7 @@ def _format_results(
     return "\n\n".join(lines)
 
 
+@observe(name="query_expansion", kind=SpanKind.FLOW_METHOD)
 async def _expand_query(query: str, settings: RagSettings) -> list[str]:
     """Query transformation (Feature: query rewriting + HyDE). Returns the
     *extra* query strings to dense-search alongside the original — alternate
@@ -159,6 +161,10 @@ async def _expand_query(query: str, settings: RagSettings) -> list[str]:
     ]
     if settings.hyde_enabled and output.hypothetical_document.strip():
         extras.append(output.hypothetical_document.strip())
+    # The rewritten queries themselves, not just how many: a bad expansion is
+    # a common cause of "retrieval returned nothing relevant", and it's
+    # otherwise invisible from the outside.
+    update_current_span(metadata={"expanded_queries": json.dumps(extras)})
     return extras
 
 
@@ -222,11 +228,13 @@ async def _search(query: str) -> str:
         outcome = retrieval.rerank
         reranked = outcome.results
         try:
-            titles = await _document_titles(reranked)
+            with span("citation_titles", kind=SpanKind.RETRIEVAL):
+                titles = await _document_titles(reranked)
         except Exception:  # noqa: BLE001 — a title lookup failure must not sink the search
             titles = {}
         try:
-            as_of = await _as_of_dates(reranked)
+            with span("citation_as_of_dates", kind=SpanKind.RETRIEVAL):
+                as_of = await _as_of_dates(reranked)
         except Exception:  # noqa: BLE001 — same: undated citations beat no answer
             as_of = {}
         # Confidence gating: only a real cross-encoder pass yields a calibrated

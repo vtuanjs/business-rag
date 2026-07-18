@@ -738,7 +738,12 @@ class SpanKind(StrEnum):
     embedding-ranked vector lookup over `AiToolExemplar`
     (`ToolRouter._retrieve`) that ranks tools within the confirmed domain;
     `RETRIEVAL` the `search_documents` tool's dense+sparse+RRF+rerank
-    pipeline (`tools.documents.search`); `INGESTION` one document file's
+    pipeline (`tools.documents.search`) and each step within it (per-channel
+    search, fusion, rerank); `EMBEDDING` one successful embedding pass
+    (the query embed shared by the dense/graph channels, the router's
+    exemplar lookups) — distinct from `EMBEDDING_FAILURE`, which is the
+    failure-only span the exporter derives a score from;
+    `INGESTION` one document file's
     parse/chunk/enrich/embed pipeline (`ingestion.sync.sync_document_file`);
     `EMBEDDING_FAILURE` one failed `ai_gateway.embeddings.embed_text` model
     attempt — failures only, since an embed runs per query per channel (and per
@@ -761,6 +766,7 @@ class SpanKind(StrEnum):
     AI_TOOL_DOMAIN_EXEMPLARS = "AI_TOOL_DOMAIN_EXEMPLARS"
     AI_TOOL_EXEMPLARS = "AI_TOOL_EXEMPLARS"
     RETRIEVAL = "RETRIEVAL"
+    EMBEDDING = "EMBEDDING"
     INGESTION = "INGESTION"
     EMBEDDING_FAILURE = "EMBEDDING_FAILURE"
     CHAT = "CHAT"

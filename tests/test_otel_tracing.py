@@ -538,8 +538,12 @@ class TestSpanTreeExportedToJaeger:
         assert selection.domain_matched is True
 
         spans = {s.name: s for s in exporter.get_finished_spans()}
-        assert spans["select_tools"].attributes["metadata.router_domain_id"] == "business_data"
-        assert spans["select_tools"].attributes["metadata.router_confidence"] == "0.9"
+        # The Layer-1b verdict lands on the classify span, the step that
+        # produced it — not on the whole-routing parent.
+        assert (
+            spans["tool_domain_classify"].attributes["metadata.router_domain_id"] == "business_data"
+        )
+        assert spans["tool_domain_classify"].attributes["metadata.router_confidence"] == "0.9"
         assert (
             spans["tool_domain_retrieval"].attributes["metadata.domain_candidates"]
             == "['business_data']"
@@ -547,6 +551,87 @@ class TestSpanTreeExportedToJaeger:
         assert (
             spans["tool_exemplar_retrieval"].attributes["metadata.tool_candidates"]
             == "['query_business_data']"
+        )
+
+    async def test_retrieval_channels_each_get_their_own_span(
+        self, monkeypatch, sqlite_trace_store_factory, in_memory_spans
+    ):
+        """Every retrieval channel is awaited inside its own span, so the
+        waterfall shows which one spent the time — they run concurrently, so
+        the parent's duration is only the slowest and names none of them."""
+        from retrieval.pipeline import retrieve_chunks
+        from settings import RagSettings
+        from tests.test_retrieval_pipeline import _FakeChunkStore, _install, _StubReranker
+
+        monkeypatch.setenv(otel._ENV_FLAG, "1")
+        otel.configure(trace_store_factory=sqlite_trace_store_factory)
+        exporter = in_memory_spans()
+        _install(monkeypatch, dense_calls=[], graph_calls=[], reranker=_StubReranker())
+
+        await retrieve_chunks(
+            "q",
+            settings=RagSettings(_env_file=None, graph_retrieval_enabled=True),
+            chunk_store=_FakeChunkStore(),
+            entity_store=object(),
+            extra_queries=["alt", "hyde"],
+        )
+
+        spans = {s.name: s for s in exporter.get_finished_spans()}
+        for name in (
+            "retrieval.embed_query",
+            "retrieval.dense",
+            "retrieval.sparse",
+            "retrieval.graph",
+            "retrieval.expansion[0]",
+            "retrieval.expansion[1]",
+            "retrieval.fuse",
+            "retrieval.rerank",
+        ):
+            assert name in spans, f"missing step span {name}"
+        assert spans["retrieval.rerank"].attributes["metadata.top_k"] == "5"
+        assert spans["retrieval.rerank"].attributes["metadata.reranked"] == "True"
+
+    async def test_router_steps_are_timed_separately_under_their_layer(
+        self, monkeypatch, sqlite_trace_store_factory, in_memory_spans
+    ):
+        """Each routing layer's embed and catalog lookup get their own span, so
+        a slow layer can be attributed to one or the other rather than showing
+        up as one opaque `tool_domain_retrieval` bar."""
+        from modules.router import RouterOutput
+        from tests.test_tool_router import ScriptedGateway as RouterScriptedGateway
+        from tests.test_tool_router import _stub_layers
+        from tools.router import ToolRouter
+
+        monkeypatch.setenv(otel._ENV_FLAG, "1")
+        otel.configure(trace_store_factory=sqlite_trace_store_factory)
+        exporter = in_memory_spans()
+        _stub_layers(
+            monkeypatch,
+            domain_candidates=["business_data"],
+            tool_names=["query_business_data"],
+        )
+        gw = RouterScriptedGateway(
+            [RouterOutput(reasoning="r", domain_id="business_data", confidence=0.9)]
+        )
+
+        await ToolRouter(gateway=gw).select_tools(query="how many orders?")
+
+        spans = {s.name: s for s in exporter.get_finished_spans()}
+        for name in (
+            "tool_domain_embed",
+            "tool_domain_catalog_search",
+            "tool_domain_confirm",
+            "tool_exemplar_embed",
+            "tool_exemplar_catalog_search",
+        ):
+            assert name in spans, f"missing step span {name}"
+        assert (
+            spans["tool_domain_embed"].parent.span_id
+            == spans["tool_domain_retrieval"].context.span_id
+        )
+        assert (
+            spans["tool_exemplar_embed"].parent.span_id
+            == spans["tool_exemplar_retrieval"].context.span_id
         )
 
 

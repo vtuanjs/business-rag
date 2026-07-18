@@ -34,8 +34,8 @@ import asyncio
 import functools
 import inspect
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Literal, ParamSpec, TypeVar
@@ -643,6 +643,39 @@ def observe(
         return sync_wrapper
 
     return decorator
+
+
+@contextmanager
+def span(name: str, *, kind: SpanKind = SpanKind.FLOW_METHOD) -> Iterator[None]:
+    """`observe` as a block instead of a decorator — for instrumenting a *step
+    inside* a function without splitting it into one function per step. Same
+    no-op-when-unconfigured, never-swallow contract.
+
+    This is what makes a step's own wall-clock time visible: an awaited call
+    inside a larger span otherwise contributes only to the parent's duration,
+    so a trace shows "retrieval took 4s" with no way to tell which channel
+    spent it."""
+    tracer = _tracer()
+    if tracer is None:
+        yield
+        return
+    with tracer.start_as_current_span(name) as sp:
+        _stamp_session(sp, kind)
+        try:
+            yield
+        except Exception as exc:
+            sp.set_status(Status(StatusCode.ERROR, str(exc)))
+            raise
+
+
+async def traced(name: str, coro: Awaitable[T], *, kind: SpanKind = SpanKind.FLOW_METHOD) -> T:
+    """Await `coro` inside its own span. Exists for `asyncio.gather` fan-outs
+    (the retrieval channels), where the concurrent steps are awaitables rather
+    than call sites a decorator or `with` block can wrap — without it, N
+    concurrent channels collapse into one opaque parent span and the slow one
+    is unidentifiable."""
+    with span(name, kind=kind):
+        return await coro
 
 
 def _stamp_session(span: Span, kind: SpanKind) -> None:

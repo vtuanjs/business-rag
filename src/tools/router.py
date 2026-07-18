@@ -64,7 +64,7 @@ from modules.router import (
     ToolDomainChoice,
     default_router_config,
 )
-from observability.otel import observe, score_current_trace, update_current_span
+from observability.otel import observe, score_current_trace, span, update_current_span
 from settings import get_settings as get_rag_settings
 from status import StatusStage, emit_status
 from task_type import TaskType
@@ -178,6 +178,7 @@ class ToolRouter:
 
         return ToolSelection(tools=[*tools, search_documents], domain_matched=True, domain=domain)
 
+    @observe(name="tool_domain_classify", kind=SpanKind.ROUTING)
     async def _classify(self, query: str) -> ToolDomain | None:
         candidates = await self._retrieve_domain_candidates(query)
         if not candidates:
@@ -187,15 +188,18 @@ class ToolRouter:
         model_chain = settings.model_chain_for(TaskType.ROUTER, input_chars=len(query))
         module = RouterModule(default_router_config(model_chain), gateway=self.gateway)
         try:
-            output = await module.run(
-                RouterInput(
-                    query=query,
-                    domains=[
-                        ToolDomainChoice(domain_id=g.value, description=TOOL_DOMAIN_DESCRIPTIONS[g])
-                        for g in candidates
-                    ],
+            with span("tool_domain_confirm", kind=SpanKind.ROUTING):
+                output = await module.run(
+                    RouterInput(
+                        query=query,
+                        domains=[
+                            ToolDomainChoice(
+                                domain_id=g.value, description=TOOL_DOMAIN_DESCRIPTIONS[g]
+                            )
+                            for g in candidates
+                        ],
+                    )
                 )
-            )
         except GatewayError as exc:
             logger.warning("tool router: confirmation unavailable, domain not found: %s", exc)
             _emit_router_degraded(RouterDegradedCause.CONFIRM_UNAVAILABLE)
@@ -221,13 +225,18 @@ class ToolRouter:
     async def _retrieve_domain_candidates(self, query: str) -> list[ToolDomain]:
         settings = get_rag_settings()
         try:
-            embedding = await embed_text(query)
-            async with get_tool_domain_catalog_store() as store:
-                names = await store.retrieve(
-                    allowed_domain_ids=_ALL_DOMAIN_IDS,
-                    embedding=embedding,
-                    limit=settings.domain_retrieval_limit,
-                )
+            # Split so the trace separates "the embedding model was slow" from
+            # "the catalog vector search was slow" — the two failure modes have
+            # nothing in common but were previously one opaque span.
+            with span("tool_domain_embed", kind=SpanKind.EMBEDDING):
+                embedding = await embed_text(query)
+            with span("tool_domain_catalog_search", kind=SpanKind.AI_TOOL_DOMAIN_EXEMPLARS):
+                async with get_tool_domain_catalog_store() as store:
+                    names = await store.retrieve(
+                        allowed_domain_ids=_ALL_DOMAIN_IDS,
+                        embedding=embedding,
+                        limit=settings.domain_retrieval_limit,
+                    )
         except Exception as exc:  # noqa: BLE001 — best-effort; degrade to "not found"
             logger.warning("tool router: domain catalog retrieval failed: %s", exc)
             _emit_router_degraded(RouterDegradedCause.DOMAIN_CATALOG_ERROR)
@@ -245,13 +254,15 @@ class ToolRouter:
     async def _retrieve(self, query: str, domain: ToolDomain) -> list[str]:
         settings = get_rag_settings()
         try:
-            embedding = await embed_text(query)
-            async with get_tool_catalog_store() as store:
-                names = await store.retrieve(
-                    domain_id=domain.value,
-                    embedding=embedding,
-                    limit=settings.tool_retrieval_limit,
-                )
+            with span("tool_exemplar_embed", kind=SpanKind.EMBEDDING):
+                embedding = await embed_text(query)
+            with span("tool_exemplar_catalog_search", kind=SpanKind.AI_TOOL_EXEMPLARS):
+                async with get_tool_catalog_store() as store:
+                    names = await store.retrieve(
+                        domain_id=domain.value,
+                        embedding=embedding,
+                        limit=settings.tool_retrieval_limit,
+                    )
         except Exception as exc:  # noqa: BLE001 — best-effort; degrade to caller fallback
             logger.warning("tool router: catalog retrieval failed, falling back: %s", exc)
             _emit_router_degraded(RouterDegradedCause.TOOL_CATALOG_ERROR)
