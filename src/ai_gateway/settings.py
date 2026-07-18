@@ -368,6 +368,14 @@ class Settings(BaseSettings):
     ollama_base_url: str = Field(default=OLLAMA_CLOUD_BASE_URL, validation_alias="OLLAMA_API_URL")
     ollama_api_key: str = Field(default="", validation_alias="OLLAMA_API_KEY")
 
+    # Base URL of the Ollama server used for RAG *embeddings* (nomic-embed-text),
+    # distinct from `ollama_base_url` above (Ollama Cloud, for the chat fallback
+    # chains). Points at the local/Docker Ollama that `just up` runs. Only
+    # consulted when a `RAG_EMBEDDING_MODEL_CHAIN` entry uses the `ollama:`
+    # provider (`ai_gateway.embeddings.build_embeddings_model`); the default
+    # in-process HuggingFace path ignores it. Env: OLLAMA_EMBED_BASE_URL.
+    ollama_embed_base_url: str = Field(default="http://localhost:11434")
+
     # Every fallback chain in the gateway, in one place — see
     # `_default_model_chains`'s docstring for the full rationale per chain.
     # Configurable via env, e.g.
@@ -407,6 +415,20 @@ class Settings(BaseSettings):
     # dominant lever on rerank latency; raise only if candidates are genuinely
     # longer and the extra tokens carry signal. Env: RERANKER_MAX_LENGTH.
     reranker_max_length: int = 512
+
+    # Optional remote reranker — the base URL of a HuggingFace TEI server
+    # exposing /rerank (run natively via `just tei-up`, or as a GPU container in
+    # production). When set, `ai_gateway.reranking.rerank_scores` scores pairs
+    # over HTTP instead of loading the in-process CrossEncoder; unset (default) =
+    # in-process. On any HTTP failure it degrades to the local pass, then to
+    # unreranked — the never-raise contract holds across both hops, so this is a
+    # latency lever, not a hard dependency. Env: RERANKER_ENDPOINT.
+    reranker_endpoint: str | None = None
+
+    # Per-request wall-clock cap for a remote rerank call (seconds). Larger than
+    # a single embed: a rerank scores a whole candidate list in one request.
+    # Env: RERANK_REQUEST_TIMEOUT_SECONDS.
+    rerank_request_timeout_seconds: float = 60.0
 
     # Circuit breaker tuning (per model). circuit_recovery_seconds is how
     # long an OPEN circuit stays open before a probe (HALF_OPEN) is allowed

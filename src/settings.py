@@ -225,13 +225,19 @@ class RagSettings(BaseSettings):
     # Dedicated embedding model chain for RAG document/figure chunks —
     # distinct from ai_gateway.embeddings' default chain (used by the tool/
     # example/criteria catalogs, 384-dim) since chunk embeddings use a larger
-    # model at a different dimension (see
-    # storages.postgres.models.RAG_EMBEDDING_DIM). nomic-embed-text-v1.5 is
-    # asymmetric — ai_gateway.embeddings applies its "search_document: "/
-    # "search_query: " task prefixes automatically, keyed off this model name.
-    # Configurable via env: RAG_EMBEDDING_MODEL_CHAIN.
+    # model at a different (1024) dimension (see
+    # storages.postgres.models.RAG_EMBEDDING_DIM). bge-m3 is multilingual
+    # (100+ languages incl. Vietnamese/Japanese/Chinese) — the reason it's the
+    # default over an English-centric model like nomic-embed-text — and
+    # symmetric, so no query/document task prefix is applied (unlike nomic; see
+    # ai_gateway.embeddings._is_nomic). It pairs with the bge-reranker-v2-m3
+    # reranker, keeping retrieval and reranking linguistically consistent.
+    # Configurable via env: RAG_EMBEDDING_MODEL_CHAIN — e.g.
+    # '["ollama:bge-m3"]' to serve it from Ollama instead of in-process. Keep
+    # the chain single-backend: quantized (Ollama) and fp32 (in-process) vectors
+    # differ, so mixing them corrupts the embedding space.
     rag_embedding_model_chain: list[str] = Field(
-        default_factory=lambda: ["huggingface_embed:nomic-ai/nomic-embed-text-v1.5"]
+        default_factory=lambda: ["huggingface_embed:BAAI/bge-m3"]
     )
 
     # Cross-encoder reranker model used by retrieval.rerank after RRF fusion.

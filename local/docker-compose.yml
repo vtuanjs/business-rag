@@ -141,6 +141,15 @@ services:
     volumes:
       - hatchetconfig:/config
 
+  # NB: Ollama (the RAG embedding server) is deliberately NOT a container here —
+  # it runs natively via mise (`ollama` in mise.toml, started by `just
+  # ollama-up`). On a Mac that's the whole point: a Linux container gets no
+  # Metal, so a dockerised Ollama is CPU-only, while the native binary is
+  # GPU-accelerated. The app reaches it on localhost:11434 (OLLAMA_EMBED_BASE_URL);
+  # the containerised backend/worker below reach the host via
+  # host.docker.internal. In production Ollama runs as a container with the
+  # nvidia runtime — same API and model, so nothing in `src/` changes.
+
   # Jaeger — self-hosted trace visualization UI, opt-in via the "obs" profile
   # (`just up-obs`, same "profiles: [...]" opt-in shape as "app" below) —
   # plain `just up` does not start it, since day-to-day debugging is already
@@ -318,10 +327,19 @@ services:
       # the host, wrong from inside the compose network). ClientConfig reads
       # env with prefix HATCHET_CLIENT_, so this overrides just the address.
       HATCHET_CLIENT_HOST_PORT: hatchet:7077
+      # Ollama runs natively on the host (see the note above the jaeger block),
+      # so reach it through host.docker.internal rather than the compose network
+      # — the mounted .env's localhost:11434 is right for a host-run `just dev`
+      # but resolves to the container itself here. Reranking is in-process.
+      OLLAMA_EMBED_BASE_URL: http://host.docker.internal:11434
       # Web is a separate origin (nginx on :8000, see below) — the browser
       # calls this backend directly (web/src/lib/config.js), so it needs
       # CORS to allow that origin with credentials (refresh-token cookie).
       CORS_ALLOWED_ORIGINS: '["http://localhost:8000"]'
+    # Lets the container resolve the host-run Ollama (already works on Docker
+    # Desktop/Colima; needed explicitly on Linux) — same as prometheus above.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "3000:3000"
 
@@ -357,6 +375,11 @@ services:
       REDIS_URL: redis://redis:6379/0
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
       HATCHET_CLIENT_HOST_PORT: hatchet:7077
+      # See the backend service above. The worker runs ingestion (the heaviest
+      # embedding load), so it leans on the ollama embedding server the most.
+      OLLAMA_EMBED_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 
   # Web — nginx serving the built React UI. No proxy config: the browser
   # calls the backend directly at VITE_API_URL (baked in at build time, see

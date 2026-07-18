@@ -52,7 +52,7 @@ EmbeddingType = Vector(EMBEDDING_DIM).with_variant(JSON(), "sqlite")
 # EMBEDDING_DIM above (the tool/criteria catalogs' 384-dim all-MiniLM-L6-v2
 # embeddings): a larger long-context model suits document retrieval better,
 # and the two embedding spaces are never compared against each other.
-RAG_EMBEDDING_DIM = 768
+RAG_EMBEDDING_DIM = 1024
 
 # `Chunk.embedding`/`Figure.embedding`'s column type: `halfvec` (half-
 # precision) rather than `vector` — roughly half the storage of `Vector` for
@@ -561,7 +561,7 @@ class Entity(SQLModel, table=True):
     `embedding` (of `name` + `description`) is the graph's entry point for
     retrieval (ADR 0017): a query embedding matches nearest entities, which
     are then expanded one hop over `entity_relations` and resolved to their
-    source chunks via `chunk_entities`. Same 768-dim RAG space as `Chunk`/
+    source chunks via `chunk_entities`. Same 1024-dim RAG space as `Chunk`/
     `Figure`; best-effort like the extraction itself — a null embedding just
     means this entity is unreachable by graph search, never a hard failure."""
 

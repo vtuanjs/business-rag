@@ -56,6 +56,33 @@ def _load_cross_encoder(model_name: str) -> _CrossEncoderLike:
     return CrossEncoder(model_name, max_length=get_settings().reranker_max_length)
 
 
+async def _rerank_remote(
+    base_url: str, pairs: list[tuple[str, str]], timeout: float
+) -> list[float]:
+    """Score pairs over HTTP via a HuggingFace TEI `/rerank` server, instead of
+    the in-process CrossEncoder. TEI's `/rerank` takes one query plus many texts,
+    so this assumes every pair shares the same query — which the one live caller
+    (`retrieval.rerank`) always satisfies; `rerank_scores` guards that before
+    calling here. TEI returns `[{"index": i, "score": s}, ...]` sorted by score,
+    so the scores are re-scattered back into input order. Kept in `ai_gateway`
+    (model access stays here); `httpx` is already a dependency. Raises on
+    transport/HTTP error — `rerank_scores` catches it and falls back to local."""
+    import httpx
+
+    query = pairs[0][0]
+    texts = [text for _, text in pairs]
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(
+            f"{base_url}/rerank",
+            json={"query": query, "texts": texts, "raw_scores": True},
+        )
+        resp.raise_for_status()
+        scores = [0.0] * len(texts)
+        for row in resp.json():
+            scores[int(row["index"])] = float(row["score"])
+        return scores
+
+
 def _predict_bounded(model_name: str, pairs: list[tuple[str, str]]) -> list[float]:
     """One forward pass, under the concurrency bound. Called in a worker thread
     (via `asyncio.to_thread`) so neither the blocking semaphore wait nor the
@@ -90,6 +117,19 @@ async def rerank_scores(model_name: str, pairs: list[tuple[str, str]]) -> list[f
     work is offloaded to a thread pool and bounded by `_semaphore()`."""
     if not pairs:
         return []
+    # Route to a remote TEI /rerank server when configured. Its single-query API
+    # only fits a pair list sharing one query — always true for the live caller,
+    # but guarded so a mixed-query batch stays local rather than being silently
+    # scored against the wrong query. A remote failure degrades to the local pass
+    # (which itself degrades to None), so never-raise holds across both hops.
+    settings = get_settings()
+    if settings.reranker_endpoint and len({query for query, _ in pairs}) == 1:
+        try:
+            return await _rerank_remote(
+                settings.reranker_endpoint, pairs, settings.rerank_request_timeout_seconds
+            )
+        except Exception as exc:  # noqa: BLE001 — degrade to the local pass below
+            logger.warning("rerank_scores: remote %s failed: %s", settings.reranker_endpoint, exc)
     try:
         return await asyncio.to_thread(_predict_bounded, model_name, pairs)
     except Exception as exc:  # noqa: BLE001 — best-effort, caller degrades to unreranked

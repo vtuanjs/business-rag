@@ -66,47 +66,57 @@ _CACHE_GUARD = threading.Lock()
 # for indexed content, "search_query: " for a search query) and retrieval
 # quality degrades without it. Its published sentence-transformers config
 # doesn't populate `prompts` with that prefix text (the built-in `prompt_name=`
-# encode kwarg resolves to an empty string), so the prefix is prepended to the
-# raw text here instead. It also requires `trust_remote_code` to load its
-# custom modeling file. Every other model this gateway loads (MiniLM, bge-m3)
-# is symmetric and needs neither — this stays a single special case rather
-# than a per-model config table since it's the only asymmetric model in use.
-_NOMIC_EMBED_TEXT_V1_5 = "nomic-ai/nomic-embed-text-v1.5"
+# encode kwarg resolves to an empty string), and the Ollama packaging doesn't
+# add it either, so the prefix is prepended to the raw text here instead. The HF
+# packaging also requires `trust_remote_code` to load its custom modeling file.
+# Every other model this gateway loads (MiniLM, bge-m3) is symmetric and needs
+# neither — this stays a single special case rather than a per-model config
+# table since it's the only asymmetric model in use.
+_NOMIC_EMBED_TEXT_V1_5 = "nomic-ai/nomic-embed-text-v1.5"  # HF sentence-transformers id
+_NOMIC_OLLAMA_NAME = "nomic-embed-text"  # Ollama tag: nomic-embed-text[:v1.5]
 _NOMIC_QUERY_PREFIX = "search_query: "
 _NOMIC_DOCUMENT_PREFIX = "search_document: "
 
 
+def _is_nomic(model: str) -> bool:
+    """Whether `model` is nomic-embed-text v1.5 in any packaging — the HF
+    sentence-transformers id or an Ollama tag (`nomic-embed-text[:v1.5]`) — all
+    the same asymmetric model that needs the search_query:/search_document:
+    prefix applied here (neither packaging adds it)."""
+    return model == _NOMIC_EMBED_TEXT_V1_5 or model.split(":")[0] == _NOMIC_OLLAMA_NAME
+
+
 def build_embeddings_model(settings: Settings, model_id: str) -> Embeddings:
     """Build (or return a cached) `Embeddings` client for a
-    `"<provider>:<model>"` id. Only `Provider.HUGGINGFACE_EMBED` is supported
-    today (the only provider configured in `Settings.embedding_model_chain`'s
-    default) — raises `ValueError` for anything else, same fail-fast spirit as
+    `"<provider>:<model>"` id. Two providers are supported: `HUGGINGFACE_EMBED`
+    (in-process sentence-transformers, the default) and `OLLAMA` (an Ollama
+    server, for offloading the RAG embedding model to a separate/GPU process) —
+    raises `ValueError` for anything else, same fail-fast spirit as
     `pkg.utils.parse_model_id` on a malformed id, since silently misrouting an
     embedding call is worse than erroring loudly to the (internal,
     best-effort) caller.
 
-    The built client is memoized in `_MODEL_CACHE` keyed by `model_id`: loading
-    the weights and probing the HuggingFace Hub is expensive and identical for a
-    given id, so it must happen once per process, not once per `embed_text`
-    call (which is once per exemplar during a catalog sync).
+    The built client is memoized in `_MODEL_CACHE` keyed by `model_id`: for the
+    HuggingFace path loading the weights and probing the Hub is expensive and
+    identical for a given id, so it must happen once per process, not once per
+    `embed_text` call (which is once per exemplar during a catalog sync); the
+    Ollama client is cheap but cached the same way for uniformity.
 
-    `langchain_huggingface`/`sentence-transformers` are an optional extra
-    (`uv sync --extra huggingface`), so the import is deferred to here rather
-    than at module top: an install without the extra keeps `ai_gateway`
-    importable, and the resulting `ImportError` is caught by `embed_text` like
-    any other failure — degrading to "no embedding available" rather than
-    breaking. Constructing the client loads (and, on first use, downloads) the
-    model weights, so it runs in-process with no external server or API key.
+    Both provider libraries (`langchain_huggingface`/`sentence-transformers`,
+    `langchain_ollama`) are deferred imports rather than module-top, so an
+    install missing one still imports `ai_gateway`; a resulting `ImportError` is
+    caught by `embed_text` like any other failure — degrading to "no embedding
+    available" rather than breaking. The HuggingFace client loads (and, on first
+    use, downloads) weights in-process; the Ollama client is just an HTTP client
+    for `settings.ollama_embed_base_url`, so it needs a running Ollama server.
     """
     provider, model = parse_model_id(model_id)
     provider_enum = parse_provider(provider)
-    if provider_enum != Provider.HUGGINGFACE_EMBED:
+    if provider_enum not in (Provider.HUGGINGFACE_EMBED, Provider.OLLAMA):
         raise ValueError(f"Unsupported embedding provider {provider!r} in {model_id!r}")
     cached = _MODEL_CACHE.get(model_id)
     if cached is not None:
         return cached
-    from langchain_huggingface import HuggingFaceEmbeddings
-
     # Guarded so two concurrent first-callers don't both load the weights and
     # then race to publish into `_MODEL_CACHE`, leaving one client orphaned and
     # the per-model lock guarding the wrong instance. Re-check inside the lock.
@@ -114,8 +124,19 @@ def build_embeddings_model(settings: Settings, model_id: str) -> Embeddings:
         cached = _MODEL_CACHE.get(model_id)
         if cached is not None:
             return cached
-        model_kwargs = {"trust_remote_code": True} if model == _NOMIC_EMBED_TEXT_V1_5 else {}
-        client = HuggingFaceEmbeddings(model_name=model, model_kwargs=model_kwargs)
+        if provider_enum == Provider.OLLAMA:
+            from langchain_ollama import OllamaEmbeddings
+
+            # No validate-on-init: construction must stay cheap/offline (a down
+            # server degrades at call time via `embed_text`, not here).
+            client: Embeddings = OllamaEmbeddings(
+                model=model, base_url=settings.ollama_embed_base_url, validate_model_on_init=False
+            )
+        else:
+            from langchain_huggingface import HuggingFaceEmbeddings
+
+            model_kwargs = {"trust_remote_code": True} if model == _NOMIC_EMBED_TEXT_V1_5 else {}
+            client = HuggingFaceEmbeddings(model_name=model, model_kwargs=model_kwargs)
         _MODEL_CACHE[model_id] = client
         _MODEL_LOCKS.setdefault(model_id, threading.Lock())
         return client
@@ -178,12 +199,19 @@ async def embed_text(
         try:
             provider, model = parse_model_id(model_id)
             client = build_embeddings_model(settings, model_id)
-            if model == _NOMIC_EMBED_TEXT_V1_5:
+            if _is_nomic(model):
                 prefix = _NOMIC_QUERY_PREFIX if is_query else _NOMIC_DOCUMENT_PREFIX
                 text = f"{prefix}{text}"
-            # Not `client.aembed_query`: that dispatches the sync call to an
-            # executor thread with no mutual exclusion, letting concurrent
-            # callers enter the shared model at once (see `_MODEL_LOCKS`).
+            if parse_provider(provider) == Provider.OLLAMA:
+                # Ollama is a server that owns its own concurrency, so it skips
+                # the in-process `_MODEL_LOCKS` serialization (which exists only
+                # to protect a shared in-process torch model) and uses its async
+                # client directly.
+                return await client.aembed_query(text)
+            # In-process (HuggingFace): serialize per model on a worker thread —
+            # not `client.aembed_query`, which would dispatch the sync call to an
+            # executor with no mutual exclusion, letting concurrent callers enter
+            # the shared model at once (see `_MODEL_LOCKS`).
             return await asyncio.to_thread(_encode_locked, model_id, client, text)
         except Exception as exc:  # noqa: BLE001 — best-effort, caller just skips reuse
             logger.warning("embed_text: model %s failed: %s", model_id, exc)

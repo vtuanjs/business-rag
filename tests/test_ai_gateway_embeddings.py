@@ -262,3 +262,74 @@ class TestConcurrencySafety:
             embeddings_module._MODEL_LOCKS["huggingface_embed:a"]
             is not (embeddings_module._MODEL_LOCKS["huggingface_embed:b"])
         )
+
+
+class TestOllamaProvider:
+    """An `ollama:` id embeds against an Ollama server (`OllamaEmbeddings`)
+    instead of loading sentence-transformers in-process — the RAG embedding
+    offload path. Uses the async client and skips the in-process lock; the
+    nomic prefix still applies across packagings."""
+
+    def test_builds_ollama_embeddings_with_base_url(self, monkeypatch):
+        import sys
+        import types
+
+        embeddings_module._MODEL_CACHE.clear()
+        built = {}
+
+        class FakeOllamaEmbeddings:
+            def __init__(self, model, base_url, validate_model_on_init):
+                built.update(model=model, base_url=base_url, validate=validate_model_on_init)
+
+        fake_module = types.ModuleType("langchain_ollama")
+        fake_module.OllamaEmbeddings = FakeOllamaEmbeddings
+        monkeypatch.setitem(sys.modules, "langchain_ollama", fake_module)
+
+        settings = Settings(_env_file=None, ollama_embed_base_url="http://ollama:11434")
+        build_embeddings_model(settings, "ollama:nomic-embed-text")
+        assert built == {
+            "model": "nomic-embed-text",
+            "base_url": "http://ollama:11434",
+            "validate": False,
+        }
+
+    def test_is_nomic_across_packagings(self):
+        assert embeddings_module._is_nomic("nomic-ai/nomic-embed-text-v1.5")
+        assert embeddings_module._is_nomic("nomic-embed-text")
+        assert embeddings_module._is_nomic("nomic-embed-text:v1.5")
+        assert not embeddings_module._is_nomic("BAAI/bge-m3")
+
+    async def test_uses_async_client_and_applies_query_prefix(self, monkeypatch):
+        calls = []
+
+        class FakeOllamaClient:
+            async def aembed_query(self, text):
+                calls.append(text)
+                return [0.5, 0.6]
+
+            def embed_query(self, text):  # the locked in-process path must not run
+                pytest.fail("ollama path must use the async client, not the locked sync path")
+
+        monkeypatch.setattr(
+            embeddings_module, "build_embeddings_model", lambda *a, **k: FakeOllamaClient()
+        )
+        result = await embed_text(
+            "what is x", model_chain=["ollama:nomic-embed-text"], is_query=True
+        )
+        assert result == [0.5, 0.6]
+        # nomic prefix applied even though the id is the Ollama tag, not the HF id
+        assert calls == ["search_query: what is x"]
+
+    async def test_applies_document_prefix_on_ingest(self, monkeypatch):
+        calls = []
+
+        class FakeOllamaClient:
+            async def aembed_query(self, text):
+                calls.append(text)
+                return [0.1]
+
+        monkeypatch.setattr(
+            embeddings_module, "build_embeddings_model", lambda *a, **k: FakeOllamaClient()
+        )
+        await embed_text("chunk body", model_chain=["ollama:nomic-embed-text:v1.5"], is_query=False)
+        assert calls == ["search_document: chunk body"]

@@ -13,7 +13,10 @@ init:
 
 # Infrastructure only — the Hatchet worker that runs chat/background tasks is
 # `just worker`, not a daemon this recipe backgrounds.
-# Start postgres/rustfs/redis + the Hatchet engine.
+# Start postgres/rustfs/redis + the Hatchet engine. RAG embeddings need Ollama
+# too — it runs natively (`just ollama-up`), not as a container, so it gets
+# Metal on a Mac. Reranking runs in-process (native arm64 locally, auto-CUDA in
+# prod), so it needs no service at all.
 up:
     docker compose -f local/docker-compose.yml up -d
 
@@ -21,12 +24,106 @@ up:
 down:
     docker compose -f local/docker-compose.yml down
 
+# Native (mise-managed) rather than a container on purpose: a Linux container
+# gets no Metal, so a dockerised Ollama is CPU-only while this is GPU-accelerated.
+# Serves :11434, which OLLAMA_EMBED_BASE_URL / RAG_EMBEDDING_MODEL_CHAIN point at.
+# Run it alongside `just up` before `just dev`/`just worker`; the first pull
+# fetches bge-m3 (~1.2 GB), afterwards it's cached in ~/.ollama.
+# Start the native Ollama server (RAG embeddings) and pull the embedding model.
+ollama-up:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if curl -sS -m 2 localhost:11434/api/tags >/dev/null 2>&1; then
+        echo "ollama already serving on :11434"
+    else
+        nohup ollama serve >/tmp/ollama.log 2>&1 &
+        until curl -sS -m 2 localhost:11434/api/tags >/dev/null 2>&1; do sleep 1; done
+        echo "ollama started (log: /tmp/ollama.log)"
+    fi
+    ollama pull bge-m3
+
+# Stop the native Ollama server started by `just ollama-up`.
+ollama-down:
+    -pkill -f "ollama serve"
+
+# Native (brew: `brew install text-embeddings-inference`) rather than the Docker
+# image on purpose: TEI publishes amd64-only containers, so on Apple Silicon the
+# container needs Rosetta and OOMs a small VM, while the brew build is arm64 and
+# runs on the host with full RAM. Serves TEI's /rerank on :8081 — point the app
+# at it with RERANKER_ENDPOINT=http://localhost:8081 (unset ⇒ in-process
+# reranking). First run downloads bge-reranker-v2-m3 (~2 GB) into ~/.cache.
+# Start the native TEI reranker server (optional; unset RERANKER_ENDPOINT = in-process).
+tei-up:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin=$(command -v text-embeddings-router || command -v text-embeddings-inference || true)
+    if [ -z "$bin" ]; then
+        echo "TEI not installed — run: brew install text-embeddings-inference" >&2
+        exit 1
+    fi
+    if curl -sS -m 2 localhost:8081/info >/dev/null 2>&1; then
+        echo "TEI already serving on :8081"
+    else
+        nohup "$bin" --model-id BAAI/bge-reranker-v2-m3 --port 8081 >/tmp/tei.log 2>&1 &
+        echo "TEI starting on :8081 (log: /tmp/tei.log) — first run downloads ~2 GB"
+    fi
+
+# Stop the native TEI reranker started by `just tei-up`.
+tei-down:
+    -pkill -f "text-embeddings-(router|inference).*8081"
+
 # Chat turns and background jobs both execute here, not in the app — a dead
 # worker means every turn sits Queued forever, so run this alongside `just
 # dev`. `python -m orchestrator` has no reload of its own, so watchfiles
 # restarts it on a `src/` change. Needs `just up` + HATCHET_CLIENT_TOKEN.
 # Run the Hatchet worker (chat turns + background jobs), reloading on a `src/` change.
 worker:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Every worker process registers under one shared identity
+    # (`orchestrator.worker._WORKER_NAME`), and the engine keeps a single active
+    # stream per identity — so starting a second worker deactivates the first's
+    # stream and the loser spams `Heartbeat rejected: worker stream is not
+    # active` until it dies. SIGTERM first so the old one deregisters cleanly.
+    #
+    # Kill the process *group*, not the matched PID: `Worker.start()` runs its
+    # action listener as a `multiprocessing` spawn subprocess whose cmdline is
+    # `python -c from multiprocessing.spawn ...`, which never matches the
+    # pattern below. Signalling only the parent orphans that listener — it is
+    # reparented to PID 1 still holding its gRPC stream, and heartbeats forever
+    # against a stream the engine has already deactivated. The listener inherits
+    # the parent's PGID, so a group kill reaps both and leaks nothing.
+    own_pgid=$(ps -o pgid= -p $$ | tr -d ' ')
+    for pid in $(pgrep -f "python -m orchestrator" || true); do
+        pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+        # Never signal our own group — that would kill this `just` invocation.
+        [ -n "$pgid" ] && [ "$pgid" != "$own_pgid" ] || continue
+        echo "worker already running (pgid $pgid) — stopping it first"
+        kill -TERM -"$pgid" 2>/dev/null || true
+        for _ in $(seq 20); do
+            kill -0 -"$pgid" 2>/dev/null || break
+            sleep 0.5
+        done
+        if kill -0 -"$pgid" 2>/dev/null; then
+            echo "worker ignored SIGTERM after 10s — forcing"
+            kill -9 -"$pgid" 2>/dev/null || true
+            sleep 1
+        fi
+    done
+    # Reap listeners orphaned by a path the group kill above can't cover:
+    # watchfiles restarts `python -m orchestrator` on every `src/` change and
+    # signals only its direct child, leaking one listener per reload. Match
+    # orphans precisely — PPID 1, this venv, still connected to the engine.
+    # The PPID-1 test is load-bearing: a *live* worker's listener and uvicorn's
+    # own `--reload` child are both spawn subprocesses holding a connection to
+    # the same port, and killing either would break a running process.
+    for pid in $(pgrep -f "multiprocessing.spawn" || true); do
+        [ "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" = "1" ] || continue
+        ps -o command= -p "$pid" 2>/dev/null | grep -q "$(pwd)/.venv/bin/python" || continue
+        lsof -nP -p "$pid" 2>/dev/null | grep -q ":7077 (ESTABLISHED)" || continue
+        echo "reaping orphaned hatchet listener $pid"
+        kill -9 "$pid" 2>/dev/null || true
+    done
     uv run watchfiles "python -m orchestrator" src
 
 # Mint a Hatchet API token for the default tenant and print it. Paste the
@@ -125,6 +222,7 @@ canary-check:
 seed:
     #!/usr/bin/env bash
     set -euo pipefail
+    [ -f .env ] && { set -a; . ./.env; set +a; }
     url="${DATABASE_URL:-postgresql+asyncpg://rag:rag@localhost:5433/rag}"
     dsn="postgres://${url#*://}"
     [[ "$dsn" == *"?"* ]] || dsn="${dsn}?sslmode=disable"
@@ -134,6 +232,7 @@ seed:
 seed-down:
     #!/usr/bin/env bash
     set -euo pipefail
+    [ -f .env ] && { set -a; . ./.env; set +a; }
     url="${DATABASE_URL:-postgresql+asyncpg://rag:rag@localhost:5433/rag}"
     dsn="postgres://${url#*://}"
     [[ "$dsn" == *"?"* ]] || dsn="${dsn}?sslmode=disable"
