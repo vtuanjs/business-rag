@@ -73,7 +73,7 @@ just db-migrate  # apply Alembic migrations (user accounts, chat threads, docume
 just seed        # apply seed data (db/seed/*.sql) via goose, e.g. a local demo user
 ```
 
-- **postgres** (`:5433`) — backs the custom FastAPI app's `chat_graph` checkpointer (conversation history, via `langgraph-checkpoint-postgres`, tables created automatically on startup), user accounts for auth, and the document/chunk/figure knowledge base (pgvector). Run `just db-migrate` once after `just up` before the first register/login call.
+- **postgres** (`:5433`) — one server hosting three databases: `rag` (user accounts for auth + the document/chunk/figure knowledge base, pgvector; Alembic-managed), `rag_checkpoint` (the `chat_graph` checkpointer's conversation history, via `langgraph-checkpoint-postgres` — those tables are created and owned by the library itself on startup, kept out of `rag` so Alembic autogenerate never sees tables it doesn't manage), and `hatchet` (the orchestration engine's own schema). The latter two are created by the compose entrypoint. Run `just db-migrate` once after `just up` before the first register/login call.
 - **rustfs** (`:9000` S3 API, `:9001` console) — self-hosted S3-compatible object store backing `POST /files` (uploaded images and documents). Bucket is created automatically on startup, same "no manual setup" pattern as the checkpointer tables.
 - Seed data lives in `db/seed/*.sql` and is applied with [goose](https://github.com/pressly/goose) (`mise`-managed), tracked in its own `goose_seed_revisions` table — separate from Alembic's schema migrations. `just db-makeseed name` scaffolds a new sequential seed file; `just seed-down` rolls back the most recent one.
 

@@ -1,9 +1,10 @@
 name: business-rag
 
 services:
-  # Postgres — LangGraph checkpointer / app storage when running self-hosted.
-  # Built on pg_partman for partitioned tables — `trace_spans`/`trace_scores`
-  # (ADR 0010) today. `pg_partman_bgw.role` must name a real role or the
+  # Postgres — app storage when running self-hosted, plus the co-located
+  # `hatchet` and `rag_checkpoint` databases created in the entrypoint below.
+  # Built on pg_partman for partitioned tables — `llm_usage`/`trace_scores`
+  # (ADR 0021) today. `pg_partman_bgw.role` must name a real role or the
   # background worker (partition premake + retention-detach, run every
   # `pg_partman_bgw.interval` seconds) silently never runs its maintenance.
   postgres:
@@ -23,13 +24,18 @@ services:
           -c pg_partman_bgw.role=rag \
           -c pg_partman_bgw.interval=3600 &
         PG_PID=$$!
-        # Hatchet gets its own database on this same server rather than a
-        # second Postgres container — its schema/lifecycle is fully separate
-        # from the app's (pg_partman, migrations), just co-located. Created
-        # once the server is up; `|| true` makes a restart with the db already
-        # present a no-op.
+        # Hatchet and the LangGraph checkpointer each get their own database on
+        # this same server rather than a second Postgres container — their
+        # schemas/lifecycles are fully separate from the app's (pg_partman,
+        # Alembic migrations), just co-located. `rag_checkpoint` holds the
+        # tables langgraph-checkpoint-postgres creates and owns itself (via
+        # `AsyncPostgresSaver.setup()`, api/runtime.py), keeping them out of the
+        # Alembic-managed `rag` database so an autogenerate diff never sees
+        # them. Created once the server is up; `|| true` makes a restart with
+        # the db already present a no-op.
         until pg_isready -U rag; do sleep 1; done
         psql -U rag -c "CREATE DATABASE hatchet" 2>/dev/null || true
+        psql -U rag -c "CREATE DATABASE rag_checkpoint" 2>/dev/null || true
         wait $$PG_PID
     environment:
       POSTGRES_USER: rag
@@ -295,7 +301,7 @@ services:
       - ../.env
     environment:
       DATABASE_URL: postgresql+asyncpg://rag:rag@postgres:5432/rag
-      CHECKPOINT_DATABASE_URL: postgresql://rag:rag@postgres:5432/rag
+      CHECKPOINT_DATABASE_URL: postgresql://rag:rag@postgres:5432/rag_checkpoint
       RUSTFS_ENDPOINT_URL: http://rustfs:9000
       RUSTFS_ACCESS_KEY: rustfsadmin
       RUSTFS_SECRET_KEY: rustfsadmin
@@ -346,7 +352,7 @@ services:
       - ../.env
     environment:
       DATABASE_URL: postgresql+asyncpg://rag:rag@postgres:5432/rag
-      CHECKPOINT_DATABASE_URL: postgresql://rag:rag@postgres:5432/rag
+      CHECKPOINT_DATABASE_URL: postgresql://rag:rag@postgres:5432/rag_checkpoint
       RUSTFS_ENDPOINT_URL: http://rustfs:9000
       RUSTFS_ACCESS_KEY: rustfsadmin
       RUSTFS_SECRET_KEY: rustfsadmin
