@@ -62,6 +62,12 @@ _EXECUTION_TIMEOUT = timedelta(minutes=10)
 # queueing: with max_runs=1 per user, a burst genuinely waits.
 _SCHEDULE_TIMEOUT = timedelta(minutes=10)
 
+# The reply text and per-turn scores/usage already live in the checkpointer
+# and `trace_scores`/`llm_usage`; Hatchet's run output is durable storage
+# (ADR 0005's payload-bloat rule), so it holds a concise turn summary — enough
+# to see what a run did from the dashboard's Overview, not a copy of the reply.
+_REPLY_PREVIEW_CHARS = 200
+
 
 class ChatTaskInput(BaseModel):
     user_id: str
@@ -71,12 +77,31 @@ class ChatTaskInput(BaseModel):
     image_path: str | None = None
 
 
-async def run_chat_turn(input: ChatTaskInput, put_stream: PutStream) -> None:
+class ChatTaskResult(BaseModel):
+    """What a chat turn reports back as its Hatchet run output — a concise
+    summary of the turn (visible in the dashboard's Overview), not a copy of
+    the reply text (see `_REPLY_PREVIEW_CHARS`)."""
+
+    thread_id: str
+    ok: bool
+    # Chars streamed to the client — 0 on an error that never produced tokens.
+    reply_chars: int
+    # First `_REPLY_PREVIEW_CHARS` of the reply, so the Overview shows *what*
+    # was said at a glance without persisting the whole answer.
+    reply_preview: str
+    # The `error` event's payload when the turn failed, else None.
+    error: str | None = None
+
+
+async def run_chat_turn(input: ChatTaskInput, put_stream: PutStream) -> ChatTaskResult:
     """The turn itself, with the orchestrator's stream as an injected sink.
 
     Split from the `@hatchet.task` wrapper below so it can be driven without
     an engine — same thin-decorator/logic-in-a-function shape as
     `evals.tasks._score_and_persist`.
+
+    Returns a `ChatTaskResult` summarising the turn; the wrapper hands it back
+    as the task's output so it shows in the Hatchet dashboard's Overview.
     """
     object_store = await get_object_store()
     async with get_experiment_store() as experiment_store:
@@ -92,6 +117,8 @@ async def run_chat_turn(input: ChatTaskInput, put_stream: PutStream) -> None:
             input.thread_id,
         )
 
+    reply_parts: list[str] = []
+    error: str | None = None
     async for event in service.stream_chat_events(
         get_chat_graph(),
         input.thread_id,
@@ -100,7 +127,22 @@ async def run_chat_turn(input: ChatTaskInput, put_stream: PutStream) -> None:
         input.user_id,
         applied_variants,
     ):
-        await put_stream(json.dumps({"event": str(event["event"]), "data": event["data"]}))
+        event_type = str(event["event"])
+        data = event["data"]
+        if event_type == SSEEventType.TOKEN:
+            reply_parts.append(data)
+        elif event_type == SSEEventType.ERROR:
+            error = data
+        await put_stream(json.dumps({"event": event_type, "data": data}))
+
+    reply = "".join(reply_parts)
+    return ChatTaskResult(
+        thread_id=input.thread_id,
+        ok=error is None,
+        reply_chars=len(reply),
+        reply_preview=reply[:_REPLY_PREVIEW_CHARS],
+        error=error,
+    )
 
 
 @hatchet.task(
@@ -130,10 +172,11 @@ async def run_chat_turn(input: ChatTaskInput, put_stream: PutStream) -> None:
     # nobody is listening for.
     retries=0,
 )
-async def chat_turn(input: ChatTaskInput, ctx: Context) -> None:
+async def chat_turn(input: ChatTaskInput, ctx: Context) -> ChatTaskResult:
     """Run one turn, forwarding each event onto Hatchet's stream for
-    `api.app`'s route to re-frame as SSE."""
-    await run_chat_turn(input, ctx.aio_put_stream)
+    `api.app`'s route to re-frame as SSE. The returned `ChatTaskResult`
+    becomes the run's Hatchet output (dashboard Overview)."""
+    return await run_chat_turn(input, ctx.aio_put_stream)
 
 
 async def stream_chat_via_orchestrator(thread_id: str, body: ChatRequest, user_id: str):

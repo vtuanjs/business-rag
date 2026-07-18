@@ -97,3 +97,13 @@ Split the two OTel sinks by what each needs to be:
   needs Jaeger up (`just up-obs`) *and* that request to have been sampled.
   The `workflow_run_id` correlation makes the Hatchet dashboard a second
   entry point for the run's lifecycle even when its spans weren't sampled.
+- **Update:** the Hatchet dashboard is now a *first-class* waterfall, not just
+  a lifecycle entry point. `HatchetInstrumentor` also ships the app's custom
+  spans (`@observe` flow methods, `model_attempt`, tools, retrieval) to the
+  Hatchet engine's own OTLP collector, on by default
+  (`HatchetSettings.hatchet_otel_collector_enabled`, wired in
+  `orchestrator.client.instrument_otel`). This is unsampled and additive to the
+  sampled Jaeger export — a span can reach both collectors, each its own
+  `BatchSpanProcessor` on the shared provider — so a chat turn's full tree is
+  browsable in the Hatchet UI under its run without needing `just up-obs`.
+  Turn it off to fall back to engine-generated task spans only.

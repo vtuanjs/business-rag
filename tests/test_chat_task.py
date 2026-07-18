@@ -150,6 +150,53 @@ class TestRunChatTurn:
 
         assert "thread" not in [json.loads(f)["event"] for f in frames]
 
+    async def test_returns_a_summary_of_the_turn(self, monkeypatch):
+        """The result becomes the Hatchet run's output — a concise summary,
+        with the streamed tokens joined into a reply preview."""
+
+        async def _fake_build(*args, **kwargs):
+            return ("state", "context", [])
+
+        async def _fake_events(*args, **kwargs):
+            yield {"event": "token", "data": "hello "}
+            yield {"event": "token", "data": "world"}
+            yield {"event": "done", "data": "{}"}
+
+        monkeypatch.setattr(chat_task_module.service, "build_chat_state_and_context", _fake_build)
+        monkeypatch.setattr(chat_task_module.service, "stream_chat_events", _fake_events)
+
+        async def _put(chunk: str) -> None:
+            return None
+
+        result = await run_chat_turn(ChatTaskInput(user_id="1", thread_id="t", message="hi"), _put)
+
+        assert result.thread_id == "t"
+        assert result.ok is True
+        assert result.reply_chars == len("hello world")
+        assert result.reply_preview == "hello world"
+        assert result.error is None
+
+    async def test_result_reports_a_streamed_error(self, monkeypatch):
+        """An `error` event marks the turn not-ok and carries the error text."""
+
+        async def _fake_build(*args, **kwargs):
+            return ("state", "context", [])
+
+        async def _fake_events(*args, **kwargs):
+            yield {"event": "error", "data": "GatewayError: all providers down"}
+
+        monkeypatch.setattr(chat_task_module.service, "build_chat_state_and_context", _fake_build)
+        monkeypatch.setattr(chat_task_module.service, "stream_chat_events", _fake_events)
+
+        async def _put(chunk: str) -> None:
+            return None
+
+        result = await run_chat_turn(ChatTaskInput(user_id="1", thread_id="t", message="hi"), _put)
+
+        assert result.ok is False
+        assert result.reply_chars == 0
+        assert result.error == "GatewayError: all providers down"
+
 
 class TestRelay:
     async def test_emits_thread_before_dispatching(self, monkeypatch):

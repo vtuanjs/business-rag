@@ -70,9 +70,16 @@ def instrument_otel(tracer_provider) -> None:
     The instrumentor emits the task-lifecycle spans that become the trace
     root and stamps `hatchet.*` onto child spans, so `@observe` spans and
     `model_attempt` nest under the task automatically. Passes this client's
-    own `config` (the instrumentor otherwise builds one, which needs a token)
-    and `enable_hatchet_otel_collector=False` (our provider exports to Jaeger,
-    not Hatchet's collector).
+    own `config` (the instrumentor otherwise builds one, which needs a token).
+
+    `enable_hatchet_otel_collector` (default on, `HatchetSettings`) controls
+    whether those enriched child spans are *also* shipped to the Hatchet
+    engine's own OTLP collector — which is what makes a chat turn's full
+    waterfall appear under its run in the dashboard's Traces tab rather than
+    the "engine-generated spans only" banner. It is independent of, and
+    additive to, the separate Jaeger export in `observability.otel`
+    (`OTEL_EXPORTER_OTLP_ENDPOINT`): a span can reach both collectors, since
+    each is its own `BatchSpanProcessor` on the shared provider.
 
     No-op without a real token: no token means no engine, no worker, no task
     spans to instrument. Best-effort — a failure here must never break
@@ -86,7 +93,7 @@ def instrument_otel(tracer_provider) -> None:
         HatchetInstrumentor(
             tracer_provider=tracer_provider,
             config=hatchet.config,
-            enable_hatchet_otel_collector=False,
+            enable_hatchet_otel_collector=get_hatchet_settings().hatchet_otel_collector_enabled,
         ).instrument()
     except Exception:  # noqa: BLE001 — tracing setup must never break the app
         logging.getLogger(__name__).exception(

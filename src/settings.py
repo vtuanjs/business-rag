@@ -378,6 +378,14 @@ class HatchetSettings(BaseSettings):
     # would be a kill switch, not a relaxation. Admin-triggered eval runs are
     # exempt from both (`evals.tasks`).
     hatchet_chat_rate_limit: int = 10
+    # Whether `HatchetInstrumentor` also ships the app's custom spans
+    # (`@observe` flow methods, `model_attempt`, tools, retrieval) to the
+    # Hatchet engine's own OTLP collector, so they enrich the dashboard's
+    # per-run Traces waterfall instead of it showing only engine-generated
+    # spans. On by default — this is what makes a chat turn traceable in the
+    # Hatchet UI. Independent of the separate Jaeger export
+    # (`OTEL_EXPORTER_OTLP_ENDPOINT`): a span can go to both, one, or neither.
+    hatchet_otel_collector_enabled: bool = True
 
 
 @lru_cache
