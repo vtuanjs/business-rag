@@ -221,6 +221,34 @@ async def test_lifespan_swaps_chat_graph_to_a_postgres_checkpointer(monkeypatch)
     assert kinds[-1] == "pool_close"
 
 
+def test_checkpoint_pool_enables_tcp_keepalives(monkeypatch):
+    """Idle checkpoint connections behind a NAT (Colima locally, a firewall in
+    prod) get silently dropped into a half-open socket the checkout `check`
+    can't catch, so a follow-up turn's `aget_tuple` dies with "server closed
+    the connection unexpectedly". Keepalives on every pooled connection are
+    what prevent that — regression-guard the recipe carries them."""
+    captured = {}
+
+    class FakePool:
+        # `new_checkpoint_pool` reads `AsyncConnectionPool.check_connection`
+        # for its `check=` kwarg, so the stand-in must expose it too.
+        @staticmethod
+        async def check_connection(conn):
+            pass
+
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(checkpointer_module, "AsyncConnectionPool", FakePool)
+    checkpointer_module.new_checkpoint_pool()
+
+    conn_kwargs = captured["kwargs"]
+    assert conn_kwargs["keepalives"] == 1
+    assert conn_kwargs["keepalives_idle"] == 30
+    assert conn_kwargs["keepalives_interval"] == 10
+    assert conn_kwargs["keepalives_count"] == 5
+
+
 async def test_lifespan_fails_fast_when_embedding_model_unavailable(monkeypatch):
     """A `False` `prewarm_embeddings()` result must abort startup rather
     than silently letting tool routing/document search degrade to "no

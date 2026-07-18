@@ -78,11 +78,15 @@ _CHUNK_RE = re.compile(r"\S+\s*")
 # short enough to fit a single line in the list.
 _THREAD_TITLE_MAX_LEN = 60
 
-# One re-run of a turn whose checkpoint I/O died before any token reached the
+# Re-runs of a turn whose checkpoint I/O died before any token reached the
 # client (a connection the server closed mid-query, or Postgres briefly
-# unreachable). More than one buys little — a genuinely down database won't
-# recover inside a turn — and each retry re-runs the model, so keep it at one.
-_MAX_CHECKPOINT_RETRIES = 1
+# unreachable). The common case is a stale pooled connection: the first
+# `aget_tuple` fails at loop entry *before* the model runs, so that retry is
+# free, and the pool hands a fresh connection on the next attempt — two gives
+# it a second healthy checkout. More than this buys little: a genuinely down
+# database won't recover inside a turn, and a retry after the graph has begun
+# executing re-runs the model.
+_MAX_CHECKPOINT_RETRIES = 2
 
 # Default page sizes for the sidebar thread list and a thread's message
 # history — both support scroll-driven lazy loading on the web client (see

@@ -46,7 +46,24 @@ def new_checkpoint_pool() -> AsyncConnectionPool:
     owns `open()`/`close()` because those lifetimes differ."""
     return AsyncConnectionPool(
         conninfo=get_settings().checkpoint_database_url,
-        kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": 0},
+        kwargs={
+            "autocommit": True,
+            "row_factory": dict_row,
+            "prepare_threshold": 0,
+            # TCP keepalives on every checkpoint connection. The pool keeps
+            # `min_size` connections alive for the process lifetime, so between
+            # a chat turn and its follow-up they sit idle — long enough for a
+            # NAT (Colima's VM networking locally, any firewall in prod) to
+            # silently drop the mapping into a half-open socket the checkout
+            # `check` can't reliably catch. The next `aget_tuple` then dies
+            # mid-read with "server closed the connection unexpectedly".
+            # Keepalives force periodic traffic that preserves the mapping and
+            # surfaces a genuinely dead peer within ~30-80s instead.
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 5,
+        },
         # Validate (and transparently replace) a pooled connection before
         # handing it out. Without this the pool serves connections the server
         # has since closed — an idle-timeout, a Postgres restart, a network
