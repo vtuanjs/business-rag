@@ -66,7 +66,6 @@ jobs:
       # host-published ports, so they're hardcoded rather than `secrets.*`
       # (an unset secret would expand to "" and fail validation).
       DATABASE_URL: postgresql+asyncpg://rag:rag@localhost:5433/rag
-      CHECKPOINT_DATABASE_URL: postgresql://rag:rag@localhost:5433/rag_checkpoint
       JWT_SECRET_KEY: ci-only-not-a-real-secret-0123456789
       RUSTFS_ENDPOINT_URL: http://localhost:9000
       RUSTFS_ACCESS_KEY: rustfsadmin

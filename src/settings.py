@@ -21,7 +21,21 @@ from ai_gateway.model_tier import ModelChainName, ModelTier
 from ai_gateway.models import estimate_tokens
 from ai_gateway.settings import get_settings as get_gateway_settings
 from ai_gateway.weight_resolver import escalate_for_input_size
+from storages.postgres.settings import get_storage_settings
 from task_type import TaskType
+
+
+def _psycopg_dsn_from(database_url: str) -> str:
+    """The plain-psycopg form of an SQLAlchemy `+asyncpg` DSN, same database.
+
+    LangGraph's checkpointer talks to Postgres through psycopg directly, which
+    rejects the `postgresql+asyncpg://` scheme SQLAlchemy uses — so the driver
+    suffix is stripped while the host/port/database are kept verbatim. This is
+    what lets the checkpoint tables live in the *same* database as the ORM
+    tables (`DATABASE_URL`) with no second URL to keep in sync."""
+    scheme, sep, rest = database_url.partition("://")
+    base_scheme = scheme.split("+", 1)[0]
+    return f"{base_scheme}{sep}{rest}"
 
 
 class RagSettings(BaseSettings):
@@ -194,15 +208,19 @@ class RagSettings(BaseSettings):
     # env: RECENT_HISTORY_TOKEN_BUDGET.
     recent_history_token_budget: int = 4000
 
-    # Plain psycopg DSN for the LangGraph checkpoint tables
-    # (langgraph-checkpoint-postgres uses psycopg directly, not SQLAlchemy) —
-    # separate from storages' DATABASE_URL (an SQLAlchemy "+asyncpg" DSN for
-    # the ORM-backed User/ChatThreadOwner tables) even though both point at
-    # the same Postgres instance. REQUIRED — no default on purpose: a
-    # localhost fallback would let a server that forgot this silently
-    # checkpoint chat history to the wrong (or no) database.
-    # Configurable via env: CHECKPOINT_DATABASE_URL.
-    checkpoint_database_url: str = Field(min_length=1)
+    @property
+    def checkpoint_database_url(self) -> str:
+        """Plain psycopg DSN for the LangGraph checkpoint tables
+        (langgraph-checkpoint-postgres uses psycopg directly, not SQLAlchemy).
+
+        Not an env var of its own — it's derived from storages' DATABASE_URL
+        (an SQLAlchemy "+asyncpg" DSN) with the driver suffix stripped, so the
+        checkpoint tables live in the *same* database as the ORM tables with
+        nothing extra to configure or keep in sync. Alembic autogenerate
+        ignores the langgraph-owned tables (`alembic/env.py`'s
+        `_LANGGRAPH_CHECKPOINT_TABLES`), so co-locating them produces no
+        spurious drop migrations."""
+        return _psycopg_dsn_from(get_storage_settings().database_url)
 
     # Dedicated embedding model chain for RAG document/figure chunks —
     # distinct from ai_gateway.embeddings' default chain (used by the tool/

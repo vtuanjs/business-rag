@@ -19,8 +19,9 @@ import os
 for _key, _value in {
     # >= 32 bytes: RFC 7518's HS256 floor, enforced by AuthSettings.
     "JWT_SECRET_KEY": "test-only-not-a-real-secret-0123456789",
+    # CHECKPOINT_DATABASE_URL is intentionally unset: it defaults to this
+    # DATABASE_URL with the driver suffix stripped (settings._psycopg_dsn_from).
     "DATABASE_URL": "postgresql+asyncpg://test:test@localhost:5432/test",
-    "CHECKPOINT_DATABASE_URL": "postgresql://test:test@localhost:5432/test",
     "CORS_ALLOWED_ORIGINS": '["http://localhost:8000"]',
     "RUSTFS_ENDPOINT_URL": "http://localhost:9000",
     "RUSTFS_ACCESS_KEY": "test",
