@@ -30,6 +30,7 @@ from feedback.tasks import run_harvest
 from finetune.tasks import run_finetune_job_task
 from observability.tasks import run_daily_stats, run_drift_detection
 from api.chat_task import chat_turn
+from api.runtime import install_postgres_checkpointer
 from finetune import resync_finetuned_models
 from orchestrator.worker import run_worker
 
@@ -60,6 +61,13 @@ async def _lifespan() -> AsyncIterator[None]:
             "embedding model failed to load — the worker's chat/ingestion "
             "tasks would silently degrade to no-embedding; refusing to start"
         )
+    # This process *runs* the chat turn, so it must checkpoint into the same
+    # Postgres the API serves history from — otherwise a turn's messages land
+    # in the import-time `InMemorySaver` and the sidebar/history stay empty
+    # (ADR 0020: the worker is its own process, not embedded in uvicorn, so it
+    # doesn't inherit `api.app`'s lifespan swap). Bound to this loop, closed
+    # on shutdown.
+    checkpoint_pool = await install_postgres_checkpointer()
     # Re-register any fine-tuned models with the gateway registry in this
     # process (process-local; the durable record is `finetune_jobs`), so a
     # task running on a tuned model prices it correctly. Best-effort.
@@ -67,7 +75,10 @@ async def _lifespan() -> AsyncIterator[None]:
         await resync_finetuned_models()
     except Exception:  # noqa: BLE001 — best-effort, must not block startup
         logger.exception("fine-tuned model registry re-sync failed at startup")
-    yield
+    try:
+        yield
+    finally:
+        await checkpoint_pool.close()
 
 
 def main() -> None:

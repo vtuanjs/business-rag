@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from ai_gateway import GatewayError
+from agents import checkpointer as checkpointer_module
 from api import app as app_module
 from api import runtime as runtime_module
 from api import service as service_module
@@ -153,8 +154,8 @@ async def test_lifespan_swaps_chat_graph_to_a_postgres_checkpointer(monkeypatch)
     async def fake_prewarm_embeddings():
         return True
 
-    monkeypatch.setattr(app_module, "AsyncConnectionPool", FakePool)
-    monkeypatch.setattr(app_module, "AsyncPostgresSaver", FakeSaver)
+    monkeypatch.setattr(checkpointer_module, "AsyncConnectionPool", FakePool)
+    monkeypatch.setattr(runtime_module, "AsyncPostgresSaver", FakeSaver)
     monkeypatch.setattr(app_module, "ensure_bucket", fake_ensure_bucket)
     monkeypatch.setattr(app_module, "prewarm_embeddings", fake_prewarm_embeddings)
     original_chat_graph = runtime_module.get_chat_graph()
@@ -163,14 +164,14 @@ async def test_lifespan_swaps_chat_graph_to_a_postgres_checkpointer(monkeypatch)
         assert isinstance(runtime_module.get_chat_graph().checkpointer, FakeSaver)
         assert runtime_module.get_chat_graph() is not original_chat_graph
 
-    assert [c[0] for c in calls] == [
-        "ensure_bucket",
-        "pool_init",
-        "pool_open",
-        "saver_init",
-        "saver_setup",
-        "pool_close",
-    ]
+    # The checkpointer swap opens its pool and runs the saver's one-time setup
+    # right after the bucket check; other best-effort startup tasks may open
+    # their own short-lived pools (e.g. the harvest catch-up via
+    # `open_checkpointed_graph`), so assert this swap's prefix, not every pool.
+    kinds = [c[0] for c in calls]
+    assert kinds[:5] == ["ensure_bucket", "pool_init", "pool_open", "saver_init", "saver_setup"]
+    # ...and the long-lived checkpointer pool is closed on shutdown.
+    assert kinds[-1] == "pool_close"
 
 
 async def test_lifespan_fails_fast_when_embedding_model_unavailable(monkeypatch):

@@ -19,14 +19,10 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool
 from sse_starlette.sse import EventSourceResponse
 
 from ai_gateway.embeddings import prewarm_embeddings
 from ai_gateway.settings import get_settings as get_gateway_settings
-from agents.graph import graph_builder
 from evals.retrieval_tasks import reconcile_stale_retrieval_eval_runs
 from evals.tasks import reconcile_stale_eval_runs
 from feedback.tasks import harvest_all
@@ -36,7 +32,7 @@ from settings import get_settings
 from api import service
 from api.admin import router as admin_router
 from api.chat_task import stream_chat_via_orchestrator
-from api.runtime import get_chat_graph, set_chat_graph
+from api.runtime import get_chat_graph, install_postgres_checkpointer
 from api.documents import router as documents_router
 from api.platform import router as platform_router
 from api.schemas import (
@@ -101,15 +97,7 @@ async def lifespan(app: FastAPI):
             "routing/document search silently broken"
         )
     logger.info("embedding model pre-warmed")
-    pool = AsyncConnectionPool(
-        conninfo=get_settings().checkpoint_database_url,
-        kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": 0},
-        open=False,
-    )
-    await pool.open()
-    checkpointer = AsyncPostgresSaver(pool)
-    await checkpointer.setup()
-    set_chat_graph(graph_builder.compile(checkpointer=checkpointer))
+    pool = await install_postgres_checkpointer()
     # Best-effort: covers an eval run orphaned by a crash the broker itself
     # didn't survive (task_acks_late's redelivery only helps when the broker
     # does). A failure here (e.g. Redis unreachable) shouldn't block startup —

@@ -29,16 +29,25 @@ from settings import get_settings
 logger = logging.getLogger(__name__)
 
 
+def new_checkpoint_pool() -> AsyncConnectionPool:
+    """The one connection-pool recipe every Postgres-checkpointed compilation
+    of the chat graph uses — shared by the process-lifetime graph (`api.app`'s
+    and the Hatchet worker's lifespans, via `api.runtime`) and the short-lived
+    per-job graph (`open_checkpointed_graph`). Returned unopened; the caller
+    owns `open()`/`close()` because those lifetimes differ."""
+    return AsyncConnectionPool(
+        conninfo=get_settings().checkpoint_database_url,
+        kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": 0},
+        open=False,
+    )
+
+
 @asynccontextmanager
 async def open_checkpointed_graph() -> AsyncIterator[CompiledStateGraph]:
     """Compile the chat graph against a Postgres checkpointer for the lifetime
     of the `async with` block. Same recipe as `api.app`'s lifespan, factored
     out so a background job can reuse it without duplicating the pool setup."""
-    pool = AsyncConnectionPool(
-        conninfo=get_settings().checkpoint_database_url,
-        kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": 0},
-        open=False,
-    )
+    pool = new_checkpoint_pool()
     await pool.open()
     try:
         checkpointer = AsyncPostgresSaver(pool)

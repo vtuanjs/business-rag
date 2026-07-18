@@ -91,3 +91,41 @@ class TestWorkerEntryComposition:
             "daily-stats",
             "drift-detection",
         }
+
+    async def test_lifespan_installs_the_postgres_checkpointer(self, monkeypatch):
+        """The worker process *runs* the chat turn, so its lifespan must swap
+        the import-time `InMemorySaver` for the Postgres-backed checkpointer —
+        otherwise a turn's messages checkpoint into worker RAM and never reach
+        the `checkpoints` table the API serves the sidebar/history from (the
+        Hatchet-migration regression: ADR 0020 moved the worker out of uvicorn,
+        so it no longer inherits `api.app`'s lifespan swap). The pool is closed
+        on shutdown."""
+        from orchestrator import __main__ as worker_main
+
+        calls: list[str] = []
+
+        class FakePool:
+            async def close(self):
+                calls.append("pool_close")
+
+        async def fake_prewarm():
+            calls.append("prewarm")
+            return True
+
+        async def fake_install():
+            calls.append("install_checkpointer")
+            return FakePool()
+
+        async def fake_resync():
+            calls.append("resync")
+
+        monkeypatch.setattr(worker_main, "prewarm_embeddings", fake_prewarm)
+        monkeypatch.setattr(worker_main, "install_postgres_checkpointer", fake_install)
+        monkeypatch.setattr(worker_main, "resync_finetuned_models", fake_resync)
+
+        gen = worker_main._lifespan()
+        await gen.__anext__()
+        assert "install_checkpointer" in calls
+        with pytest.raises(StopAsyncIteration):
+            await gen.__anext__()
+        assert calls[-1] == "pool_close"
