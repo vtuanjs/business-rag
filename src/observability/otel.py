@@ -73,6 +73,9 @@ _DEFAULT_OTEL_SAMPLE_RATE = 0.1
 _HATCHET_RUN_ID_ATTR = "hatchet.workflow_run_id"
 _OTLP_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _TRACER_NAME = "ai_tutor"
+# `service.name` on the exported resource — what Jaeger's service dropdown shows.
+# Distinct from the instrumentation-scope tracer name (`_TRACER_NAME`).
+_SERVICE_NAME = "business-rag"
 _SESSION_ATTR = "ai_tutor.session_id"
 _RESERVED_ATTRS = {_SESSION_ATTR, SPAN_KIND_ATTR}
 
@@ -182,7 +185,7 @@ def configure(
     # data ADR 0021 says must be complete. Sampling is instead applied only to
     # the OTLP/Jaeger export (`_add_otlp_span_processor`), so every span still
     # reaches `UsageSpanProcessor` while only a fraction ships to Jaeger.
-    provider = TracerProvider(resource=Resource.create({"service.name": _TRACER_NAME}))
+    provider = TracerProvider(resource=Resource.create({"service.name": _SERVICE_NAME}))
     provider.add_span_processor(UsageSpanProcessor(trace_store_factory))
     _add_otlp_span_processor(provider)
     _provider = provider
