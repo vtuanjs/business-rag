@@ -154,11 +154,33 @@ async def test_falls_back_to_next_provider_on_failure():
 
 
 async def test_transient_error_retried_on_same_model():
-    clients = {"openai:gpt-4o-mini": FakeClient(reply="recovered", failures=2)}
+    class APITimeoutError(Exception):
+        pass
+
+    clients = {
+        "openai:gpt-4o-mini": FakeClient(
+            reply="recovered", failures=2, exc=APITimeoutError("timed out")
+        )
+    }
     gateway = make_gateway(clients, llm_max_retries=2)
     result = await gateway.chat("hi", model_chain=["openai:gpt-4o-mini"])
     assert result.content == "recovered"
     assert clients["openai:gpt-4o-mini"].calls == 3
+
+
+async def test_rate_limit_falls_back_without_retrying_same_model():
+    """A 429 means this provider is saturated now — retrying it in place
+    costs the retry budget plus backoff while a sibling is free to answer."""
+    clients = {
+        "openai:gpt-4o-mini": FakeClient(failures=99),  # defaults to RateLimitError("429")
+        "anthropic:claude-haiku-4-5": FakeClient(reply="fallback"),
+    }
+    gateway = make_gateway(clients, llm_max_retries=2)
+    result = await gateway.chat(
+        "hi", model_chain=["openai:gpt-4o-mini", "anthropic:claude-haiku-4-5"]
+    )
+    assert result.content == "fallback"
+    assert clients["openai:gpt-4o-mini"].calls == 1  # no retry despite llm_max_retries=2
 
 
 async def test_server_error_falls_back_without_retrying_same_model():
@@ -727,6 +749,59 @@ async def test_build_chat_model_omits_max_retries_for_ollama(monkeypatch):
     settings = Settings(_env_file=None)
     build_chat_model(settings, "ollama:gpt-oss:120b-cloud", 0.0)
     assert "max_retries" not in seen_kwargs
+
+
+async def test_build_chat_model_bounds_each_attempt_with_a_timeout(monkeypatch):
+    """Without a per-attempt cap a hung provider holds the whole fallback
+    chain open — the breaker only ever sees attempts that finished."""
+    from ai_gateway.client_factory import build_chat_model
+    from ai_gateway.settings import Settings
+
+    seen_kwargs = {}
+
+    def fake_init_chat_model(model, **kwargs):
+        seen_kwargs.update(kwargs)
+        return "client"
+
+    monkeypatch.setattr("ai_gateway.client_factory.init_chat_model", fake_init_chat_model)
+    settings = Settings(_env_file=None, openai_api_key="sk-test", llm_request_timeout_seconds=12.0)
+    build_chat_model(settings, "openai:gpt-4o-mini", 0.0)
+    assert seen_kwargs["request_timeout"] == 12.0
+
+
+async def test_build_chat_model_names_the_timeout_field_for_ollama(monkeypatch):
+    """`langchain-ollama`'s `ChatOllama` calls this field `timeout`; passing
+    `request_timeout` would be silently ignored."""
+    from ai_gateway.client_factory import build_chat_model
+    from ai_gateway.settings import Settings
+
+    seen_kwargs = {}
+
+    def fake_init_chat_model(model, **kwargs):
+        seen_kwargs.update(kwargs)
+        return "client"
+
+    monkeypatch.setattr("ai_gateway.client_factory.init_chat_model", fake_init_chat_model)
+    settings = Settings(_env_file=None, llm_request_timeout_seconds=12.0)
+    build_chat_model(settings, "ollama:gpt-oss:120b-cloud", 0.0)
+    assert seen_kwargs["timeout"] == 12.0
+    assert "request_timeout" not in seen_kwargs
+
+
+async def test_build_chat_model_omits_timeout_when_disabled(monkeypatch):
+    from ai_gateway.client_factory import build_chat_model
+    from ai_gateway.settings import Settings
+
+    seen_kwargs = {}
+
+    def fake_init_chat_model(model, **kwargs):
+        seen_kwargs.update(kwargs)
+        return "client"
+
+    monkeypatch.setattr("ai_gateway.client_factory.init_chat_model", fake_init_chat_model)
+    settings = Settings(_env_file=None, openai_api_key="sk-test", llm_request_timeout_seconds=0)
+    build_chat_model(settings, "openai:gpt-4o-mini", 0.0)
+    assert "request_timeout" not in seen_kwargs
 
 
 async def test_build_chat_model_rides_openai_wire_format_for_groq(monkeypatch):

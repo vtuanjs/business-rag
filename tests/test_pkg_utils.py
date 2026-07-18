@@ -39,13 +39,37 @@ class TestCosineSimilarity:
 
 
 class TestIsTransient:
-    def test_rate_limit_throttling_is_transient(self):
+    def test_rate_limit_is_not_retried_on_the_same_model(self):
+        """Saturation isn't fixed by asking the same model again — retrying
+        in place burns the retry budget plus backoff while a sibling model in
+        the chain is free to answer immediately."""
         assert is_transient(Exception("429 rate limited, try again")) is False  # wrong name
 
         class RateLimitError(Exception):
             pass
 
-        assert is_transient(RateLimitError("429 too many requests")) is True
+        assert is_transient(RateLimitError("429 too many requests")) is False
+
+    def test_status_code_429_is_not_retried_regardless_of_class_name(self):
+        class SomeProviderError(Exception):
+            def __init__(self, message, status_code):
+                super().__init__(message)
+                self.status_code = status_code
+
+        assert is_transient(SomeProviderError("slow down", status_code=429)) is False
+
+    def test_timeouts_and_connection_errors_are_still_retried(self):
+        """Narrowing the transient set must not stop retrying the errors a
+        second attempt genuinely does fix."""
+
+        class APITimeoutError(Exception):
+            pass
+
+        class APIConnectionError(Exception):
+            pass
+
+        assert is_transient(APITimeoutError("timed out")) is True
+        assert is_transient(APIConnectionError("connection reset")) is True
 
     def test_server_error_name_is_not_retried(self):
         class InternalServerError(Exception):

@@ -16,8 +16,11 @@ from datetime import UTC, datetime
 # through to the next model in the fallback chain instead (see
 # `is_transient`'s status-code check, which also catches 5xx errors whose
 # class name isn't one of these three).
+# `RateLimitError` is excluded for the same reason (see `is_transient`):
+# saturation is not fixed by asking the same model again. The status-code
+# check covers it for OpenAI-wire SDKs, but not every provider populates
+# `status_code`, so the class name is left out here too.
 _TRANSIENT_ERROR_NAMES = {
-    "RateLimitError",
     "APITimeoutError",
     "APIConnectionError",
     "Timeout",
@@ -46,13 +49,19 @@ def is_transient(exc: Exception) -> bool:
     """True if worth retrying (with backoff) on the same model.
 
     HTTP >=500 (duck-typed via `status_code`/`http_status`, since we don't
-    import every provider SDK here) and budget/token-limit exhaustion
-    (message-matched, see `_NON_RETRYABLE_MESSAGE_MARKERS`) are never
-    retried on the same model even if the class name would otherwise
-    match — both fall back to the next model in the chain immediately.
+    import every provider SDK here), HTTP 429, and budget/token-limit
+    exhaustion (message-matched, see `_NON_RETRYABLE_MESSAGE_MARKERS`) are
+    never retried on the same model even if the class name would otherwise
+    match — all fall back to the next model in the chain immediately.
+
+    429 is excluded because a rate limit means *this provider is saturated
+    right now*: retrying it in place burns the retry budget plus backoff
+    before the chain gets a turn, while a sibling model in the same chain is
+    usually free to answer immediately. The circuit breaker is what stops a
+    persistently-throttled model from being tried at all.
     """
     status_code = getattr(exc, "status_code", None) or getattr(exc, "http_status", None)
-    if isinstance(status_code, int) and status_code >= 500:
+    if isinstance(status_code, int) and (status_code >= 500 or status_code == 429):
         return False
     message = str(exc).lower()
     if any(marker in message for marker in _NON_RETRYABLE_MESSAGE_MARKERS):

@@ -410,6 +410,14 @@ class Settings(BaseSettings):
     llm_max_retries: int = 2
     llm_retry_base_seconds: float = 0.5
 
+    # Per-attempt wall-clock cap handed to the provider client. Without one,
+    # a hung provider holds the whole fallback chain open indefinitely — the
+    # circuit breaker can't help, since it only ever sees an attempt that
+    # finished. A timeout surfaces as a transient error, so the chain moves
+    # on and the breaker gets its signal. Generous enough not to truncate a
+    # slow-but-working long generation; set to 0 to disable.
+    llm_request_timeout_seconds: float = 60.0
+
     # Root log level across the gateway/flows/API layers (e.g. DEBUG, INFO,
     # WARNING). Noisy third-party loggers (httpcore, watchfiles, ...) are
     # always capped at WARNING regardless of this setting.

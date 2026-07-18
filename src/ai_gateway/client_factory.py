@@ -123,6 +123,12 @@ def build_chat_model(
     # give up.
     if provider_enum != Provider.OLLAMA:
         kwargs["max_retries"] = 0
+    # Bounds a single attempt so a hung provider can't hold the fallback
+    # chain open — see `Settings.llm_request_timeout_seconds`. `langchain-ollama`
+    # names this field `timeout`; every other integration takes `request_timeout`.
+    if settings.llm_request_timeout_seconds > 0:
+        timeout_field = "timeout" if provider_enum == Provider.OLLAMA else "request_timeout"
+        kwargs[timeout_field] = settings.llm_request_timeout_seconds
     key_field = PROVIDER_KEY_FIELDS.get(provider_enum) if provider_enum else None
     if key_field and getattr(settings, key_field) and provider_enum != Provider.OLLAMA:
         kwargs["api_key"] = getattr(settings, key_field)
