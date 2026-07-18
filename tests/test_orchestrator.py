@@ -59,9 +59,10 @@ class TestRunWorker:
             def start(self):
                 calls["started"] = True
 
-        def _fake_worker(name, slots, workflows):
+        def _fake_worker(name, slots, workflows, lifespan=None):
             calls["name"] = name
             calls["workflows"] = list(workflows)
+            calls["lifespan"] = lifespan
             return _FakeWorker()
 
         monkeypatch.setattr("orchestrator.worker.hatchet.worker", _fake_worker)

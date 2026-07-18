@@ -17,8 +17,8 @@ lifespan does: a chat turn's retrieval and every ingestion call embed, and
 paying the multi-second model load once at startup keeps the first task fast.
 """
 
-import asyncio
 import logging
+from collections.abc import AsyncIterator
 
 from ai_gateway.embeddings import prewarm_embeddings
 
@@ -49,25 +49,30 @@ WORKER_TASKS = [
 ]
 
 
+async def _lifespan() -> AsyncIterator[None]:
+    """A bare async generator (the SDK iterates it, not an
+    `@asynccontextmanager`), run on the worker's own event loop before it
+    serves tasks — the only safe place to touch the DB, so the process-cached
+    asyncpg engine binds to the loop tasks actually run on (see
+    `orchestrator.worker.Lifespan`)."""
+    if not await prewarm_embeddings():
+        raise RuntimeError(
+            "embedding model failed to load — the worker's chat/ingestion "
+            "tasks would silently degrade to no-embedding; refusing to start"
+        )
+    # Re-register any fine-tuned models with the gateway registry in this
+    # process (process-local; the durable record is `finetune_jobs`), so a
+    # task running on a tuned model prices it correctly. Best-effort.
+    try:
+        await resync_finetuned_models()
+    except Exception:  # noqa: BLE001 — best-effort, must not block startup
+        logger.exception("fine-tuned model registry re-sync failed at startup")
+    yield
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-
-    async def _startup() -> None:
-        if not await prewarm_embeddings():
-            raise RuntimeError(
-                "embedding model failed to load — the worker's chat/ingestion "
-                "tasks would silently degrade to no-embedding; refusing to start"
-            )
-        # Re-register any fine-tuned models with the gateway registry in this
-        # process (process-local; the durable record is `finetune_jobs`), so a
-        # task running on a tuned model prices it correctly. Best-effort.
-        try:
-            await resync_finetuned_models()
-        except Exception:  # noqa: BLE001 — best-effort, must not block startup
-            logger.exception("fine-tuned model registry re-sync failed at startup")
-
-    asyncio.run(_startup())
-    run_worker(WORKER_TASKS)
+    run_worker(WORKER_TASKS, lifespan=_lifespan)
 
 
 if __name__ == "__main__":

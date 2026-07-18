@@ -766,3 +766,38 @@ async def test_chat_stream_persists_image_path_not_base64(client, auth_headers, 
         "type": "image_url",
         "image_url": {"url": "data:image/png;base64,ZmFrZSBwbmcgYnl0ZXM="},
     }
+
+
+async def test_stream_chat_events_passes_int_user_id_to_open_session(monkeypatch):
+    """Regression: the chat task carries `user_id` as a *string* (ADR 0020),
+    but `TraceSession.user_id` is an int column — passing the string straight
+    through made `open_session`'s row insert raise (asyncpg int-encode), so
+    every chat turn silently wrote no trace session. `stream_chat_events` must
+    coerce it to int. Caught only against a real DB (the suite's OTEL is off),
+    so this asserts the coercion directly."""
+    from contextlib import asynccontextmanager
+
+    captured = {}
+
+    @asynccontextmanager
+    async def fake_open_session(kind, *, user_id=None, **kwargs):
+        captured["user_id"] = user_id
+        yield "session-id"
+
+    async def fake_astream(state, config, context=None, stream_mode=None):
+        yield ("updates", {"chat": {"messages": [AIMessage(content="ok")]}})
+
+    monkeypatch.setattr(service_module, "open_session", fake_open_session)
+
+    async for _ in service_module.stream_chat_events(
+        FakeGraph(fake_astream), "thread-1", None, None, "42"
+    ):
+        pass
+
+    assert captured["user_id"] == 42
+    assert isinstance(captured["user_id"], int)
+
+
+class FakeGraph:
+    def __init__(self, astream):
+        self.astream = astream

@@ -281,7 +281,9 @@ async def stream_chat_events(
         # conversation for the /admin sessions view.
         async with open_session(
             TraceSessionKind.CHAT,
-            user_id=user_id,
+            # `user_id` arrives as a str (the chat task's input carries it that
+            # way, ADR 0020), but `TraceSession.user_id` is an int column.
+            user_id=int(user_id),
             thread_id=thread_id,
             request_id=request_id_var.get(),
         ):

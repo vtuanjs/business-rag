@@ -16,7 +16,7 @@ composition root that assembles the list (it's allowed to import the task
 modules, the same way `api.app` is)."""
 
 import logging
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from typing import Any
 
 from orchestrator.client import has_real_token, hatchet
@@ -29,8 +29,16 @@ logger = logging.getLogger(__name__)
 _DEFAULT_SLOTS = 10
 _WORKER_NAME = "business-rag"
 
+# An async generator run once, on the worker's *own* event loop, before it
+# serves tasks. This is where DB-touching startup must go: the process-cached
+# asyncpg engine (`storages.postgres.session.get_engine`) binds to whatever
+# loop first uses it, and tasks run on the worker's loop — so priming it from
+# any other loop (e.g. an `asyncio.run(...)` in `__main__`) would leave every
+# task's query "attached to a different loop".
+Lifespan = Callable[[], AsyncGenerator[Any, Any]]
 
-def run_worker(tasks: Sequence[Any]) -> None:
+
+def run_worker(tasks: Sequence[Any], *, lifespan: Lifespan | None = None) -> None:
     """Register `tasks` and block, executing them, until the process is
     signalled to stop. Refuses to start without a real token — a keyless
     process could only fail to authenticate in a retry loop."""
@@ -39,6 +47,8 @@ def run_worker(tasks: Sequence[Any]) -> None:
             "HATCHET_CLIENT_TOKEN is not set — cannot start the worker. "
             "Run `just hatchet-token` and put the result in .env."
         )
-    worker = hatchet.worker(_WORKER_NAME, slots=_DEFAULT_SLOTS, workflows=list(tasks))
+    worker = hatchet.worker(
+        _WORKER_NAME, slots=_DEFAULT_SLOTS, workflows=list(tasks), lifespan=lifespan
+    )
     logger.info("starting hatchet worker with %d task(s)", len(tasks))
     worker.start()

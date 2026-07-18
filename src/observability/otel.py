@@ -270,6 +270,16 @@ def _tracer() -> trace.Tracer | None:
     return provider.get_tracer(_TRACER_NAME)
 
 
+# Fire-and-forget span/score writes scheduled per running loop. `on_end`
+# (a sync SDK callback) can't be awaited, so its writes are detached tasks —
+# fine under a long-lived server loop, but a Hatchet task's loop stops
+# advancing pending work the moment the task coroutine returns, orphaning them
+# (ADR 0020). `drain_pending_writes()` lets the `open_session` boundary await
+# them before the task ends. Keyed by loop id so a drain only waits on its own
+# loop's writes, never another's.
+_pending_writes: dict[int, set[asyncio.Task]] = {}
+
+
 def _run_best_effort(coro: Awaitable[None]) -> None:
     async def _safe() -> None:
         try:
@@ -285,7 +295,23 @@ def _run_best_effort(coro: Awaitable[None]) -> None:
         except Exception:  # noqa: BLE001 — same best-effort contract, no running loop case
             logger.debug("otel write failed", exc_info=True)
         return
-    loop.create_task(_safe())
+    task = loop.create_task(_safe())
+    pending = _pending_writes.setdefault(id(loop), set())
+    pending.add(task)
+    task.add_done_callback(pending.discard)
+
+
+async def drain_pending_writes() -> None:
+    """Await the fire-and-forget span/score writes scheduled on the current
+    loop, so they land before a caller (a Hatchet task) returns and its loop
+    stops draining them. Best-effort — never raises."""
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        return
+    tasks = _pending_writes.get(loop_id)
+    if tasks:
+        await asyncio.gather(*list(tasks), return_exceptions=True)
 
 
 class UsageSpanProcessor(_SpanProcessor):
@@ -533,6 +559,10 @@ async def open_session(
         yield session_id
     finally:
         reset_current_session(token)
+        # Land the fire-and-forget usage/score writes emitted during the
+        # session before returning — a Hatchet task's loop stops advancing
+        # them once its coroutine returns (ADR 0020).
+        await drain_pending_writes()
         try:
             async with factory() as store:
                 await store.finish(

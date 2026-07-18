@@ -128,6 +128,7 @@ services:
       # Deliberately unrelated to the app DB's own 30-day retention on
       # trace_scores/llm_usage, which drift's 7+21-day windows constrain.
       SERVER_LIMITS_DEFAULT_TENANT_RETENTION_PERIOD: 336h
+      SERVER_OBSERVABILITY_ENABLED: true
     ports:
       - "8888:8888"   # Hatchet dashboard (admin@example.com / Admin123!!)
       - "7077:7077"   # gRPC — HATCHET_CLIENT_TOKEN's engine address
