@@ -121,6 +121,8 @@ class TestCircuitBreakerAlertWiring:
             model_id=model_id,
             state=state,
             failure_count=5,
+            window_calls=10,
+            failure_rate=0.5,
             opened_at=123.0 if state == "open" else None,
             recovery_seconds=30.0,
             retry_after_seconds=12.0 if state == "open" else None,

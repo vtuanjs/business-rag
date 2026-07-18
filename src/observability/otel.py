@@ -409,8 +409,14 @@ def _span_kind(attrs: dict) -> SpanKind:
 
 
 def _usage_row(span: ReadableSpan, span_id: str, session_id: str, attrs: dict) -> LlmUsage:
-    duration_ms = None
-    if span.start_time and span.end_time:
+    # `model_attempt` spans are emitted as zero-width markers after the call
+    # returns (`ai_gateway.tracing.OtelTracer.on_attempt` starts and ends the
+    # span in consecutive statements), so span end-start is 0 for them — the
+    # real measurement rides along as the `latency_ms` attribute. Prefer it,
+    # and keep the span arithmetic as the fallback for any other span kind
+    # that does wrap its work.
+    duration_ms = attrs.get("latency_ms")
+    if duration_ms is None and span.start_time and span.end_time:
         duration_ms = (span.end_time - span.start_time) / 1_000_000
 
     started_at = (

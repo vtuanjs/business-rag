@@ -324,6 +324,32 @@ class TestUsageAndScoresWritten:
         # The cost score is derived exporter-side from the same attempt.
         assert any(s.name == "cost_usd" and s.value_num == pytest.approx(0.001) for s in scores)
 
+    def test_duration_comes_from_the_latency_attribute(self):
+        """`model_attempt` spans are zero-width markers emitted after the call
+        returns, so span end-start is 0 — the real timing rides along as the
+        `latency_ms` attribute. Reading span arithmetic instead made every
+        `llm_usage.duration_ms` land as 0."""
+
+        class _ZeroWidthSpan:
+            start_time = 1_000_000_000
+            end_time = 1_000_000_000
+
+        row = otel._usage_row(
+            _ZeroWidthSpan(), "spanid", "sessionid", {"latency_ms": 1234.5, "outcome": "success"}
+        )
+        assert row.duration_ms == pytest.approx(1234.5)
+
+    def test_duration_falls_back_to_span_arithmetic(self):
+        """Any span kind that does wrap its work — no `latency_ms` attribute —
+        still gets measured off the span itself."""
+
+        class _RealSpan:
+            start_time = 1_000_000_000
+            end_time = 1_500_000_000  # +500ms
+
+        row = otel._usage_row(_RealSpan(), "spanid", "sessionid", {"outcome": "success"})
+        assert row.duration_ms == pytest.approx(500.0)
+
     async def test_observe_business_span_writes_no_usage_row(
         self, monkeypatch, sqlite_trace_store_factory, session_row
     ):

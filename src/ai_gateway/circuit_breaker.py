@@ -2,7 +2,7 @@
 
 State machine:
 
-    CLOSED --(failures >= threshold)--> OPEN
+    CLOSED --(failure rate over window >= threshold)--> OPEN
     OPEN --(recovery timeout elapsed)--> HALF_OPEN
     HALF_OPEN --(probe succeeds)--> CLOSED
     HALF_OPEN --(probe fails)--> OPEN
@@ -10,6 +10,16 @@ State machine:
 While OPEN, calls fail fast with CircuitOpenError instead of hitting a
 provider that is known to be down — protecting latency budgets and avoiding
 retry storms against an already-degraded dependency.
+
+The CLOSED -> OPEN trigger is a *rolling failure rate*, not a consecutive
+failure count. A consecutive counter only ever catches a provider that is
+hard-down: any intermittent success resets it to zero, so a provider failing
+~40% of calls (the shape a rate-limited free tier actually has) never trips
+and taxes every request with retries plus backoff before the chain falls
+through. The window keeps the last `window_size` outcomes and trips once at
+least `min_window_calls` of them are in and the failure fraction reaches
+`failure_rate_threshold`. Timestamps bound the window in time as well as in
+count, so a model called rarely can't trip on failures from an hour ago.
 
 An optional `CircuitBreakerStore` makes state survive a process restart and
 be visible to other replicas sharing the same backend, instead of every
@@ -26,6 +36,7 @@ restart and can't be compared across processes.
 import asyncio
 import enum
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -47,6 +58,10 @@ class BreakerDetail:
     model_id: str
     state: str
     failure_count: int
+    """Failures currently inside the rolling window — not a consecutive
+    streak. Reads as "N of `window_calls` recent calls failed"."""
+    window_calls: int
+    failure_rate: float
     opened_at: float | None
     recovery_seconds: float
     retry_after_seconds: float | None
@@ -84,13 +99,17 @@ class CircuitBreakerStore(Protocol):
 @dataclass
 class CircuitBreaker:
     name: str
-    failure_threshold: int = 5
+    failure_rate_threshold: float = 0.5
+    min_window_calls: int = 4
+    window_size: int = 20
+    window_seconds: float = 300.0
     recovery_seconds: float = 30.0
     half_open_max_calls: int = 1
     store: CircuitBreakerStore | None = None
 
     _state: CircuitState = field(default=CircuitState.CLOSED, init=False)
-    _failure_count: int = field(default=0, init=False)
+    _window: deque[tuple[float, bool]] = field(default_factory=deque, init=False)
+    """(timestamp, failed) per recent call, oldest first."""
     _opened_at: float = field(default=0.0, init=False)
     _half_open_in_flight: int = field(default=0, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
@@ -102,11 +121,28 @@ class CircuitBreaker:
 
     @property
     def failure_count(self) -> int:
-        return self._failure_count
+        return sum(1 for _, failed in self._window if failed)
+
+    @property
+    def window_calls(self) -> int:
+        return len(self._window)
+
+    @property
+    def failure_rate(self) -> float:
+        return self.failure_count / len(self._window) if self._window else 0.0
 
     @property
     def opened_at(self) -> float:
         return self._opened_at
+
+    def _prune_window(self, now: float) -> None:
+        """Drop entries that fell out of the window by age or by count.
+        Called under `_lock` by the record_* paths."""
+        cutoff = now - self.window_seconds
+        while self._window and self._window[0][0] < cutoff:
+            self._window.popleft()
+        while len(self._window) > self.window_size:
+            self._window.popleft()
 
     async def _hydrate(self) -> None:
         if self._hydrated or self.store is None:
@@ -117,9 +153,23 @@ class CircuitBreaker:
             return
         try:
             self._state = CircuitState(snapshot["state"])
-            self._failure_count = int(snapshot.get("failure_count", 0))
             self._opened_at = float(snapshot.get("opened_at", 0.0))
-        except (KeyError, ValueError):
+            # A snapshot written before the window existed carries only
+            # `failure_count`; seed the window with that many failures so an
+            # in-flight rollout degrades to the old behaviour rather than
+            # silently starting every breaker from a clean slate.
+            window = snapshot.get("window")
+            if isinstance(window, list):
+                self._window = deque(
+                    (float(ts), bool(failed))
+                    for ts, failed in window
+                    if isinstance(ts, int | float)
+                )
+            else:
+                legacy_failures = int(snapshot.get("failure_count", 0))
+                now = time.time()
+                self._window = deque((now, True) for _ in range(legacy_failures))
+        except (KeyError, TypeError, ValueError):
             pass  # corrupt/unrecognized snapshot: fall back to a fresh CLOSED breaker
 
     async def refresh(self) -> None:
@@ -156,7 +206,10 @@ class CircuitBreaker:
             self.name,
             {
                 "state": self._state.value,
-                "failure_count": self._failure_count,
+                # Retained for a reader still on the pre-window snapshot
+                # shape (another replica mid-rollout, the admin surface).
+                "failure_count": self.failure_count,
+                "window": [[ts, failed] for ts, failed in self._window],
                 "opened_at": self._opened_at,
             },
         )
@@ -178,9 +231,19 @@ class CircuitBreaker:
     async def record_success(self) -> None:
         async with self._lock:
             if self._state is CircuitState.HALF_OPEN:
+                # A passing probe means the provider recovered: clear the
+                # window rather than carrying pre-outage failures forward,
+                # which would re-trip the breaker on the next single failure.
                 self._half_open_in_flight = max(0, self._half_open_in_flight - 1)
-            self._state = CircuitState.CLOSED
-            self._failure_count = 0
+                self._window.clear()
+                self._state = CircuitState.CLOSED
+            else:
+                # Records the outcome without changing state. Reachable while
+                # OPEN by a call that started before the breaker tripped —
+                # only a HALF_OPEN probe may close it, never a straggler.
+                now = time.time()
+                self._window.append((now, False))
+                self._prune_window(now)
             await self._persist()
 
     async def record_failure(self) -> None:
@@ -190,8 +253,13 @@ class CircuitBreaker:
                 self._half_open_in_flight = max(0, self._half_open_in_flight - 1)
                 await self._trip()
                 return
-            self._failure_count += 1
-            if self._failure_count >= self.failure_threshold:
+            now = time.time()
+            self._window.append((now, True))
+            self._prune_window(now)
+            if (
+                len(self._window) >= self.min_window_calls
+                and self.failure_rate >= self.failure_rate_threshold
+            ):
                 await self._trip()
             else:
                 await self._persist()
@@ -199,7 +267,10 @@ class CircuitBreaker:
     async def _trip(self) -> None:
         self._state = CircuitState.OPEN
         self._opened_at = time.time()
-        self._failure_count = 0
+        # Clear rather than keep: the window that justified tripping must not
+        # also be what judges the HALF_OPEN probe, or a single post-recovery
+        # failure re-opens on stale pre-outage evidence.
+        self._window.clear()
         await self._persist()
 
     async def force_close(self) -> None:
@@ -212,7 +283,7 @@ class CircuitBreaker:
         cross-process sync" model as `_hydrate`."""
         async with self._lock:
             self._state = CircuitState.CLOSED
-            self._failure_count = 0
+            self._window.clear()
             self._opened_at = 0.0
             self._half_open_in_flight = 0
             await self._persist()

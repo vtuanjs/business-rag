@@ -22,7 +22,17 @@ export default function CircuitBreakersTab() {
       width: 120,
       render: (state: string) => <Tag color={STATE_COLORS[state] ?? "default"}>{state}</Tag>,
     },
-    { title: "Failure count", dataIndex: "failure_count", width: 130 },
+    {
+      title: "Recent failures",
+      dataIndex: "failure_count",
+      width: 150,
+      render: (failures: number, record) =>
+        record.window_calls === 0 ? (
+          <Typography.Text type="secondary">—</Typography.Text>
+        ) : (
+          `${failures}/${record.window_calls} (${Math.round(record.failure_rate * 100)}%)`
+        ),
+    },
     {
       title: "Opened at",
       dataIndex: "opened_at",

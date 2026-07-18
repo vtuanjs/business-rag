@@ -366,7 +366,7 @@ async def test_circuit_breaker_state_persists_across_gateway_instances():
     gateway_a = make_gateway({model_id: FakeClient(failures=99, exc=ValueError("down"))})
     gateway_a._circuit_breaker_store = store
 
-    for _ in range(gateway_a._settings.circuit_failure_threshold):
+    for _ in range(gateway_a._settings.circuit_min_window_calls):
         with pytest.raises(Exception):
             await gateway_a.chat("hi", model_chain=[model_id])
     assert gateway_a.breaker_states()[model_id] == "open"
@@ -424,7 +424,7 @@ async def test_logging_tracer_redacts_pii_from_error(caplog):
     tracer = LoggingTracer()
     gateway = make_gateway(
         {"openai:gpt-4o-mini": FakeClient(failures=99, exc=ValueError("contact a@x.com"))},
-        circuit_failure_threshold=99,
+        circuit_min_window_calls=99,
     )
     gateway._tracer = tracer
 

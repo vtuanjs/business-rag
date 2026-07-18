@@ -480,6 +480,8 @@ export interface CircuitBreakerSummary {
   model_id: string;
   state: string;
   failure_count: number;
+  window_calls: number;
+  failure_rate: number;
   opened_at: string | null;
   recovery_seconds: number;
   retry_after_seconds: number | null;

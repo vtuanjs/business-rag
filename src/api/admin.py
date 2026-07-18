@@ -955,6 +955,8 @@ def _alert_on_breaker_transitions(details: list[BreakerDetail]) -> None:
                 {
                     "model_id": detail.model_id,
                     "failure_count": detail.failure_count,
+                    "window_calls": detail.window_calls,
+                    "failure_rate": detail.failure_rate,
                     "recovery_seconds": detail.recovery_seconds,
                 },
             )
@@ -971,6 +973,8 @@ async def list_circuit_breakers() -> CircuitBreakerListResponse:
             model_id=detail.model_id,
             state=detail.state,
             failure_count=detail.failure_count,
+            window_calls=detail.window_calls,
+            failure_rate=detail.failure_rate,
             opened_at=datetime.fromtimestamp(detail.opened_at) if detail.opened_at else None,
             recovery_seconds=detail.recovery_seconds,
             retry_after_seconds=detail.retry_after_seconds,

@@ -108,7 +108,8 @@ def make_gateway(clients: dict[str, FakeClient], **settings_overrides) -> AIGate
         "google_api_key": "",
         "OLLAMA_API_KEY": "ollama-test",
         "llm_retry_base_seconds": 0.0,
-        "circuit_failure_threshold": 2,
+        "circuit_min_window_calls": 2,
+        "circuit_failure_rate_threshold": 0.5,
         **settings_overrides,
     }
     settings = Settings(_env_file=None, **settings_kwargs)
@@ -255,7 +256,8 @@ async def test_breaker_details_reports_failure_count_and_opened_at():
     details = {d.model_id: d for d in await gateway.breaker_details()}
     detail = details["openai:gpt-4o-mini"]
     assert detail.state == "open"
-    assert detail.failure_count == 0  # reset to 0 on trip
+    assert detail.failure_count == 0  # window cleared on trip
+    assert detail.window_calls == 0
     assert detail.opened_at is not None and detail.opened_at > 0
     assert detail.recovery_seconds > 0
     assert detail.retry_after_seconds is not None

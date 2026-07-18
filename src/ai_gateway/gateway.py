@@ -463,6 +463,8 @@ class AIGateway:
                 model_id=name,
                 state=breaker.state.value,
                 failure_count=breaker.failure_count,
+                window_calls=breaker.window_calls,
+                failure_rate=breaker.failure_rate,
                 opened_at=breaker.opened_at or None,
                 recovery_seconds=breaker.recovery_seconds,
                 retry_after_seconds=(
@@ -491,7 +493,10 @@ class AIGateway:
         if model_id not in self._breakers:
             self._breakers[model_id] = CircuitBreaker(
                 name=model_id,
-                failure_threshold=self._settings.circuit_failure_threshold,
+                failure_rate_threshold=self._settings.circuit_failure_rate_threshold,
+                min_window_calls=self._settings.circuit_min_window_calls,
+                window_size=self._settings.circuit_window_size,
+                window_seconds=self._settings.circuit_window_seconds,
                 recovery_seconds=self._settings.circuit_recovery_seconds,
                 half_open_max_calls=self._settings.circuit_half_open_max_calls,
                 store=self._circuit_breaker_store,

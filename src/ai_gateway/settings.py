@@ -393,7 +393,16 @@ class Settings(BaseSettings):
     # Circuit breaker tuning (per model). circuit_recovery_seconds is how
     # long an OPEN circuit stays open before a probe (HALF_OPEN) is allowed
     # — defaults to 30 minutes; override via env e.g. CIRCUIT_RECOVERY_SECONDS=60.
-    circuit_failure_threshold: int = 5
+    # The CLOSED -> OPEN trigger is a rolling failure *rate* over the last
+    # circuit_window_size calls (also bounded to circuit_window_seconds), not
+    # a consecutive-failure count — a rate-limited provider that intermittently
+    # succeeds never accumulates a streak, so a counter would leave it in every
+    # fallback chain forever. min_window_calls keeps one unlucky failure on a
+    # rarely-used model from tripping it on a 1/1 sample.
+    circuit_failure_rate_threshold: float = 0.5
+    circuit_min_window_calls: int = 4
+    circuit_window_size: int = 20
+    circuit_window_seconds: float = 300.0
     circuit_recovery_seconds: float = 1800.0
     circuit_half_open_max_calls: int = 1
 

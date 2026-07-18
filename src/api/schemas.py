@@ -277,6 +277,8 @@ class CircuitBreakerSummary(BaseModel):
     model_id: str
     state: str
     failure_count: int
+    window_calls: int
+    failure_rate: float
     opened_at: datetime | None
     recovery_seconds: float
     retry_after_seconds: float | None
