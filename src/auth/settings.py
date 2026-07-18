@@ -5,6 +5,7 @@ usable (and extractable, like `ai_gateway`) independent of storage choice.
 
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,10 +16,14 @@ class AuthSettings(BaseSettings):
         extra="ignore",
     )
 
-    # HMAC secret for signing access and refresh tokens. This default is
-    # dev-only and publicly known (it's in this file) — always override via
-    # JWT_SECRET_KEY in any environment beyond a laptop.
-    jwt_secret_key: str = "dev-only-insecure-secret-override-in-.env"
+    # HMAC secret for signing access and refresh tokens. REQUIRED — no default
+    # on purpose: a fallback here would be publicly known (it'd be in this
+    # file), so a server that forgot to set JWT_SECRET_KEY would silently sign
+    # tokens with a guessable secret. Missing, empty, or shorter than 32 bytes
+    # ⇒ pydantic raises at startup. The 32-byte floor is RFC 7518 §3.2's
+    # minimum for HS256; PyJWT otherwise only emits an InsecureKeyLengthWarning,
+    # which is precisely the kind of thing nobody reads in a server log.
+    jwt_secret_key: str = Field(min_length=32)
     jwt_algorithm: str = "HS256"
 
     # Access tokens are short-lived; `/auth/refresh` (backed by the

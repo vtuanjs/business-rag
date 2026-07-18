@@ -54,6 +54,12 @@ class ObservabilitySettings(BaseSettings):
     # OTLP/HTTP collector endpoint (Jaeger's receiver). Unset ⇒ no OTLP export,
     # Postgres usage/scores unaffected (env: OTEL_EXPORTER_OTLP_ENDPOINT).
     otel_exporter_otlp_endpoint: str | None = None
+    # On-call paging webhook (env: ALERT_WEBHOOK_URL). REQUIRED, but an empty
+    # value is allowed and means "no alerting" — the point is that the choice
+    # is explicit. A missing var used to silently route every circuit-breaker
+    # trip and failed eval run nowhere; now a server that forgot it fails at
+    # startup instead.
+    alert_webhook_url: str
 
     @field_validator("otel_sample_rate", mode="before")
     @classmethod

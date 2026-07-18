@@ -4,6 +4,7 @@ consumer that isn't auth."""
 
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,10 +15,11 @@ class StorageSettings(BaseSettings):
         extra="ignore",
     )
 
-    # Postgres DSN (async driver). Defaults to the docker-compose Postgres
-    # started by `just up`. Configurable via env:
+    # Postgres DSN (async driver). REQUIRED — no default on purpose: a
+    # localhost fallback would let a server that forgot DATABASE_URL start up
+    # pointing at the wrong (or no) database instead of failing loudly.
     # DATABASE_URL=postgresql+asyncpg://user:pass@host:port/db
-    database_url: str = "postgresql+asyncpg://rag:rag@localhost:5433/rag"
+    database_url: str = Field(min_length=1)
 
 
 @lru_cache

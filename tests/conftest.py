@@ -6,16 +6,40 @@ an httpx client wired to the ASGI app with that DB substituted in for
 real app uses — `storages.providers` still builds the Postgres-backed store,
 just on top of a swapped-out session."""
 
-import httpx
-import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import SQLModel
-from sqlmodel.ext.asyncio.session import AsyncSession
+import os
 
-from api import app as app_module
-from auth.settings import get_auth_settings
-from storages import get_object_store, get_session
+# The settings that a server must never silently default (DB DSNs, the JWT
+# signing secret, the object-store endpoint/credentials, CORS, the paging
+# webhook) are declared REQUIRED — no default in code — so a missing one
+# fails loudly at startup instead of quietly running misconfigured. The suite
+# still has to run offline with no `.env`, so it supplies its own throwaway
+# values here. Set before any project import, since settings objects are
+# constructed lazily on first access. `setdefault`, so a real environment
+# (or CI) still wins.
+for _key, _value in {
+    # >= 32 bytes: RFC 7518's HS256 floor, enforced by AuthSettings.
+    "JWT_SECRET_KEY": "test-only-not-a-real-secret-0123456789",
+    "DATABASE_URL": "postgresql+asyncpg://test:test@localhost:5432/test",
+    "CHECKPOINT_DATABASE_URL": "postgresql://test:test@localhost:5432/test",
+    "CORS_ALLOWED_ORIGINS": '["http://localhost:8000"]',
+    "RUSTFS_ENDPOINT_URL": "http://localhost:9000",
+    "RUSTFS_ACCESS_KEY": "test",
+    "RUSTFS_SECRET_KEY": "test",
+    # Empty = alerting off, the explicit "no webhook" value.
+    "ALERT_WEBHOOK_URL": "",
+}.items():
+    os.environ.setdefault(_key, _value)
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
+from sqlalchemy.pool import StaticPool  # noqa: E402
+from sqlmodel import SQLModel  # noqa: E402
+from sqlmodel.ext.asyncio.session import AsyncSession  # noqa: E402
+
+from api import app as app_module  # noqa: E402
+from auth.settings import get_auth_settings  # noqa: E402
+from storages import get_object_store, get_session  # noqa: E402
 
 
 class FakeObjectStore:
@@ -57,6 +81,7 @@ def _hermetic_observability_settings(monkeypatch):
     switch tracing on mid-test — triggering real trace-store connections. Force
     it to read only the process env (which `monkeypatch.setenv/delenv` in the
     tracing tests control), never the `.env`/`.env.local` files."""
+    from observability import alerts as alerts_mod
     from observability import otel as otel_mod
     from observability import settings as obs_settings
 
@@ -65,7 +90,10 @@ def _hermetic_observability_settings(monkeypatch):
     def _process_env_only() -> obs_settings.ObservabilitySettings:
         return obs_settings.ObservabilitySettings(_env_file=None)
 
+    # Every module that imported the accessor by name needs its own binding
+    # replaced — importing the name copies it into that module's namespace.
     monkeypatch.setattr(otel_mod, "get_observability_settings", _process_env_only)
+    monkeypatch.setattr(alerts_mod, "get_observability_settings", _process_env_only)
     monkeypatch.setattr(obs_settings, "get_observability_settings", _process_env_only)
 
 

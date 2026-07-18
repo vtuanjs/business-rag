@@ -11,9 +11,9 @@ rather than to every package that happens to run background work.
 
 Standalone/extractable like `ai_gateway`/`storages`/`observability`: the
 library modules here (`client`, `worker`) import no business-domain package.
-They read `settings.py` for env (`HatchetSettings`) — the same one-hop-down
-dependency `ai_gateway.gateway`'s `storages.providers` import already takes,
-and the reason `orchestrator.worker.run_worker` takes its task list as an
+Env config is owned here too — `orchestrator.settings.HatchetSettings`, so
+there's no dependency back on the app's `settings.py` at all; this is also
+the reason `orchestrator.worker.run_worker` takes its task list as an
 argument rather than importing the task modules. The lone exception is
 `orchestrator.__main__` (the `python -m orchestrator` worker entry), which —
 like `api.app` — is a composition root and does import the task modules;

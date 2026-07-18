@@ -16,16 +16,15 @@ anything — works out of the box with no relay/transform layer in between;
 `event`/`detail`/`timestamp` remain for any consumer that wants the
 structured form instead (or as well).
 
-Same keyless-is-free contract as `observability.otel`'s `OTEL_TRACING_ENABLED`
-and `storages.redis.settings.RedisSettings.url`: nothing is configured
-unless `ALERT_WEBHOOK_URL` is set, so the test suite and local dev never make
-a network call. Read directly via `os.environ` rather than a pydantic
-`Settings`/`RagSettings` field — this package can't import either (both live
-alongside the business-domain packages per `.claude/rules/architecture.md`'s
-import-direction rule, which `observability` must not cross), and every
-other cross-cutting env flag this package already reads
-(`OTEL_TRACING_ENABLED`, `TRACE_ARCHIVE_RETENTION_DAYS`, ...) follows the
-same plain-`os.environ` convention for exactly that reason.
+`ALERT_WEBHOOK_URL` is read through this package's own
+`ObservabilitySettings` (`observability.settings`) — not the app's
+`settings.py`, which `observability` must not import per
+`.claude/rules/architecture.md`'s import-direction rule. It is a **required**
+setting with no default, but an *empty* value is allowed and means "no
+alerting": an unset var used to make every circuit-breaker trip and failed
+eval run page silently into nowhere, so the choice is now explicit rather
+than implicit. Empty ⇒ `send_alert` no-ops, so the test suite and local dev
+still never make a network call.
 
 `send_alert` is best-effort by design: a broken/misconfigured webhook (bad
 URL, DNS failure, non-2xx response, timeout) is logged and swallowed, never
@@ -34,11 +33,12 @@ or an eval run's exit code.
 """
 
 import logging
-import os
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+
+from observability.settings import get_observability_settings
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,7 @@ _TIMEOUT_SECONDS = 5.0
 
 
 def _webhook_url() -> str | None:
-    return os.environ.get(_ENV_FLAG) or None
+    return get_observability_settings().alert_webhook_url or None
 
 
 def alerts_enabled() -> bool:

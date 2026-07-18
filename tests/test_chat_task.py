@@ -16,7 +16,7 @@ import json
 from api import chat_task as chat_task_module
 from api.chat_task import ChatTaskInput, chat_turn, run_chat_turn
 from orchestrator import ConcurrencyLimitStrategy, RateLimitDuration
-from settings import get_hatchet_settings
+from orchestrator.settings import get_hatchet_settings
 
 
 class TestBackPressureConfig:

@@ -4,6 +4,7 @@ and the two call sites wired to it (`api.admin`'s circuit-breaker poll,
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from ai_gateway.circuit_breaker import BreakerDetail
 from evals import __main__ as evals_main
@@ -20,15 +21,25 @@ class _FakeResponse:
 
 
 class TestSendAlert:
-    def test_noop_when_unset(self, monkeypatch):
-        monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
+    def test_noop_when_explicitly_empty(self, monkeypatch):
+        """Empty is the *explicit* "no alerting" value — the only way to turn
+        paging off now that the setting is required."""
+        monkeypatch.setenv("ALERT_WEBHOOK_URL", "")
         calls = []
         monkeypatch.setattr(httpx, "post", lambda *a, **kw: calls.append((a, kw)))
         alerts.send_alert("circuit_breaker_open", {"model_id": "openai:gpt-4o-mini"})
         assert calls == []
 
-    def test_alerts_enabled_reflects_env(self, monkeypatch):
+    def test_missing_webhook_setting_raises(self, monkeypatch):
+        """The whole point of making it required: a server that never set
+        ALERT_WEBHOOK_URL fails loudly instead of paging silently into
+        nowhere. Absent (not empty) ⇒ pydantic refuses to build the settings."""
         monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
+        with pytest.raises(ValidationError):
+            alerts.alerts_enabled()
+
+    def test_alerts_enabled_reflects_env(self, monkeypatch):
+        monkeypatch.setenv("ALERT_WEBHOOK_URL", "")
         assert alerts.alerts_enabled() is False
         monkeypatch.setenv("ALERT_WEBHOOK_URL", "https://hooks.example.com/alert")
         assert alerts.alerts_enabled() is True

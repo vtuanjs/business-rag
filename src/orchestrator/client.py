@@ -29,7 +29,7 @@ import logging
 from hatchet_sdk import ClientConfig, Hatchet
 from hatchet_sdk.config import ClientTLSConfig
 
-from settings import get_hatchet_settings
+from orchestrator.settings import get_hatchet_settings
 
 
 def _b64(payload: dict) -> str:

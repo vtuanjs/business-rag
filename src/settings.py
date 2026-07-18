@@ -1,15 +1,14 @@
-"""App-policy settings — the source of truth for this app's own env.
+"""App-policy settings — how each capability maps to a model tier.
 
-`RagSettings`: how each capability maps to a model tier. The gateway
-(`ai_gateway.settings.Settings`) only knows about generic model tiers and
-their fallback chains — it has no notion of "chat" or "contextualize".
-Mapping those RAG capabilities onto tiers is app policy, so it lives here.
+`RagSettings`: the gateway (`ai_gateway.settings.Settings`) only knows about
+generic model tiers and their fallback chains — it has no notion of "chat" or
+"contextualize". Mapping those RAG capabilities onto tiers is app policy, so
+it lives here, in a neutral top-level module every consumer already imports
+(`agents`, `api`, `evals`, `ingestion`, `modules`, `retrieval`, `tools`).
 
-`HatchetSettings`: how the orchestrator connects and what it throttles
-(ADR 0020). A separate class rather than more fields on `RagSettings`
-because none of it is tier/model policy, but the same module because env
-configuration for this app is declared in one place — `orchestrator/`
-reads these rather than reaching into `os.environ` itself.
+Orchestrator connection/throttling config (`HatchetSettings`) is *not* here —
+it's owned by its consumer, `orchestrator.settings`, so that package stays
+standalone without a dependency back on this one (ADR 0020).
 """
 
 from functools import lru_cache
@@ -199,9 +198,11 @@ class RagSettings(BaseSettings):
     # (langgraph-checkpoint-postgres uses psycopg directly, not SQLAlchemy) —
     # separate from storages' DATABASE_URL (an SQLAlchemy "+asyncpg" DSN for
     # the ORM-backed User/ChatThreadOwner tables) even though both point at
-    # the same Postgres instance by default. Defaults to the docker-compose
-    # Postgres from `just up`. Configurable via env: CHECKPOINT_DATABASE_URL.
-    checkpoint_database_url: str = "postgresql://rag:rag@localhost:5433/rag"
+    # the same Postgres instance. REQUIRED — no default on purpose: a
+    # localhost fallback would let a server that forgot this silently
+    # checkpoint chat history to the wrong (or no) database.
+    # Configurable via env: CHECKPOINT_DATABASE_URL.
+    checkpoint_database_url: str = Field(min_length=1)
 
     # Dedicated embedding model chain for RAG document/figure chunks —
     # distinct from ai_gateway.embeddings' default chain (used by the tool/
@@ -309,9 +310,11 @@ class RagSettings(BaseSettings):
     # refresh-token cookie, the Authorization header) — the web UI is always
     # a separate origin from this backend, e.g. local/docker-compose.yml's
     # "app" profile (web on :8000, backend on :3000; see web/src/lib/config.js)
-    # and dev mode (`just web-dev` on :8000, `just dev` on :3000). Configurable
-    # via env, e.g. CORS_ALLOWED_ORIGINS='["https://rag.example.com"]'.
-    cors_allowed_origins: list[str] = Field(default_factory=lambda: ["http://localhost:8000"])
+    # and dev mode (`just web-dev` on :8000, `just dev` on :3000). REQUIRED —
+    # no default on purpose: a localhost fallback would let a deployed API
+    # silently reject its own web UI's browser calls. JSON list, e.g.
+    # CORS_ALLOWED_ORIGINS='["https://rag.example.com"]'.
+    cors_allowed_origins: list[str] = Field(min_length=1)
 
     def model_chain_for(self, task: TaskType, input_chars: int = 0) -> list[str] | None:
         if task in self.task_model_chains:
@@ -337,57 +340,3 @@ class RagSettings(BaseSettings):
 @lru_cache
 def get_settings() -> RagSettings:
     return RagSettings()
-
-
-class HatchetSettings(BaseSettings):
-    """Orchestrator connection + throttling policy (ADR 0020). Read by
-    `orchestrator/`, which is the only package that imports `hatchet_sdk`."""
-
-    model_config = SettingsConfigDict(
-        env_file=(".env", ".env.local"),
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
-
-    # Minted by `just hatchet-token`. Empty falls back to a fabricated
-    # local-dev token pointing at `just up`'s engine (see
-    # `orchestrator.client`) purely so imports and the offline test suite
-    # work with no engine; it is not a working credential, and the embedded
-    # worker deliberately refuses to start without a real one rather than
-    # retry-looping against an engine it can never authenticate to.
-    hatchet_client_token: str = ""
-    # Overrides the engine address carried in the token's own claims. Only
-    # needed where the client can't reach the engine at the address the
-    # engine broadcasts — e.g. the containerized backend under `just up-app`
-    # (hatchet:7077 on the compose network, not the token's localhost:7077).
-    hatchet_client_host_port: str = ""
-    # gRPC TLS strategy: "none" (plaintext) matches the local hatchet-lite
-    # engine, which runs insecure (`SERVER_GRPC_INSECURE`) — the default here
-    # so `just up` works out of the box. A TLS-terminated production engine
-    # sets this to "tls" via env.
-    hatchet_client_tls_strategy: str = "none"
-    # Engine gRPC + dashboard/API addresses baked into the fabricated local-dev
-    # token (`orchestrator.client._dev_token`) when HATCHET_CLIENT_TOKEN is
-    # unset. Only ever used offline — a real token carries its own address in
-    # its claims — but kept in env so it tracks the compose engine
-    # (`local/docker-compose.yml`'s hatchet-lite) rather than being hardcoded.
-    hatchet_dev_grpc_address: str = "localhost:7077"
-    hatchet_dev_server_url: str = "http://localhost:8888"
-    # Chat turns one user may start per minute. The one-turn-at-a-time rule
-    # is a separate, deliberately non-configurable concurrency key — 0 here
-    # would be a kill switch, not a relaxation. Admin-triggered eval runs are
-    # exempt from both (`evals.tasks`).
-    hatchet_chat_rate_limit: int = 10
-    # Whether `HatchetInstrumentor` also ships the app's custom spans
-    # (`@observe` flow methods, `model_attempt`, tools, retrieval) to the
-    # Hatchet engine's own OTLP collector, so they enrich the dashboard's
-    # per-run Traces waterfall instead of it showing only engine-generated
-    # spans. On by default — this is what makes a chat turn traceable in the
-    # Hatchet UI. Independent of the separate Jaeger export
-    # (`OTEL_EXPORTER_OTLP_ENDPOINT`): a span can go to both, one, or neither.
-    hatchet_otel_collector_enabled: bool = True
-
-
-@lru_cache
-def get_hatchet_settings() -> HatchetSettings:
-    return HatchetSettings()

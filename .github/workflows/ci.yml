@@ -59,16 +59,25 @@ jobs:
       CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
       OLLAMA_API_URL: ${{ secrets.OLLAMA_API_URL }}
       OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
-      # Auth/persistence/log-level vars (DATABASE_URL, CHECKPOINT_DATABASE_URL,
-      # JWT_SECRET_KEY, SECURE_COOKIES, RUSTFS_*, REDIS_CHAT_CACHE_TTL_SECONDS,
-      # LOG_LEVEL) are deliberately NOT set here. `just eval` calls flows
-      # directly (no HTTP/auth), and unlike the provider keys above these all
-      # have a working Settings default — setting an empty secret would
-      # override that default with "" and break startup (e.g. an empty
-      # DATABASE_URL fails SQLAlchemy's URL parser; an empty
-      # SECURE_COOKIES/REDIS_CHAT_CACHE_TTL_SECONDS fails pydantic's bool/int
-      # coercion). Only add one of these here once its secret is actually
-      # populated with a real value.
+      # Connection/secret vars that are REQUIRED (no default in code, so a
+      # server can never run silently misconfigured) must be set explicitly
+      # here — there is no default to fall back on any more. These are not
+      # credentials: they point at the compose services started below on their
+      # host-published ports, so they're hardcoded rather than `secrets.*`
+      # (an unset secret would expand to "" and fail validation).
+      DATABASE_URL: postgresql+asyncpg://rag:rag@localhost:5433/rag
+      CHECKPOINT_DATABASE_URL: postgresql://rag:rag@localhost:5433/rag
+      JWT_SECRET_KEY: ci-only-not-a-real-secret-0123456789
+      RUSTFS_ENDPOINT_URL: http://localhost:9000
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+      CORS_ALLOWED_ORIGINS: '["http://localhost:8000"]'
+      # Empty = alerting off; the explicit "no webhook" value.
+      ALERT_WEBHOOK_URL: ""
+      # Other vars with real defaults (SECURE_COOKIES, LOG_LEVEL,
+      # REDIS_CHAT_CACHE_TTL_SECONDS) are still deliberately unset — setting an
+      # empty secret would override the default with "" and break pydantic's
+      # bool/int coercion. Only add one once its secret holds a real value.
       #
       # REDIS_URL/CIRCUIT_REDIS_MANAGEMENT are hardcoded (not `secrets.*`)
       # rather than following that same rule: they're not credentials, just

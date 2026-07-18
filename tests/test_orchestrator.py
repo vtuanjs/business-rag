@@ -10,7 +10,7 @@ import pytest
 
 from orchestrator import has_real_token, hatchet, run_worker
 from orchestrator.client import _dev_token
-from settings import HatchetSettings
+from orchestrator.settings import HatchetSettings
 
 
 class TestClient:

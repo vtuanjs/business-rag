@@ -45,7 +45,7 @@ from orchestrator import (
     RateLimitDuration,
     hatchet,
 )
-from settings import get_hatchet_settings
+from orchestrator.settings import get_hatchet_settings
 from storages.providers import get_experiment_store, get_object_store
 
 logger = logging.getLogger(__name__)
