@@ -553,6 +553,62 @@ class TestSpanTreeExportedToJaeger:
             == "['query_business_data']"
         )
 
+    async def test_blocked_input_says_which_guardrail_blocked_it(
+        self, monkeypatch, sqlite_trace_store_factory, in_memory_spans
+    ):
+        """A guardrail block short-circuits the turn with no model call —
+        previously indistinguishable in a trace from a turn that just didn't
+        need one."""
+        from tests.test_guardrails import BlockingGuardrail, make_flow
+
+        monkeypatch.setenv(otel._ENV_FLAG, "1")
+        otel.configure(trace_store_factory=sqlite_trace_store_factory)
+        exporter = in_memory_spans()
+        monkeypatch.setattr(
+            "agents.flows.rag_flow.resolve_guardrails", lambda names: [BlockingGuardrail()]
+        )
+
+        flow = make_flow(ScriptedGateway([]), ["blocking"])
+        await flow.chat_reply()
+
+        spans = {s.name: s for s in exporter.get_finished_spans()}
+        assert spans["input_guardrails"].attributes["metadata.outcome"] == "blocked"
+        assert spans["input_guardrails"].attributes["metadata.blocked_by"] == "blocking"
+
+    async def test_cache_lookup_is_spanned_on_hit_and_on_miss(
+        self, monkeypatch, sqlite_trace_store_factory, in_memory_spans
+    ):
+        """The lookup is a network round-trip on the request path whether or
+        not it hits; `cache_hit` only fires on a hit, so without this span a
+        slow or failing cache is unexplained latency inside `chat()`."""
+        from langchain_core.messages import AIMessage as LcAIMessage
+
+        from tests.test_gateway import FakeClient, make_gateway
+        from tests.test_gateway_hooks import RecordingCache
+
+        monkeypatch.setenv(otel._ENV_FLAG, "1")
+        otel.configure(trace_store_factory=sqlite_trace_store_factory)
+        exporter = in_memory_spans()
+
+        gateway = make_gateway({"openai:gpt-4o-mini": FakeClient(reply="fresh")})
+        gateway._cache = RecordingCache(hit=LcAIMessage(content="cached"))
+        await gateway.chat("what is the refund policy?", model_chain=["openai:gpt-4o-mini"])
+
+        hit_spans = {s.name: s for s in exporter.get_finished_spans()}
+        assert hit_spans["cache_lookup"].attributes["outcome"] == "hit"
+        # A hit never reaches the model, so nothing is written back.
+        assert "cache_write" not in hit_spans
+
+        exporter.clear()
+        gateway = make_gateway({"openai:gpt-4o-mini": FakeClient(reply="fresh")})
+        gateway._cache = RecordingCache(hit=None)
+        await gateway.chat("what is the refund policy?", model_chain=["openai:gpt-4o-mini"])
+
+        miss_spans = {s.name: s for s in exporter.get_finished_spans()}
+        assert miss_spans["cache_lookup"].attributes["outcome"] == "miss"
+        # A miss goes to the model, then writes the reply back — both spanned.
+        assert "cache_write" in miss_spans
+
     async def test_retrieval_channels_each_get_their_own_span(
         self, monkeypatch, sqlite_trace_store_factory, in_memory_spans
     ):

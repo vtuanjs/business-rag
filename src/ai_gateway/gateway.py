@@ -58,12 +58,15 @@ from ai_gateway.pricing import estimate_cost_usd
 from ai_gateway.settings import Settings, get_settings
 from ai_gateway.thinking import DEFAULT_THINKING_BUDGET_TOKENS
 from ai_gateway.tracing import (
+    _CACHE_LOOKUP_KIND,
+    _CACHE_WRITE_KIND,
     CallEvent,
     CompositeTracer,
     GatewayTracer,
     LoggingTracer,
     NullTracer,
     OtelTracer,
+    gateway_span,
 )
 from pkg.utils import exponential_backoff_delay, is_meaningful_query, is_transient, parse_model_id
 from storages.providers import get_chat_cache_store, get_circuit_breaker_store
@@ -200,13 +203,20 @@ class AIGateway:
             and is_meaningful_query(latest_human_text(messages))
         )
         if cacheable:
-            try:
-                cached = await self._cache.get(
-                    messages, model_chain=candidates, temperature=temperature, schema=schema
-                )
-            except Exception as exc:  # noqa: BLE001 — cache is best-effort, never blocks the call
-                logger.warning("Cache get failed, proceeding without cache: %s", exc)
-                cached = None
+            # Spanned hit *or* miss: the lookup is a network round-trip on the
+            # request path either way, and `on_cache_hit` below only fires on a
+            # hit — so a slow or failing cache was previously invisible, showing
+            # up as unexplained latency attributed to `chat()` itself.
+            with gateway_span("cache_lookup", _CACHE_LOOKUP_KIND) as span:
+                try:
+                    cached = await self._cache.get(
+                        messages, model_chain=candidates, temperature=temperature, schema=schema
+                    )
+                    span.set_attribute("outcome", "hit" if cached is not None else "miss")
+                except Exception as exc:  # noqa: BLE001 — cache is best-effort, never blocks the call
+                    logger.warning("Cache get failed, proceeding without cache: %s", exc)
+                    span.set_attribute("outcome", "error")
+                    cached = None
             if cached is not None:
                 self._tracer.on_cache_hit(
                     candidates,
@@ -290,16 +300,18 @@ class AIGateway:
             )
             self._tracer.on_call_end(succeeded=True, attempts=len(attempts) + 1)
             if cacheable and isinstance(result, (AIMessage, BaseModel)):
-                try:
-                    await self._cache.set(
-                        messages,
-                        result,
-                        model_chain=candidates,
-                        temperature=temperature,
-                        schema=schema,
-                    )
-                except Exception as exc:  # noqa: BLE001 — cache is best-effort, never blocks the call
-                    logger.warning("Cache set failed, ignoring: %s", exc)
+                with gateway_span("cache_write", _CACHE_WRITE_KIND) as span:
+                    try:
+                        await self._cache.set(
+                            messages,
+                            result,
+                            model_chain=candidates,
+                            temperature=temperature,
+                            schema=schema,
+                        )
+                    except Exception as exc:  # noqa: BLE001 — cache is best-effort, never blocks the call
+                        logger.warning("Cache set failed, ignoring: %s", exc)
+                        span.set_attribute("outcome", "error")
             return result
 
         self._tracer.on_call_end(succeeded=False, attempts=len(attempts))

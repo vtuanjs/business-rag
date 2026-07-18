@@ -18,6 +18,7 @@ from agents.memory import condense_history
 from observability.otel import (
     observe,
     score_current_trace,
+    span,
     update_current_observation,
     update_current_span,
 )
@@ -393,27 +394,42 @@ class RagFlow:
         text = self._content_text(reply.content)
         if not text:
             return reply
-        verdict = await GUARDRAIL_REGISTRY[GuardrailName.PII_REDACTOR].check(text)
-        if verdict.text == text:
+        with span("output_guardrails", kind=SpanKind.GUARDRAIL):
+            verdict = await GUARDRAIL_REGISTRY[GuardrailName.PII_REDACTOR].check(text)
+            redacted = verdict.text != text
+            update_current_span(metadata={"outcome": "redacted" if redacted else "passed"})
+        if not redacted:
             return reply
         return reply.model_copy(update={"content": verdict.text})
 
+    @observe(name="input_guardrails", kind=SpanKind.GUARDRAIL)
     async def _apply_input_guardrails(self, history: list) -> AIMessage | None:
         """Run configured guardrails over the latest user message, rewriting
         it in place (e.g. PII placeholders). Returns a refusal message when
-        a guardrail blocks — the model is never called in that case."""
+        a guardrail blocks — the model is never called in that case.
+
+        Spanned because a block short-circuits the entire turn: without it the
+        trace shows a `chat_reply` that made no model call, with nothing saying
+        a guardrail is why."""
         guardrails = resolve_guardrails(self.context.chat_guardrail_names)
         if not guardrails or not history:
             return None
         content = getattr(history[-1], "content", None)
         if not isinstance(content, str):
             return None
+        update_current_span(metadata={"guardrails": [g.name for g in guardrails]})
         for guardrail in guardrails:
             verdict = await guardrail.check(content)
             if not verdict.allowed:
                 logger.warning("Guardrail %s blocked input: %s", guardrail.name, verdict.reason)
+                update_current_span(metadata={"outcome": "blocked", "blocked_by": guardrail.name})
                 return AIMessage(content=GUARDRAIL_REFUSAL)
             content = verdict.text
-        if content != history[-1].content:
+        rewritten = content != history[-1].content
+        if rewritten:
             history[-1] = HumanMessage(content=content)
+        # "rewritten" is the PII-redaction case — the turn proceeds, but on
+        # text the user didn't type, which is worth seeing when a reply looks
+        # like it answered a different question.
+        update_current_span(metadata={"outcome": "rewritten" if rewritten else "passed"})
         return None

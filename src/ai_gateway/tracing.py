@@ -37,10 +37,10 @@ is the dedicated hook for that case, logged by `LoggingTracer` like any other
 event — grep `logs/app.log` for `"event": "cache_hit"` — and, unlike the
 Langfuse-only tracer this replaced, also given its own `OtelTracer` span
 (`cache_hit`, tagged `KV_CACHE_HIT` — this hook only ever fires for the
-gateway's exact-match `KVCache` slot; the escalation embedding-similarity
-`SemanticCache` hit is a separate `SEMANTIC_CACHE_HIT` span emitted directly
-by `tools.escalation.agent`, since that cache is used standalone,
-never through this hook), since a cache hit is real information worth
+gateway's exact-match `KVCache` slot; the embedding-similarity `SemanticCache`
+would emit its own `SEMANTIC_CACHE_HIT` span, since it's used standalone rather
+than through this hook, but no live call path uses it today — ADR 0006), since
+a cache hit is real information worth
 seeing in the `/admin` waterfall even though it isn't a model attempt; that
 span carries the same `input`/`output` attributes a `MODEL_ATTEMPT` span
 would have, so "what got served from cache" is visible without following
@@ -50,6 +50,8 @@ the FK back to whatever earlier call originally populated the cache entry.
 import contextvars
 import json
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -224,6 +226,13 @@ _GATEWAY_CALL_KIND = "GATEWAY_CALL"
 # per query per retrieval channel — and once per chunk during ingestion — so
 # spanning every success would swamp the trace for no signal.
 _EMBEDDING_FAILURE_KIND = "EMBEDDING_FAILURE"
+# The cache round-trips around a `chat()` call. `_KV_CACHE_HIT_KIND` above
+# marks a *served* reply (a point event, carrying the served input/output);
+# these two bound the lookup and the write, which cost real time on the
+# request path whether or not they hit — a miss used to be entirely invisible,
+# so a slow Redis showed up only as unexplained latency inside `chat()`.
+_CACHE_LOOKUP_KIND = "CACHE_LOOKUP"
+_CACHE_WRITE_KIND = "CACHE_WRITE"
 
 # Holds the in-flight `gateway_call` span (+ the OTel context token to detach
 # it with) between `on_call_start` and `on_call_end` — a `ContextVar`, not an
@@ -253,6 +262,35 @@ _EMBEDDING_FAILED_SCORE = "embedding_failed"
 
 def _text_attr(text: str | None) -> str | None:
     return redact_pii(text)[0] if text else None
+
+
+@contextmanager
+def gateway_span(name: str, kind: str, **attributes: object) -> Iterator[otel_trace.Span]:
+    """Wrap a block of gateway work in an OTel span — `ai_gateway`'s local twin
+    of `observability.otel.span` (which it must not import).
+
+    Deliberately *not* a `GatewayTracer` method: that Protocol models the
+    call/attempt *lifecycle* as point events, and every backend implements all
+    of them. This measures the duration of one step, which has no lifecycle and
+    nothing meaningful to say to `LoggingTracer`. Same no-op-when-unconfigured
+    contract as `OtelTracer` — the ambient global tracer drops every span
+    unless `observability.otel.configure()` has registered a real provider, so
+    the offline test suite is unaffected.
+
+    Best-effort like everything else here: the yielded span is a no-op stand-in
+    if span creation itself fails, so a tracing fault can never break the cache
+    round-trip it's measuring."""
+    tracer = otel_trace.get_tracer("ai_gateway.tracing")
+    try:
+        span = tracer.start_span(name, attributes={SPAN_KIND_ATTR: kind, **attributes})
+    except Exception:  # noqa: BLE001 — measurement must never break the traced call
+        logger.debug("otel %s span start failed", name, exc_info=True)
+        yield otel_trace.INVALID_SPAN
+        return
+    # `use_span` records the exception and sets ERROR status on the way out,
+    # then re-raises — the caller's own error handling is unchanged.
+    with otel_trace.use_span(span, end_on_exit=True):
+        yield span
 
 
 class OtelTracer:

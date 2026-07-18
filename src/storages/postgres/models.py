@@ -730,7 +730,15 @@ class SpanKind(StrEnum):
     `KV_CACHE_HIT` a reply served from `AIGateway.chat`'s exact-match Redis
     cache (`ai_gateway.cache.KVCache`) without a model attempt;
     `SEMANTIC_CACHE_HIT` a reply served from an embedding-similarity cache
-    (`ai_gateway.cache.SemanticCache`) instead of a fresh model call;
+    (`ai_gateway.cache.SemanticCache`) instead of a fresh model call — no live
+    call path emits this today, since `SemanticCache` is currently unused
+    (ADR 0006); `CACHE_LOOKUP`/`CACHE_WRITE` bound the cache round-trips
+    themselves (`AIGateway.chat`), spanned hit *or* miss so a slow/failing
+    cache isn't just unexplained latency inside the call;
+    `GUARDRAIL` one guardrail pass over user input or model output
+    (`RagFlow._apply_input_guardrails`/`_redact_output_pii`) — a block
+    short-circuits the whole turn, so it needs to be visible as the reason
+    a turn made no model call;
     `AI_TOOL_DOMAIN_EXEMPLARS` the tool router's Layer 1a embedding-ranked
     vector lookup over `AiToolDomainExemplar`
     (`ToolRouter._retrieve_domain_candidates`) that narrows the query to
@@ -763,6 +771,9 @@ class SpanKind(StrEnum):
     TOOL = "TOOL"
     KV_CACHE_HIT = "KV_CACHE_HIT"
     SEMANTIC_CACHE_HIT = "SEMANTIC_CACHE_HIT"
+    CACHE_LOOKUP = "CACHE_LOOKUP"
+    CACHE_WRITE = "CACHE_WRITE"
+    GUARDRAIL = "GUARDRAIL"
     AI_TOOL_DOMAIN_EXEMPLARS = "AI_TOOL_DOMAIN_EXEMPLARS"
     AI_TOOL_EXEMPLARS = "AI_TOOL_EXEMPLARS"
     RETRIEVAL = "RETRIEVAL"
