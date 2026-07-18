@@ -30,7 +30,11 @@ def get_engine() -> AsyncEngine:
         loop_id = 0
     engine = _engines.get(loop_id)
     if engine is None:
-        engine = create_async_engine(get_storage_settings().database_url)
+        # pool_pre_ping validates a pooled connection before use, replacing one
+        # the server has since closed (idle timeout, Postgres restart, network
+        # blip) instead of failing the query on a dead connection — the asyncpg
+        # analogue of the psycopg pool's `check` in agents.checkpointer.
+        engine = create_async_engine(get_storage_settings().database_url, pool_pre_ping=True)
         _engines[loop_id] = engine
     return engine
 

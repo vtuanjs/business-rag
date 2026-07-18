@@ -17,16 +17,25 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import psycopg
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph.state import CompiledStateGraph
 from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from agents.graph import graph_builder
 from settings import get_settings
 
 logger = logging.getLogger(__name__)
+
+# Checkpoint-write failures worth one re-run: a connection the server closed
+# *while the query was in flight* (`OperationalError` — `check`/pool_pre_ping
+# can't catch this, they only validate at checkout) and Postgres being briefly
+# unreachable (`PoolTimeout`, e.g. mid-restart). A caller retries only when the
+# turn produced no client-visible output yet, since the checkpoint write is
+# idempotent per (thread_id, checkpoint_id) but re-streaming tokens is not.
+RETRIABLE_CHECKPOINT_ERRORS: tuple[type[Exception], ...] = (psycopg.OperationalError, PoolTimeout)
 
 
 def new_checkpoint_pool() -> AsyncConnectionPool:
@@ -38,6 +47,13 @@ def new_checkpoint_pool() -> AsyncConnectionPool:
     return AsyncConnectionPool(
         conninfo=get_settings().checkpoint_database_url,
         kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": 0},
+        # Validate (and transparently replace) a pooled connection before
+        # handing it out. Without this the pool serves connections the server
+        # has since closed — an idle-timeout, a Postgres restart, a network
+        # blip — and the next checkpoint write dies with "consuming input
+        # failed: server closed the connection unexpectedly". The check makes a
+        # stale connection cost one silent reconnect instead of a failed turn.
+        check=AsyncConnectionPool.check_connection,
         open=False,
     )
 

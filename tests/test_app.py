@@ -111,6 +111,47 @@ async def test_chat_stream_done_event_has_empty_payload(client, auth_headers, mo
     assert "event: done\r\ndata: {}" in text
 
 
+async def test_chat_stream_retries_when_checkpoint_drops_before_any_token(
+    client, auth_headers, monkeypatch
+):
+    """A connection the DB closed mid-turn — before any token reached the
+    client — is retried once, so the client sees a clean reply instead of the
+    `consuming input failed: server closed the connection unexpectedly` error."""
+    import psycopg
+
+    attempts = {"n": 0}
+
+    async def fake_astream(state, config, context=None, stream_mode=None):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+            yield  # pragma: no cover — makes this an async generator
+        yield ("updates", {"chat": {"messages": [AIMessage(content="Refunds within 30 days.")]}})
+
+    text = await _stream_chat_body(client, auth_headers, monkeypatch, fake_astream)
+    assert attempts["n"] == 2  # retried exactly once
+    assert "event: error" not in text
+    assert "event: done" in text
+    assert "Refunds" in text
+
+
+async def test_chat_stream_does_not_retry_after_tokens_streamed(client, auth_headers, monkeypatch):
+    """Once tokens have gone to the client, a checkpoint drop must surface as
+    an error event — a re-run would double the streamed reply."""
+    import psycopg
+
+    attempts = {"n": 0}
+
+    async def fake_astream(state, config, context=None, stream_mode=None):
+        attempts["n"] += 1
+        yield ("custom", {"token": "Refunds "})
+        raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    text = await _stream_chat_body(client, auth_headers, monkeypatch, fake_astream)
+    assert attempts["n"] == 1  # not retried — a token already went out
+    assert "event: error" in text
+
+
 def test_emit_status_is_a_no_op_outside_a_graph_run():
     # No graph run / stream writer in context — must not raise.
     emit_status("routing")
@@ -126,6 +167,12 @@ async def test_lifespan_swaps_chat_graph_to_a_postgres_checkpointer(monkeypatch)
     calls = []
 
     class FakePool:
+        # `new_checkpoint_pool` passes `check=AsyncConnectionPool.check_connection`
+        # (stale-connection validation), so the stand-in must expose it too.
+        @staticmethod
+        async def check_connection(conn):
+            pass
+
         def __init__(self, **kwargs):
             calls.append(("pool_init", kwargs))
 

@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.graph.state import CompiledStateGraph
 
+from agents.checkpointer import RETRIABLE_CHECKPOINT_ERRORS
 from agents.context import RagContext
 from agents.graph import default_context
 from agents.state import RagState
@@ -76,6 +77,12 @@ _CHUNK_RE = re.compile(r"\S+\s*")
 # Sidebar thread titles are derived from the first user message; keep them
 # short enough to fit a single line in the list.
 _THREAD_TITLE_MAX_LEN = 60
+
+# One re-run of a turn whose checkpoint I/O died before any token reached the
+# client (a connection the server closed mid-query, or Postgres briefly
+# unreachable). More than one buys little — a genuinely down database won't
+# recover inside a turn — and each retry re-runs the model, so keep it at one.
+_MAX_CHECKPOINT_RETRIES = 1
 
 # Default page sizes for the sidebar thread list and a thread's message
 # history — both support scroll-driven lazy loading on the web client (see
@@ -296,19 +303,41 @@ async def stream_chat_events(
                     data_type="CATEGORICAL",
                     comment=applied.experiment_name,
                 )
-            async for mode, payload in chat_graph.astream(
-                state, config, context=context, stream_mode=["custom", "updates"]
-            ):
-                if mode == "custom":
-                    if "token" in payload:
-                        streamed_tokens = True
-                        yield {"event": SSEEventType.TOKEN, "data": payload["token"]}
-                    else:
-                        yield {"event": SSEEventType.STATUS, "data": json.dumps(payload)}
-                else:
-                    for node_update in payload.values():
-                        if "messages" in node_update:
-                            final_messages = node_update["messages"]
+            # Retry a turn whose checkpoint I/O drops before any token has
+            # reached the client — re-running is safe (checkpoint writes are
+            # idempotent per (thread_id, checkpoint_id)) precisely while
+            # `streamed_tokens` is False; once tokens have gone out, a re-run
+            # would double them, so we let the error surface instead.
+            attempt = 0
+            while True:
+                try:
+                    async for mode, payload in chat_graph.astream(
+                        state, config, context=context, stream_mode=["custom", "updates"]
+                    ):
+                        if mode == "custom":
+                            if "token" in payload:
+                                streamed_tokens = True
+                                yield {"event": SSEEventType.TOKEN, "data": payload["token"]}
+                            else:
+                                yield {"event": SSEEventType.STATUS, "data": json.dumps(payload)}
+                        else:
+                            for node_update in payload.values():
+                                if "messages" in node_update:
+                                    final_messages = node_update["messages"]
+                    break
+                except RETRIABLE_CHECKPOINT_ERRORS as exc:
+                    if streamed_tokens or attempt >= _MAX_CHECKPOINT_RETRIES:
+                        raise
+                    attempt += 1
+                    final_messages = None
+                    logger.warning(
+                        "checkpoint connection lost before any token (attempt %d/%d), "
+                        "retrying turn for thread %s: %s",
+                        attempt,
+                        _MAX_CHECKPOINT_RETRIES,
+                        thread_id,
+                        exc,
+                    )
     except GatewayError as exc:
         logger.debug("stream_chat_events: emitting error event: %s", exc)
         yield {"event": SSEEventType.ERROR, "data": str(exc)}
