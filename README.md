@@ -97,6 +97,7 @@ Tracing is a no-op unless `OTEL_TRACING_ENABLED` is set (see `.env.example`). Wh
 
 ```bash
 just dev      # the FastAPI app (uvicorn, --reload) on :3000
+just worker   # the Hatchet worker (runs chat turns + background jobs), reloading
 just web-dev  # the web UI (Vite, hot reload) on :8000, alongside it
 ```
 

@@ -5,7 +5,6 @@ over ingested business documents, RRF-fused and reranked. Assembled here
 was built.
 """
 
-import asyncio
 import json
 from contextvars import ContextVar
 from datetime import date
@@ -93,8 +92,12 @@ async def _document_titles(reranked: list[FusedResult]) -> dict[str, str]:
     document_ids = {r.chunk.document_id for r in reranked}
     if not document_ids:
         return {}
+    # Sequential over one session, not `asyncio.gather`: concurrent `.get()`s on
+    # a single `AsyncSession` race on its one connection and raise ("concurrent
+    # operations are not permitted") — which, swallowed by the caller, would
+    # silently drop every citation title. These are cheap PK lookups.
     async with get_document_store() as document_store:
-        documents = await asyncio.gather(*(document_store.get(doc_id) for doc_id in document_ids))
+        documents = [await document_store.get(doc_id) for doc_id in document_ids]
     return {doc.id: doc.title for doc in documents if doc is not None and doc.title}
 
 
@@ -106,8 +109,11 @@ async def _as_of_dates(reranked: list[FusedResult]) -> dict[str, date]:
     file_ids = {r.chunk.document_file_id for r in reranked if r.chunk.document_file_id}
     if not file_ids:
         return {}
+    # Sequential over one session (see `_document_titles`): concurrent `.get()`s
+    # on one `AsyncSession` would race on its single connection and, swallowed,
+    # silently drop every citation date.
     async with get_document_file_store() as document_file_store:
-        files = await asyncio.gather(*(document_file_store.get(fid) for fid in file_ids))
+        files = [await document_file_store.get(fid) for fid in file_ids]
     return {f.id: f.valid_from for f in files if f is not None and f.valid_from is not None}
 
 
@@ -214,15 +220,17 @@ async def _search(query: str) -> str:
         # queries can be dense-searched concurrently with the original inside
         # the shared retrieval core.
         extra_queries = await _expand_query(query, settings)
-        async with get_chunk_store() as chunk_store, get_entity_store() as entity_store:
-            retrieval = await retrieve_chunks(
-                query,
-                settings=settings,
-                chunk_store=chunk_store,
-                entity_store=entity_store,
-                extra_queries=extra_queries,
-                principal_ids=principal_ids,
-            )
+        # Pass the store *factories*, not opened stores: `retrieve_chunks` runs
+        # its channels concurrently and must give each its own session (an
+        # `AsyncSession` forbids concurrent operations on its single connection).
+        retrieval = await retrieve_chunks(
+            query,
+            settings=settings,
+            chunk_store_factory=get_chunk_store,
+            entity_store_factory=get_entity_store,
+            extra_queries=extra_queries,
+            principal_ids=principal_ids,
+        )
         counts = retrieval.counts
         fused = retrieval.fused
         outcome = retrieval.rerank

@@ -617,7 +617,12 @@ class TestSpanTreeExportedToJaeger:
         the parent's duration is only the slowest and names none of them."""
         from retrieval.pipeline import retrieve_chunks
         from settings import RagSettings
-        from tests.test_retrieval_pipeline import _FakeChunkStore, _install, _StubReranker
+        from tests.test_retrieval_pipeline import (
+            _factory,
+            _FakeChunkStore,
+            _install,
+            _StubReranker,
+        )
 
         monkeypatch.setenv(otel._ENV_FLAG, "1")
         otel.configure(trace_store_factory=sqlite_trace_store_factory)
@@ -627,8 +632,8 @@ class TestSpanTreeExportedToJaeger:
         await retrieve_chunks(
             "q",
             settings=RagSettings(_env_file=None, graph_retrieval_enabled=True),
-            chunk_store=_FakeChunkStore(),
-            entity_store=object(),
+            chunk_store_factory=_factory(_FakeChunkStore()),
+            entity_store_factory=_factory(object()),
             extra_queries=["alt", "hyde"],
         )
 

@@ -80,7 +80,7 @@ export default function Sidebar({
         <Flex align="center" justify={collapsed ? "center" : "space-between"}>
           {!collapsed && (
             <Typography.Title level={5} style={{ margin: 0 }}>
-              Study Buddy
+              Business RAG
             </Typography.Title>
           )}
           <Button

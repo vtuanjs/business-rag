@@ -17,7 +17,8 @@ expansion and passes the resulting query strings in as `extra_queries`.
 """
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 
 from observability.otel import span, traced, update_current_span
@@ -47,8 +48,8 @@ async def retrieve_chunks(
     query: str,
     *,
     settings: RagSettings,
-    chunk_store: ChunkStore,
-    entity_store: EntityStore,
+    chunk_store_factory: Callable[[], AbstractAsyncContextManager[ChunkStore]],
+    entity_store_factory: Callable[[], AbstractAsyncContextManager[EntityStore]],
     extra_queries: Sequence[str] = (),
     principal_ids: list[tuple[str, str]] | None = None,
 ) -> RetrievalOutcome:
@@ -56,7 +57,14 @@ async def retrieve_chunks(
     `extra_queries` entry concurrently, RRF-fuse them, and cross-encoder rerank
     to the top `settings.retrieval_rerank_top_k`. Per-channel failures degrade to
     an empty list (`return_exceptions=True`) rather than sinking the whole
-    search — same contract the live tool relied on."""
+    search — same contract the live tool relied on.
+
+    Takes store *factories* (each an async context manager), not already-open
+    stores: the channels run concurrently, and an `AsyncSession` owns a single
+    DB connection that forbids concurrent operations ("this session is
+    provisioning a new connection; concurrent operations are not permitted").
+    So every channel opens its **own** store — hence its own session — for the
+    duration of its query, and they no longer race on one connection."""
     # Label each task so the fused count per channel is reportable without
     # positional bookkeeping — RRF is order-agnostic, so the fused ranking
     # doesn't care which list is which.
@@ -69,6 +77,42 @@ async def retrieve_chunks(
     with span("retrieval.embed_query", kind=SpanKind.EMBEDDING):
         query_embedding = await embed_query(query)
 
+    # Each channel opens its own store (its own session) for the length of its
+    # query — see the docstring: the concurrent channels must not share one
+    # `AsyncSession`. `embedding` is threaded through only for the original
+    # query (dense + graph search the shared query vector); an expanded query
+    # differs, so it re-embeds by passing `None`.
+    async def _dense_channel(q: str, embedding: list[float] | None) -> list:
+        async with chunk_store_factory() as store:
+            return await dense_search(
+                q,
+                chunk_store=store,
+                limit=settings.retrieval_dense_limit,
+                principal_ids=principal_ids,
+                embedding=embedding,
+            )
+
+    async def _sparse_channel() -> list:
+        async with chunk_store_factory() as store:
+            return await store.sparse_search(
+                query=query, limit=settings.retrieval_sparse_limit, principal_ids=principal_ids
+            )
+
+    async def _graph_channel() -> list:
+        async with entity_store_factory() as store:
+            return await graph_search(
+                query,
+                entity_store=store,
+                entity_limit=settings.graph_retrieval_entity_limit,
+                hops=settings.graph_retrieval_hops,
+                chunk_limit=settings.graph_retrieval_chunk_limit,
+                cross_document=settings.graph_retrieval_cross_document,
+                fuzzy=settings.graph_retrieval_fuzzy,
+                fuzzy_threshold=settings.graph_retrieval_fuzzy_threshold,
+                principal_ids=principal_ids,
+                embedding=query_embedding,
+            )
+
     # Every channel is awaited inside its own span (`traced`) so the waterfall
     # attributes the wall-clock time to the channel that actually spent it —
     # they run concurrently, so the parent's duration is just the slowest one
@@ -77,43 +121,14 @@ async def retrieve_chunks(
     tasks = [
         traced(
             "retrieval.dense",
-            dense_search(
-                query,
-                chunk_store=chunk_store,
-                limit=settings.retrieval_dense_limit,
-                principal_ids=principal_ids,
-                embedding=query_embedding,
-            ),
+            _dense_channel(query, query_embedding),
             kind=SpanKind.RETRIEVAL,
         ),
-        traced(
-            "retrieval.sparse",
-            chunk_store.sparse_search(
-                query=query, limit=settings.retrieval_sparse_limit, principal_ids=principal_ids
-            ),
-            kind=SpanKind.RETRIEVAL,
-        ),
+        traced("retrieval.sparse", _sparse_channel(), kind=SpanKind.RETRIEVAL),
     ]
     if settings.graph_retrieval_enabled:
         labels.append("graph")
-        tasks.append(
-            traced(
-                "retrieval.graph",
-                graph_search(
-                    query,
-                    entity_store=entity_store,
-                    entity_limit=settings.graph_retrieval_entity_limit,
-                    hops=settings.graph_retrieval_hops,
-                    chunk_limit=settings.graph_retrieval_chunk_limit,
-                    cross_document=settings.graph_retrieval_cross_document,
-                    fuzzy=settings.graph_retrieval_fuzzy,
-                    fuzzy_threshold=settings.graph_retrieval_fuzzy_threshold,
-                    principal_ids=principal_ids,
-                    embedding=query_embedding,
-                ),
-                kind=SpanKind.RETRIEVAL,
-            )
-        )
+        tasks.append(traced("retrieval.graph", _graph_channel(), kind=SpanKind.RETRIEVAL))
     # Numbered per expanded query: they're separate dense searches with
     # different latencies, and an unnumbered name makes N identical rows.
     for index, expanded in enumerate(extra_queries):
@@ -121,12 +136,7 @@ async def retrieve_chunks(
         tasks.append(
             traced(
                 f"retrieval.expansion[{index}]",
-                dense_search(
-                    expanded,
-                    chunk_store=chunk_store,
-                    limit=settings.retrieval_dense_limit,
-                    principal_ids=principal_ids,
-                ),
+                _dense_channel(expanded, None),
                 kind=SpanKind.RETRIEVAL,
             )
         )

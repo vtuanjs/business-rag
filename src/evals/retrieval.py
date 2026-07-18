@@ -143,15 +143,16 @@ async def default_search_retriever(
 
     settings = settings or get_settings()
     extra_queries = await _expand_query(query, settings)
-    async with get_chunk_store() as chunk_store, get_entity_store() as entity_store:
-        outcome = await retrieve_chunks(
-            query,
-            settings=settings,
-            chunk_store=chunk_store,
-            entity_store=entity_store,
-            extra_queries=extra_queries,
-            principal_ids=principal_ids,
-        )
+    # Pass factories, not opened stores: the pipeline's concurrent channels each
+    # need their own session (see `retrieve_chunks`).
+    outcome = await retrieve_chunks(
+        query,
+        settings=settings,
+        chunk_store_factory=get_chunk_store,
+        entity_store_factory=get_entity_store,
+        extra_queries=extra_queries,
+        principal_ids=principal_ids,
+    )
     return [r.chunk.id for r in outcome.rerank.results]
 
 

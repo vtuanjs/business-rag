@@ -123,7 +123,7 @@ export default function AdminLayout() {
             <Flex vertical gap={12} className="app-sidebar-top">
               <div style={{ padding: "20px 20px 8px" }}>
                 <Typography.Title level={4} style={{ margin: 0, color: "inherit" }}>
-                  Study Buddy
+                  Business RAG
                 </Typography.Title>
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                   Admin

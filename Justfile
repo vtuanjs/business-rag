@@ -11,44 +11,23 @@ init:
     mise install
     cd web && npm install
 
-# Start postgres/rustfs/redis + the Hatchet engine, then background the
-# Hatchet worker (`python -m orchestrator`) off the host checkout — the V1
-# worker runs as its own process, not embedded in the app (ADR 0020), so it
-# runs alongside `just dev` the way the Celery worker used to. First run needs
-# `just hatchet-token` to mint HATCHET_CLIENT_TOKEN into .env, or the worker
-# refuses to start.
+# Infrastructure only — the Hatchet worker that runs chat/background tasks is
+# `just worker`, not a daemon this recipe backgrounds.
+# Start postgres/rustfs/redis + the Hatchet engine.
 up:
-    #!/usr/bin/env bash
-    set -euo pipefail
     docker compose -f local/docker-compose.yml up -d
-    mkdir -p logs
-    pid_file=/tmp/business-rag-worker.pid
-    if [[ -f "$pid_file" ]] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then
-        echo "hatchet worker already running (pid $(cat "$pid_file"))"
-        exit 0
-    fi
-    # Invoke the venv's python directly (not `uv run`) so `$!` captures the
-    # actual worker process, not a wrapper `just down` would leave orphaned.
-    .venv/bin/python -m orchestrator > logs/worker.log 2>&1 &
-    echo $! > "$pid_file"
-    disown
 
-# Stop postgres/rustfs/redis + the Hatchet engine, and the worker `just up`
-# backgrounded.
+# Stop postgres/rustfs/redis + the Hatchet engine.
 down:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [[ -f /tmp/business-rag-worker.pid ]]; then
-        kill "$(cat /tmp/business-rag-worker.pid)" 2>/dev/null || true
-        rm -f /tmp/business-rag-worker.pid
-    fi
     docker compose -f local/docker-compose.yml down
 
-# Run the Hatchet worker in the foreground — `just up` already backgrounds
-# one; use this to restart it standalone (e.g. after a crash) or to watch its
-# logs live. Needs `just up` running + HATCHET_CLIENT_TOKEN set.
+# Chat turns and background jobs both execute here, not in the app — a dead
+# worker means every turn sits Queued forever, so run this alongside `just
+# dev`. `python -m orchestrator` has no reload of its own, so watchfiles
+# restarts it on a `src/` change. Needs `just up` + HATCHET_CLIENT_TOKEN.
+# Run the Hatchet worker (chat turns + background jobs), reloading on a `src/` change.
 worker:
-    uv run python -m orchestrator
+    uv run watchfiles "python -m orchestrator" src
 
 # Mint a Hatchet API token for the default tenant and print it. Paste the
 # result into .env as HATCHET_CLIENT_TOKEN (then `just encrypt-env`) — the
@@ -164,6 +143,8 @@ seed-down:
 db-makeseed name:
     goose -dir db/seed -s create {{name}} sql
 
+# Run `just worker` alongside this — chat turns execute on the worker, not
+# here, so the app alone answers nothing (ADR 0020).
 # Run the FastAPI app on :3000 (--reload)
 dev:
     just db-migrate

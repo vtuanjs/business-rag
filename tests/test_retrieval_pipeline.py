@@ -4,6 +4,8 @@ per-channel counts are reported, and every limit/top_k comes from the injected
 `RagSettings` (not `get_settings()`) — that injection is what lets an eval run
 A/B a retrieval config. All channels + reranker are stubbed; no models/DB/network."""
 
+from contextlib import asynccontextmanager
+
 from retrieval.fuse import FusedResult
 from retrieval.pipeline import retrieve_chunks
 from retrieval.rerank import RerankOutcome
@@ -13,6 +15,18 @@ from storages.postgres.models import Chunk
 
 def _chunk(chunk_id: str) -> Chunk:
     return Chunk(id=chunk_id, document_id="doc-1", ordinal=0, text=f"text {chunk_id}")
+
+
+def _factory(store):
+    """`retrieve_chunks` takes store *factories* (an async context manager per
+    concurrent channel, each its own session in production); here every channel
+    just re-yields the same stub."""
+
+    @asynccontextmanager
+    async def _open():
+        yield store
+
+    return _open
 
 
 class _FakeChunkStore:
@@ -72,8 +86,8 @@ async def test_channels_counts_and_injected_limits(monkeypatch):
     outcome = await retrieve_chunks(
         "q",
         settings=settings,
-        chunk_store=store,
-        entity_store=object(),
+        chunk_store_factory=_factory(store),
+        entity_store_factory=_factory(object()),
         extra_queries=["alt", "hyde"],
     )
 
@@ -96,7 +110,10 @@ async def test_graph_skipped_when_disabled(monkeypatch):
 
     settings = RagSettings(_env_file=None, graph_retrieval_enabled=False)
     outcome = await retrieve_chunks(
-        "q", settings=settings, chunk_store=_FakeChunkStore(), entity_store=object()
+        "q",
+        settings=settings,
+        chunk_store_factory=_factory(_FakeChunkStore()),
+        entity_store_factory=_factory(object()),
     )
 
     assert graph_calls == []
@@ -120,7 +137,10 @@ async def test_channel_failure_degrades_not_raises(monkeypatch):
 
     settings = RagSettings(_env_file=None, graph_retrieval_enabled=True)
     outcome = await retrieve_chunks(
-        "q", settings=settings, chunk_store=_FakeChunkStore(), entity_store=object()
+        "q",
+        settings=settings,
+        chunk_store_factory=_factory(_FakeChunkStore()),
+        entity_store_factory=_factory(object()),
     )
 
     # Dense blew up (counted 0) but sparse + graph still contributed.
@@ -172,8 +192,8 @@ async def test_rerank_candidates_caps_what_reaches_the_cross_encoder(monkeypatch
     outcome = await retrieve_chunks(
         "q",
         settings=settings,
-        chunk_store=_FakeChunkStore(),
-        entity_store=object(),
+        chunk_store_factory=_factory(_FakeChunkStore()),
+        entity_store_factory=_factory(object()),
         extra_queries=["alt", "hyde", "third"],
     )
 
@@ -194,7 +214,10 @@ async def test_rerank_candidates_zero_means_no_cap(monkeypatch):
         retrieval_rerank_candidates=0,
     )
     outcome = await retrieve_chunks(
-        "q", settings=settings, chunk_store=_FakeChunkStore(), entity_store=object()
+        "q",
+        settings=settings,
+        chunk_store_factory=_factory(_FakeChunkStore()),
+        entity_store_factory=_factory(object()),
     )
 
     assert reranker.candidate_count == len(outcome.fused)
@@ -225,7 +248,10 @@ async def test_query_embedded_once_and_shared_across_channels(monkeypatch):
 
     settings = RagSettings(_env_file=None, graph_retrieval_enabled=True)
     await retrieve_chunks(
-        "q", settings=settings, chunk_store=_FakeChunkStore(), entity_store=object()
+        "q",
+        settings=settings,
+        chunk_store_factory=_factory(_FakeChunkStore()),
+        entity_store_factory=_factory(object()),
     )
 
     assert embed_calls == ["q"]
