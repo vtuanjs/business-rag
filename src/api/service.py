@@ -6,6 +6,7 @@ event protocol all live here so they can be read/tested independently of
 FastAPI's routing decorators.
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -37,7 +38,7 @@ from api.schemas import (
 )
 from observability.otel import open_session, score_current_trace, trace_callbacks
 from middlewares import request_id_var, thread_id_var, user_id_var
-from pkg.utils import uuid7
+from pkg.utils import exponential_backoff_delay, uuid7
 from api.platform import FILES_PATH_PREFIX
 from storages import (
     ChatFeedbackStore,
@@ -87,6 +88,14 @@ _THREAD_TITLE_MAX_LEN = 60
 # database won't recover inside a turn, and a retry after the graph has begun
 # executing re-runs the model.
 _MAX_CHECKPOINT_RETRIES = 2
+
+# Wait before re-running a turn whose checkpoint I/O died. Immediate retries
+# blow through the window a bouncing Postgres ("server terminated abnormally")
+# or a re-establishing NAT mapping needs to come back — both re-attempts fire
+# in milliseconds and fail before a fresh connection is possible. A short
+# backoff (0.25s, then 0.5s) lets that window pass while staying inside a
+# turn's latency budget.
+_CHECKPOINT_RETRY_BASE_SECONDS = 0.25
 
 # Default page sizes for the sidebar thread list and a thread's message
 # history — both support scroll-driven lazy loading on the web client (see
@@ -332,16 +341,19 @@ async def stream_chat_events(
                 except RETRIABLE_CHECKPOINT_ERRORS as exc:
                     if streamed_tokens or attempt >= _MAX_CHECKPOINT_RETRIES:
                         raise
+                    delay = exponential_backoff_delay(_CHECKPOINT_RETRY_BASE_SECONDS, attempt)
                     attempt += 1
                     final_messages = None
                     logger.warning(
                         "checkpoint connection lost before any token (attempt %d/%d), "
-                        "retrying turn for thread %s: %s",
+                        "retrying turn for thread %s in %.2fs: %s",
                         attempt,
                         _MAX_CHECKPOINT_RETRIES,
                         thread_id,
+                        delay,
                         exc,
                     )
+                    await asyncio.sleep(delay)
     except GatewayError as exc:
         logger.debug("stream_chat_events: emitting error event: %s", exc)
         yield {"event": SSEEventType.ERROR, "data": str(exc)}

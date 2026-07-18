@@ -119,7 +119,15 @@ async def test_chat_stream_retries_when_checkpoint_drops_before_any_token(
     `consuming input failed: server closed the connection unexpectedly` error."""
     import psycopg
 
+    from api import service as service_module
+
     attempts = {"n": 0}
+    slept: list[float] = []
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr(service_module.asyncio, "sleep", fake_sleep)
 
     async def fake_astream(state, config, context=None, stream_mode=None):
         attempts["n"] += 1
@@ -130,6 +138,7 @@ async def test_chat_stream_retries_when_checkpoint_drops_before_any_token(
 
     text = await _stream_chat_body(client, auth_headers, monkeypatch, fake_astream)
     assert attempts["n"] == 2  # retried exactly once
+    assert slept == [service_module._CHECKPOINT_RETRY_BASE_SECONDS]  # backed off before retrying
     assert "event: error" not in text
     assert "event: done" in text
     assert "Refunds" in text
