@@ -186,7 +186,7 @@ def downgrade() -> None:
         sa.Column(
             "source",
             sa.VARCHAR(),
-            server_default=sa.text("'ai_tutor'::character varying"),
+            server_default=sa.text("'business_rag'::character varying"),
             autoincrement=False,
             nullable=False,
         ),

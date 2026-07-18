@@ -21,7 +21,7 @@ UI, which we don't control.
   actually want, and Langfuse's model (traces/scores it ingests, dashboards you
   click together in its UI) doesn't give it to us.
 - **Monitoring-as-code is a workaround, not a fix.** We already felt this pain:
-  `ai_tutor/observability/langfuse_monitoring.py` + `just langfuse-bootstrap`
+  `observability/langfuse_monitoring.py` + `just langfuse-bootstrap`
   exists *only* to push score configs and dashboard widgets into Langfuse from
   versioned specs, because clicked-in-a-UI dashboard state lives on one server
   and can't be reviewed or diffed. Two manual steps still can't be automated
@@ -68,12 +68,12 @@ not a rewrite of instrumentation call sites.
 | File | Langfuse coupling | Fate |
 |---|---|---|
 | `ai_gateway/tracing.py` | `LangfuseCostTracer` (a `GatewayTracer`), composed in `get_gateway()` | Replace with `OtelTracer` — same Protocol, emits OTel spans/metrics |
-| `ai_tutor/langfuse_utils.py` | `langfuse_callbacks`, `score_current_trace`, `update_current_observation`, `update_current_span` | Replace with an OTel-backed module (same function names/shape) |
+| `langfuse_utils.py` | `langfuse_callbacks`, `score_current_trace`, `update_current_observation`, `update_current_span` | Replace with an OTel-backed module (same function names/shape) |
 | `agents/flows/tutor_flow.py` | `@observe` spans, score emission | Swap decorator/import; call sites unchanged |
 | `evals/runner.py` | `@observe`, `langfuse_callbacks`, `score_current_trace`, `update_current_span` | Swap imports; add DB persistence of results |
 | `api/service.py` | `langfuse_callbacks()` on graph invoke, `propagate_attributes` | Swap to OTel context propagation |
 | `tools/router.py` | `score_current_trace` (`router_degraded`) | Swap import |
-| `ai_tutor/observability/langfuse_monitoring.py` + `__main__.py` | entire monitoring-as-code CLI | **Delete** — dashboards are now in-app, defined by our own admin UI |
+| `observability/langfuse_monitoring.py` + `__main__.py` | entire monitoring-as-code CLI | **Delete** — dashboards are now in-app, defined by our own admin UI |
 | `pyproject.toml`, `.env*`, `Justfile`, CI | `langfuse` dep, `LANGFUSE_*` env, `just langfuse-bootstrap` | Remove dep + env; drop the bootstrap recipe |
 | `docs/ai.md`, `README.md`, `CLAUDE.md` | Langfuse references throughout | Update |
 
@@ -279,7 +279,7 @@ because the `langfuse_utils` function *shapes* are preserved by the OTel module.
    result persistence; keep `just eval`/CI on the same runner.
 6. **Admin UI.** Sessions / Traces / Evaluate tabs.
 7. **Remove Langfuse.** Drop `langfuse` from `pyproject.toml`, `LANGFUSE_*` from
-   `.env*`, `just langfuse-bootstrap` + `ai_tutor/observability/langfuse_monitoring.py`
+   `.env*`, `just langfuse-bootstrap` + `observability/langfuse_monitoring.py`
    + `__main__.py`, and the CI gating around it. Update `docs/ai.md`, `README.md`,
    `CLAUDE.md`. The decision is recorded in
    [ADR 0008](adr/0008-observability-in-app-otel-not-langfuse.md).

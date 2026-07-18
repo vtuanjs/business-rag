@@ -21,7 +21,7 @@ api → graph → flows → { modules, tools } → ai_gateway → provider SDKs
 - `pkg/` is dependency-free helpers (no third-party, no other src package) — any layer may import it.
 - Model *names* never appear above `ai_gateway` — feature code knows only the *task*, resolved to a tier/chain in settings.
 
-**2026-07-10:** the former `src/ai_tutor/` package was flattened directly into `src/` (`agents`, `evals`, `examples`, `modules`, `tools`, plus `settings.py`/`status.py`/`task_type.py`/`tool_names.py` as bare top-level modules) — it wrapped almost the entire app's business logic, and the project itself is named `ai-tutor`, so the extra namespace was redundant stutter rather than a meaningful boundary. The rules above are unchanged in substance: everywhere they used to say "don't import `ai_tutor`," read it as "don't import any tutor-domain package."
+**2026-07-10:** the former single umbrella package under `src/` was flattened directly into `src/` (`agents`, `evals`, `examples`, `modules`, `tools`, plus `settings.py`/`status.py`/`task_type.py`/`tool_names.py` as bare top-level modules) — it wrapped almost the entire app's business logic, so the extra namespace was redundant stutter rather than a meaningful boundary. The rules above are unchanged in substance: everywhere they used to say "don't import the umbrella package," read it as "don't import any business-domain package."
 
 ## Deliberate exceptions
 

@@ -179,7 +179,7 @@ def upgrade() -> None:
         "tool_escalations",
         sa.Column("id", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
         sa.Column("tool_domain", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
-        sa.Column("source", sa.String(), server_default="ai_tutor", nullable=False),
+        sa.Column("source", sa.String(), server_default="business_rag", nullable=False),
         sa.Column("name", sa.String(), nullable=True),
         sa.Column("status", sa.String(), server_default="NEW", nullable=False),
         sa.Column("question", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
