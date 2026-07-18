@@ -31,6 +31,81 @@ class Model(str, Enum):
     QWEN_PLUS = "qwen-plus-latest"
     QWEN_MAX = "qwen-max"
 
+    # Alibaba Model Studio / DashScope (Provider.ALIBABA) — the wide Qwen
+    # catalog beyond the three ids above. These are stacked several-deep in
+    # each chain's tail rather than represented by one entry per tier because
+    # Model Studio grants a *per-model* free quota (1M tokens each, ~70
+    # proprietary models, 90 days from activation, International/Singapore
+    # endpoint only — https://www.alibabacloud.com/help/en/model-studio/new-free-quota).
+    # So an exhausted quota on one id is a per-model limit, not a provider
+    # outage: falling through to a sibling Qwen model recovers a fresh 1M
+    # grant, which is exactly what the chain tail is for. That per-model
+    # (not per-family) grant is also why the pricier flagships are worth
+    # listing at all — they're free until their own quota runs out.
+    #
+    # Only undated aliases are listed. Model Studio also exposes dated
+    # snapshots of most of these (qwen3.7-max-2026-05-20, qwen-plus-2025-09-11,
+    # ...) which behave identically to the alias, so pinning them would
+    # double the enum for no capability gain — same "favor the provider's
+    # documented default id over a dated snapshot" call made for MISTRAL_LARGE
+    # below. Translation (qwen-mt-*), video (wan2.2-*), roleplay
+    # (*-character), and OCR-only (qwen-vl-ocr) ids are deliberately absent:
+    # none can serve a chat/RAG task.
+    QWEN_FLASH = "qwen-flash"
+    QWEN3_7_MAX = "qwen3.7-max"
+    QWEN3_7_PLUS = "qwen3.7-plus"
+    QWEN3_6_PLUS = "qwen3.6-plus"
+    QWEN3_6_FLASH = "qwen3.6-flash"
+    QWEN3_6_27B = "qwen3.6-27b"
+    QWEN3_6_35B_A3B = "qwen3.6-35b-a3b"
+    QWEN3_5_PLUS = "qwen3.5-plus"
+    QWEN3_5_FLASH = "qwen3.5-flash"
+    QWEN3_5_27B = "qwen3.5-27b"
+    QWEN3_5_35B_A3B = "qwen3.5-35b-a3b"
+    QWEN3_5_397B_A17B = "qwen3.5-397b-a17b"
+    QWEN3_5_122B_A10B = "qwen3.5-122b-a10b"
+    QWEN3_MAX = "qwen3-max"
+    QWEN3_MAX_PREVIEW = "qwen3-max-preview"
+    QWEN3_7_MAX_PREVIEW = "qwen3.7-max-preview"
+    QWEN3_6_MAX_PREVIEW = "qwen3.6-max-preview"
+    QWEN3_235B_A22B = "qwen3-235b-a22b"
+    QWEN3_235B_A22B_INSTRUCT_2507 = "qwen3-235b-a22b-instruct-2507"
+    QWEN3_235B_A22B_THINKING_2507 = "qwen3-235b-a22b-thinking-2507"
+    QWEN3_30B_A3B = "qwen3-30b-a3b"
+    QWEN3_30B_A3B_INSTRUCT_2507 = "qwen3-30b-a3b-instruct-2507"
+    QWEN3_30B_A3B_THINKING_2507 = "qwen3-30b-a3b-thinking-2507"
+    QWEN3_NEXT_80B_INSTRUCT = "qwen3-next-80b-a3b-instruct"
+    QWEN3_NEXT_80B_THINKING = "qwen3-next-80b-a3b-thinking"
+    QWEN3_32B = "qwen3-32b"
+    QWEN3_14B = "qwen3-14b"
+    QWEN3_8B = "qwen3-8b"
+    QWQ_PLUS = "qwq-plus"
+    # DeepSeek served on Model Studio (same OpenAI-wire endpoint as the Qwen
+    # ids above, so Provider.ALIBABA reaches them) — distinct from this file's
+    # HYPERBOLIC_DEEPSEEK_V3/SAMBANOVA_DEEPSEEK_V3_1 entries, which are other
+    # hosts' builds of older DeepSeek releases.
+    ALIBABA_DEEPSEEK_V3_2 = "deepseek-v3.2"
+    ALIBABA_DEEPSEEK_V4_FLASH = "deepseek-v4-flash"
+    ALIBABA_DEEPSEEK_V4_PRO = "deepseek-v4-pro"
+    # Vision-capable ("-vl-") Qwen variants — the only Alibaba models that
+    # accept an image block, so these are what an image-bearing call narrows
+    # to (see MODEL_CAPABILITIES; the text-only ids above are filtered out).
+    QWEN3_VL_PLUS = "qwen3-vl-plus"
+    QWEN3_VL_FLASH = "qwen3-vl-flash"
+    QWEN3_VL_235B_A22B_INSTRUCT = "qwen3-vl-235b-a22b-instruct"
+    QWEN3_VL_235B_A22B_THINKING = "qwen3-vl-235b-a22b-thinking"
+    QWEN_VL_PLUS = "qwen-vl-plus"
+    QWEN_VL_MAX = "qwen-vl-max"
+    # QvQ (not QwQ) — the vision-capable sibling of the qwq-* reasoners.
+    QVQ_MAX = "qvq-max"
+    # Qwen3-Coder on Model Studio. Kept because these are strong general
+    # tool-calling models, not just code completion — the same reason
+    # OLLAMA_QWEN3_CODER_480B_CLOUD holds a router/chat slot below.
+    QWEN3_CODER_PLUS = "qwen3-coder-plus"
+    QWEN3_CODER_FLASH = "qwen3-coder-flash"
+    QWEN3_CODER_NEXT = "qwen3-coder-next"
+    QWEN3_CODER_480B_A35B_INSTRUCT = "qwen3-coder-480b-a35b-instruct"
+
     # Ollama Cloud (https://ollama.com) — hosted models too large to run on
     # local hardware, reached via Provider.OLLAMA with Settings.ollama_base_url
     # pointed at ollama.com and an OLLAMA_API_KEY (see client_factory.py's
@@ -173,6 +248,17 @@ MODEL_CAPABILITIES: dict[Model, frozenset[ModelCapability]] = {
     Model.ANYAPI_GEMINI_2_5_PRO: frozenset({ModelCapability.TOOLS, ModelCapability.VISION}),
     Model.ANYAPI_GEMMA_4_26B_FREE: frozenset({ModelCapability.TOOLS, ModelCapability.VISION}),
     Model.CEREBRAS_GEMMA_4_31B: frozenset({ModelCapability.TOOLS, ModelCapability.VISION}),
+    # Alibaba's "-vl-" variants — the only image-capable models in the Qwen
+    # catalog; every other Alibaba id above stays on the text-only default.
+    Model.QWEN3_VL_PLUS: frozenset({ModelCapability.TOOLS, ModelCapability.VISION}),
+    Model.QWEN3_VL_FLASH: frozenset({ModelCapability.TOOLS, ModelCapability.VISION}),
+    Model.QWEN3_VL_235B_A22B_INSTRUCT: frozenset({ModelCapability.TOOLS, ModelCapability.VISION}),
+    Model.QWEN3_VL_235B_A22B_THINKING: frozenset({ModelCapability.TOOLS, ModelCapability.VISION}),
+    # The qwen-vl-*/qvq-* generation predates Qwen3's tool-calling support —
+    # vision only, so an image-bearing call that also binds tools skips these.
+    Model.QWEN_VL_PLUS: frozenset({ModelCapability.VISION}),
+    Model.QWEN_VL_MAX: frozenset({ModelCapability.VISION}),
+    Model.QVQ_MAX: frozenset({ModelCapability.VISION}),
 }
 
 # Rough estimate (English text averages ~4 chars/token) used only to filter
@@ -221,6 +307,55 @@ MODEL_CONTEXT_WINDOW: dict[Model, int] = {
     Model.MISTRAL_SMALL: 131_072,
     Model.CLOUDFLARE_LLAMA_3_3_70B: 131_072,
     Model.CLOUDFLARE_GPT_OSS_120B: 131_072,
+    # Alibaba / Model Studio. Windows are the published figures for each
+    # model's weights, which are host-independent — so they're taken from a
+    # machine-readable catalog (OpenRouter's /api/v1/models, which serves the
+    # same builds) rather than Model Studio's docs, whose per-model spec
+    # tables aren't published in one place. Pricing is host-specific and is
+    # handled separately in pricing.py.
+    Model.QWEN_FLASH: 1_000_000,
+    Model.QWEN3_7_MAX: 1_000_000,
+    Model.QWEN3_7_PLUS: 1_000_000,
+    Model.QWEN3_6_PLUS: 1_000_000,
+    Model.QWEN3_6_FLASH: 1_000_000,
+    Model.QWEN3_6_27B: 262_144,
+    Model.QWEN3_6_35B_A3B: 262_144,
+    Model.QWEN3_5_PLUS: 1_000_000,
+    Model.QWEN3_5_FLASH: 1_000_000,
+    Model.QWEN3_5_27B: 262_144,
+    Model.QWEN3_5_35B_A3B: 262_144,
+    Model.QWEN3_5_397B_A17B: 262_144,
+    Model.QWEN3_5_122B_A10B: 262_144,
+    Model.QWEN3_MAX: 262_144,
+    Model.QWEN3_MAX_PREVIEW: 262_144,
+    Model.QWEN3_7_MAX_PREVIEW: 1_000_000,
+    Model.QWEN3_6_MAX_PREVIEW: 262_144,
+    Model.QWEN3_235B_A22B: 131_072,
+    Model.QWEN3_235B_A22B_INSTRUCT_2507: 262_144,
+    Model.QWEN3_235B_A22B_THINKING_2507: 262_144,
+    Model.QWEN3_30B_A3B: 131_072,
+    Model.QWEN3_30B_A3B_INSTRUCT_2507: 262_144,
+    Model.QWEN3_30B_A3B_THINKING_2507: 131_072,
+    Model.QWEN3_NEXT_80B_INSTRUCT: 262_144,
+    Model.QWEN3_NEXT_80B_THINKING: 262_144,
+    Model.QWEN3_32B: 131_072,
+    Model.QWEN3_14B: 131_072,
+    Model.QWEN3_8B: 131_072,
+    Model.QWQ_PLUS: 131_072,
+    Model.ALIBABA_DEEPSEEK_V3_2: 163_840,
+    Model.ALIBABA_DEEPSEEK_V4_FLASH: 1_048_576,
+    Model.ALIBABA_DEEPSEEK_V4_PRO: 1_048_576,
+    Model.QWEN3_VL_PLUS: 262_144,
+    Model.QWEN3_VL_FLASH: 262_144,
+    Model.QWEN3_VL_235B_A22B_INSTRUCT: 131_072,
+    Model.QWEN3_VL_235B_A22B_THINKING: 131_072,
+    Model.QWEN_VL_PLUS: 131_072,
+    Model.QWEN_VL_MAX: 131_072,
+    Model.QVQ_MAX: 131_072,
+    Model.QWEN3_CODER_PLUS: 1_000_000,
+    Model.QWEN3_CODER_FLASH: 1_000_000,
+    Model.QWEN3_CODER_NEXT: 262_144,
+    Model.QWEN3_CODER_480B_A35B_INSTRUCT: 1_048_576,
 }
 
 
@@ -282,4 +417,53 @@ MODEL_MAX_COMPLETION_TOKENS: dict[Model, int] = {
     Model.MISTRAL_SMALL: 8_192,
     Model.CLOUDFLARE_LLAMA_3_3_70B: 8_192,
     Model.CLOUDFLARE_GPT_OSS_120B: 8_192,
+    # Alibaba / Model Studio, same catalog source as MODEL_CONTEXT_WINDOW
+    # above. Unlike the pre-existing qwen-turbo/plus/max entries (8_192, from
+    # the older Qwen generation), the Qwen3+ models publish much larger output
+    # ceilings — kept at their real values rather than flattened to 8_192,
+    # since this dict is also the output reserve subtracted from the context
+    # window when a call leaves max_tokens unset (fits_context_window).
+    Model.QWEN_FLASH: 32_768,
+    Model.QWEN3_7_MAX: 65_536,
+    Model.QWEN3_7_PLUS: 65_536,
+    Model.QWEN3_6_PLUS: 65_536,
+    Model.QWEN3_6_FLASH: 65_536,
+    Model.QWEN3_6_27B: 65_536,
+    Model.QWEN3_6_35B_A3B: 65_536,
+    Model.QWEN3_5_PLUS: 65_536,
+    Model.QWEN3_5_FLASH: 65_536,
+    Model.QWEN3_5_27B: 65_536,
+    Model.QWEN3_5_35B_A3B: 65_536,
+    Model.QWEN3_5_397B_A17B: 65_536,
+    Model.QWEN3_5_122B_A10B: 65_536,
+    Model.QWEN3_MAX: 32_768,
+    Model.QWEN3_MAX_PREVIEW: 32_768,
+    Model.QWEN3_7_MAX_PREVIEW: 65_536,
+    Model.QWEN3_6_MAX_PREVIEW: 65_536,
+    Model.QWEN3_235B_A22B: 8_192,
+    Model.QWEN3_235B_A22B_INSTRUCT_2507: 16_384,
+    Model.QWEN3_235B_A22B_THINKING_2507: 32_768,
+    Model.QWEN3_30B_A3B: 8_192,
+    Model.QWEN3_30B_A3B_INSTRUCT_2507: 32_768,
+    Model.QWEN3_30B_A3B_THINKING_2507: 32_768,
+    Model.QWEN3_NEXT_80B_INSTRUCT: 65_536,
+    Model.QWEN3_NEXT_80B_THINKING: 32_768,
+    Model.QWEN3_32B: 16_384,
+    Model.QWEN3_14B: 8_192,
+    Model.QWEN3_8B: 8_192,
+    Model.QWQ_PLUS: 32_768,
+    Model.ALIBABA_DEEPSEEK_V3_2: 65_536,
+    Model.ALIBABA_DEEPSEEK_V4_FLASH: 65_536,
+    Model.ALIBABA_DEEPSEEK_V4_PRO: 65_536,
+    Model.QWEN3_VL_PLUS: 32_768,
+    Model.QWEN3_VL_FLASH: 32_768,
+    Model.QWEN3_VL_235B_A22B_INSTRUCT: 32_768,
+    Model.QWEN3_VL_235B_A22B_THINKING: 32_768,
+    Model.QWEN_VL_PLUS: 8_192,
+    Model.QWEN_VL_MAX: 8_192,
+    Model.QVQ_MAX: 8_192,
+    Model.QWEN3_CODER_PLUS: 65_536,
+    Model.QWEN3_CODER_FLASH: 65_536,
+    Model.QWEN3_CODER_NEXT: 65_536,
+    Model.QWEN3_CODER_480B_A35B_INSTRUCT: 65_536,
 }

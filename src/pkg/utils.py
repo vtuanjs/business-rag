@@ -112,35 +112,10 @@ def is_meaningful_query(text: str, *, min_chars: int = MIN_MEANINGFUL_QUERY_CHAR
     regardless of length — numbers are exactly what an exact-operand match
     needs to tell two otherwise-similar questions apart (e.g. two math
     problems differing only in their operands), so a numeric query is
-    already safe to cache short. Used by both `ai_gateway.gateway.
-    AIGateway.chat`'s KV-cache gate and `tools.escalation.agent`'s
-    semantic-cache gate."""
+    already safe to cache short. Gates `AIGateway.chat`'s KV cache."""
     if _HAS_DIGIT_RE.search(text):
         return True
     return len(text.strip()) >= min_chars
-
-
-ESCALATION_CURRENT_QUESTION_MARKER = (
-    "Current question (resolve any references using the context above): "
-)
-"""Shared with `agents.flows.tutor_flow._escalation_query` (which prepends a
-transcript ahead of this marker so the escalation model can resolve
-references) and `tools.escalation.agent` (which needs the turn-scoped
-question back out — see `current_turn_question` below) — lives in `pkg` so
-neither side has to import the other."""
-
-
-def current_turn_question(query: str) -> str:
-    """Strip any conversation transcript `_escalation_query` prepended ahead
-    of `ESCALATION_CURRENT_QUESTION_MARKER`, returning just this turn's
-    question. A cache-matching key (embedding + numeric-signature namespace)
-    must stay turn-scoped: embedding the whole enriched transcript makes
-    every follow-up unique and the cache can never hit. Text with no marker
-    (the common first-turn case) is returned unchanged."""
-    idx = query.rfind(ESCALATION_CURRENT_QUESTION_MARKER)
-    if idx == -1:
-        return query
-    return query[idx + len(ESCALATION_CURRENT_QUESTION_MARKER) :]
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:

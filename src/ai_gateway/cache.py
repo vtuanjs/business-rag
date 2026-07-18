@@ -15,8 +15,9 @@ One `KVCache` implementation lives here:
   the one implementation, `storages.postgres.PostgresEmbeddingCacheStore`,
   lives in `storages` (built via `storages.providers.
   get_embedding_cache_store`), so `ai_gateway` stays free of any `storages`
-  import here — see `tools.escalation.agent` for the one caller
-  today.
+  import here. No live call path constructs it today — it is dormant,
+  reusable infra, kept per ADR 0006; `/admin`'s semantic-cache tab browses
+  the backing table.
 
 There's a separate exact-match cache for plain-text/structured calls that
 share literally everything (messages, model_chain, temperature, schema) —
@@ -27,10 +28,10 @@ when `REDIS_URL` is set.
 Integration point: `AIGateway` accepts an optional `KVCache` and consults it
 at the top of `chat()` (before the fallback loop) and populates it on success.
 It defaults to `None` (no cache), so wiring the parameter in is behavior-neutral.
-`SemanticCache` isn't wired into `chat()`'s automatic cache slot yet — it's
-also usable standalone, calling `.get()`/`.set()` directly around a single
-`BaseModule.run()`-shaped call, which is how the escalation tool domain uses
-it (a thinking-mode call, excluded from `chat()`'s own cache check).
+`SemanticCache` isn't wired into `chat()`'s automatic cache slot — it's meant
+to be used standalone, calling `.get()`/`.set()` directly around a single
+`BaseModule.run()`-shaped call (e.g. a thinking-mode call, which `chat()`'s
+own cache check excludes).
 """
 
 from typing import Any, Protocol, Sequence
@@ -115,11 +116,10 @@ class EmbeddingCacheStore(Protocol):
 class SemanticCacheMatch(BaseModel):
     """Metadata about the entry a `SemanticCache.get` hit matched — kept
     separate from the returned `reply` (parsed into the caller's own
-    schema) so a caller that wants to trace/log a hit (e.g.
-    `tools.escalation.agent`) can inspect *which* prior entry answered the
-    query and how close the match was, without `SemanticCache.get`'s return
-    type itself having to carry it (that stays a plain `BaseModel | None`,
-    matching `KVCache.get`'s shape)."""
+    schema) so a caller that wants to trace/log a hit can inspect *which*
+    prior entry answered the query and how close the match was, without
+    `SemanticCache.get`'s return type itself having to carry it (that stays
+    a plain `BaseModel | None`, matching `KVCache.get`'s shape)."""
 
     entry_id: str
     similarity: float
@@ -135,12 +135,11 @@ class SemanticCache:
     shape. `namespace` (the lookup/storage scope passed to the backend)
     defaults to the schema's class name, so different structured-output
     types sharing one backend never collide; a caller can pass a narrower
-    `namespace` of its own to shard the lookup further (e.g. so embedding
+    `namespace` of its own to shard the lookup further, so embedding
     similarity alone can't bridge two prompts a caller knows are
-    non-interchangeable — see `tools.escalation.agent` sharding by
-    the numbers in the question, since cosine similarity alone rates two
-    otherwise-identical math problems with different operands as a near-1.0
-    match).
+    non-interchangeable (cosine similarity rates two otherwise-identical
+    questions differing only in their numbers as a near-1.0 match, so a
+    caller that cares would shard by those numbers).
 
     No backend configured (the default) always misses and stores nothing,
     so constructing one is behavior-neutral

@@ -1,10 +1,8 @@
 """2-layer orchestration for the tool router: turn a query into the concrete
 set of tools to bind for that call.
 
-There is no per-domain sub-agent to fall back to (`tools.
-domain_agent`'s `ToolDomainAgent` was removed; see that module's docstring),
-and there is no per-task domain allowlist either — every call searches the
-*entire* `ToolDomain` taxonomy. `select_tools` always returns a
+There is no per-domain sub-agent to fall back to, and no per-task domain
+allowlist either — every call searches the *entire* `ToolDomain` taxonomy. `select_tools` always returns a
 `ToolSelection` (tools to bind, plus an optional notice for the model),
 chosen by:
 

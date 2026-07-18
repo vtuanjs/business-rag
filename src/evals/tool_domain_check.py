@@ -16,9 +16,7 @@ perfectly deterministic even at temperature 0.
 Binds the domain's `RAW_TOOLS` directly to one bounded Reason->Act->Observe
 loop (mirroring how the 2-layer router binds them in production, minus the
 routing step itself — this always exercises the full domain's tool set) and
-reports the final text answer, same shape as before the per-domain sub-agent
-(`tools.domain_agent.ToolDomainAgent`, removed once the router started
-binding raw tools directly in every case) was removed.
+reports the final text answer.
 """
 
 import argparse

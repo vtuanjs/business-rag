@@ -266,9 +266,10 @@ class EmbeddingCacheStore(Protocol):
     without importing it, same pattern as `ChatCacheStore` above).
     `storages.providers.get_embedding_cache_store` is the one deliberate
     exception (alongside `get_chat_cache_store`) to `ai_gateway` otherwise
-    not depending on `storages` — a caller (e.g.
-    `tools.escalation.agent`) builds one via that factory and
-    injects it into a `SemanticCache`. Backed by Postgres+pgvector — see
+    not depending on `storages` — a caller above `ai_gateway` builds one via
+    that factory and injects it into a `SemanticCache`. No live call path
+    does so today (ADR 0006 — dormant, reusable infra). Backed by
+    Postgres+pgvector — see
     `storages.postgres.PostgresEmbeddingCacheStore`/`SemanticCacheEntry`, a
     table of its own. `source_ref` is an opaque id a caller
     may attach to a saved entry purely so it can
@@ -325,9 +326,8 @@ class ToolCatalogStore(Protocol):
     `tools.catalog.sync_tool_catalog`). `retrieve` returns tool
     *names* only — the caller resolves them back to executable tools via
     `tools.TOOL_REGISTRY`, since the callable itself isn't
-    persisted. `metadata_filter` is reserved for the deferred multi-tenant
-    ACL `WHERE` layer (spec §4) and ignored today. Backed by
-    Postgres+pgvector — see `storages.postgres.PostgresToolCatalogStore`."""
+    persisted. Backed by Postgres+pgvector — see
+    `storages.postgres.PostgresToolCatalogStore`."""
 
     async def retrieve(
         self,
@@ -335,7 +335,6 @@ class ToolCatalogStore(Protocol):
         domain_id: str,
         embedding: list[float] | None,
         limit: int,
-        metadata_filter: dict[str, Any] | None = None,
     ) -> list[str]: ...
 
     async def get_content_hashes(self) -> dict[str, str]:

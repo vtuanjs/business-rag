@@ -70,6 +70,65 @@ MODEL_PRICING_USD_PER_MILLION: dict[Model, tuple[float, float]] = {
     # comparison, which these entries use directly.
     Model.CLOUDFLARE_LLAMA_3_3_70B: (0.293, 2.253),
     Model.CLOUDFLARE_GPT_OSS_120B: (0.35, 0.75),
+    # Alibaba Model Studio's wide Qwen catalog. Model Studio doesn't publish
+    # one machine-readable per-model rate table, so these are approximated
+    # from another host's published list price for the same model — the same
+    # approach already taken for the ANYAPI_*/SAMBANOVA_*/CEREBRAS_GPT_OSS_120B
+    # entries above. Two consequences worth knowing when reading a trace:
+    # these are indicative, not Model Studio's billed rate, and they're
+    # non-zero even though the first 1M tokens per model are free under the
+    # new-account quota (see Model.QWEN3_7_MAX's comment) — so a trace
+    # overstates cost until that quota is spent. Priced anyway rather than
+    # zeroed, since the quota expires 90 days after activation and a silently
+    # free-priced chain would then under-report every call.
+    Model.QWEN_FLASH: (0.05, 0.20),
+    Model.QWEN3_7_MAX: (1.475, 4.425),
+    Model.QWEN3_7_PLUS: (0.32, 1.28),
+    Model.QWEN3_6_PLUS: (0.325, 1.95),
+    Model.QWEN3_6_FLASH: (0.188, 1.125),
+    Model.QWEN3_6_27B: (0.45, 2.70),
+    Model.QWEN3_6_35B_A3B: (0.14, 1.00),
+    Model.QWEN3_5_PLUS: (0.30, 1.80),
+    Model.QWEN3_5_FLASH: (0.065, 0.26),
+    Model.QWEN3_5_27B: (0.26, 2.60),
+    Model.QWEN3_5_35B_A3B: (0.14, 1.00),
+    Model.QWEN3_5_397B_A17B: (0.39, 2.34),
+    Model.QWEN3_5_122B_A10B: (0.26, 2.08),
+    Model.QWEN3_MAX: (0.78, 3.90),
+    Model.QWEN3_MAX_PREVIEW: (0.78, 3.90),
+    Model.QWEN3_7_MAX_PREVIEW: (1.475, 4.425),
+    Model.QWEN3_6_MAX_PREVIEW: (1.04, 6.24),
+    Model.QWEN3_235B_A22B: (0.455, 1.82),
+    Model.QWEN3_235B_A22B_INSTRUCT_2507: (0.09, 0.55),
+    Model.QWEN3_235B_A22B_THINKING_2507: (0.15, 1.495),
+    Model.QWEN3_30B_A3B: (0.13, 0.52),
+    Model.QWEN3_30B_A3B_INSTRUCT_2507: (0.10, 0.30),
+    Model.QWEN3_30B_A3B_THINKING_2507: (0.13, 1.56),
+    Model.QWEN3_NEXT_80B_INSTRUCT: (0.10, 1.10),
+    Model.QWEN3_NEXT_80B_THINKING: (0.098, 0.78),
+    Model.QWEN3_32B: (0.08, 0.28),
+    Model.QWEN3_14B: (0.227, 0.91),
+    Model.QWEN3_8B: (0.117, 0.455),
+    # qwq-plus isn't listed by the reference host; approximated from the
+    # same-generation qwen3-max entries above rather than left unpriced.
+    Model.QWQ_PLUS: (0.78, 3.90),
+    Model.ALIBABA_DEEPSEEK_V3_2: (0.269, 0.40),
+    Model.ALIBABA_DEEPSEEK_V4_FLASH: (0.098, 0.196),
+    Model.ALIBABA_DEEPSEEK_V4_PRO: (0.435, 0.87),
+    # qwen3-vl-plus/flash, the qwen-vl-* generation, and qvq-max aren't listed
+    # by the reference host; approximated from their nearest listed sibling
+    # (qwen3-vl-235b-a22b-instruct / qwen3-vl-30b-a3b-instruct).
+    Model.QWEN3_VL_PLUS: (0.21, 1.90),
+    Model.QWEN3_VL_FLASH: (0.13, 0.52),
+    Model.QWEN3_VL_235B_A22B_INSTRUCT: (0.21, 1.90),
+    Model.QWEN3_VL_235B_A22B_THINKING: (0.26, 2.60),
+    Model.QWEN_VL_PLUS: (0.21, 1.90),
+    Model.QWEN_VL_MAX: (0.80, 1.00),
+    Model.QVQ_MAX: (0.80, 1.00),
+    Model.QWEN3_CODER_PLUS: (0.65, 3.25),
+    Model.QWEN3_CODER_FLASH: (0.195, 0.975),
+    Model.QWEN3_CODER_NEXT: (0.11, 0.80),
+    Model.QWEN3_CODER_480B_A35B_INSTRUCT: (0.30, 1.00),
 }
 
 

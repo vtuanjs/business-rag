@@ -3,21 +3,10 @@
 import pytest
 
 from pkg.utils import (
-    ESCALATION_CURRENT_QUESTION_MARKER,
     cosine_similarity,
-    current_turn_question,
     is_transient,
     wrap_untrusted_data,
 )
-
-
-class TestCurrentTurnQuestion:
-    def test_returns_unmarked_text_unchanged(self):
-        assert current_turn_question("what is 2+2?") == "what is 2+2?"
-
-    def test_strips_a_prepended_transcript(self):
-        enriched = f"Student: 3 x 4?\n\n{ESCALATION_CURRENT_QUESTION_MARKER}and now 5 x 6?"
-        assert current_turn_question(enriched) == "and now 5 x 6?"
 
 
 class TestCosineSimilarity:

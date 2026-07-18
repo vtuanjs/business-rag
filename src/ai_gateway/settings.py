@@ -122,6 +122,16 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
             Provider.OLLAMA.model_id(Model.OLLAMA_GPT_OSS_20B_CLOUD),
             Provider.ANYAPI.model_id(Model.ANYAPI_GEMMA_4_26B_FREE),
             Provider.OPENROUTER.model_id(Model.GPT_4O_MINI),
+            # Alibaba tail — cheap/fast ids only, matching this tier. Stacked
+            # rather than a single entry because Model Studio's free quota is
+            # per model (see Model.QWEN3_7_MAX), so an exhausted id falls
+            # through to a sibling's own fresh grant instead of leaving the
+            # provider entirely.
+            Provider.ALIBABA.model_id(Model.QWEN_FLASH),
+            Provider.ALIBABA.model_id(Model.QWEN3_5_FLASH),
+            Provider.ALIBABA.model_id(Model.QWEN3_6_FLASH),
+            Provider.ALIBABA.model_id(Model.QWEN3_30B_A3B_INSTRUCT_2507),
+            Provider.ALIBABA.model_id(Model.QWEN3_CODER_FLASH),
             Provider.ALIBABA.model_id(Model.QWEN_TURBO),
         ],
         ModelChainName.STANDARD: [
@@ -144,6 +154,18 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
             # keyed vision provider above fails; not a STANDARD-quality
             # choice, just the last resort for an image-bearing call.
             Provider.ANYAPI.model_id(Model.ANYAPI_GEMMA_4_26B_FREE),
+            # Alibaba tail — the "plus"-class workhorses, newest first. The
+            # two "-vl-" entries are the only Alibaba models an image-bearing
+            # call can narrow to (MODEL_CAPABILITIES), so they give this
+            # provider vision coverage alongside the free/keyless Gemma above.
+            Provider.ALIBABA.model_id(Model.QWEN3_7_PLUS),
+            Provider.ALIBABA.model_id(Model.QWEN3_6_PLUS),
+            Provider.ALIBABA.model_id(Model.QWEN3_5_PLUS),
+            Provider.ALIBABA.model_id(Model.QWEN3_NEXT_80B_INSTRUCT),
+            Provider.ALIBABA.model_id(Model.QWEN3_235B_A22B_INSTRUCT_2507),
+            Provider.ALIBABA.model_id(Model.ALIBABA_DEEPSEEK_V3_2),
+            Provider.ALIBABA.model_id(Model.QWEN3_VL_PLUS),
+            Provider.ALIBABA.model_id(Model.QWEN3_VL_FLASH),
             Provider.ALIBABA.model_id(Model.QWEN_PLUS),
         ],
         ModelChainName.HEAVY: [
@@ -159,6 +181,15 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
             Provider.OLLAMA.model_id(Model.OLLAMA_QWEN3_CODER_480B_CLOUD),
             Provider.GOOGLE_GENAI.model_id(Model.GEMINI_2_5_PRO),
             Provider.ANYAPI.model_id(Model.ANYAPI_GEMMA_4_26B_FREE),
+            # Alibaba tail — flagship/"max"-class ids and the strongest
+            # reasoners in the catalog, since this tier's floor is quality.
+            Provider.ALIBABA.model_id(Model.QWEN3_7_MAX),
+            Provider.ALIBABA.model_id(Model.QWEN3_MAX),
+            Provider.ALIBABA.model_id(Model.ALIBABA_DEEPSEEK_V4_PRO),
+            Provider.ALIBABA.model_id(Model.QWEN3_5_397B_A17B),
+            Provider.ALIBABA.model_id(Model.QWQ_PLUS),
+            Provider.ALIBABA.model_id(Model.QWEN3_CODER_PLUS),
+            Provider.ALIBABA.model_id(Model.QWEN3_VL_235B_A22B_INSTRUCT),
             Provider.ALIBABA.model_id(Model.QWEN_MAX),
         ],
         ModelChainName.ESCALATION: [
@@ -173,6 +204,15 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
             Provider.ANYAPI.model_id(Model.ANYAPI_GEMINI_2_5_PRO),
             Provider.OLLAMA.model_id(Model.OLLAMA_QWEN3_CODER_480B_CLOUD),
             Provider.GOOGLE_GENAI.model_id(Model.GEMINI_2_5_PRO),
+            # Same flagship-only Alibaba tail as HEAVY, minus the vision entry
+            # (escalation never carries an image) — every id here is a strong
+            # model that's merely quota-limited, which is what this chain
+            # requires (see the ESCALATION note above).
+            Provider.ALIBABA.model_id(Model.QWEN3_7_MAX),
+            Provider.ALIBABA.model_id(Model.QWEN3_MAX),
+            Provider.ALIBABA.model_id(Model.ALIBABA_DEEPSEEK_V4_PRO),
+            Provider.ALIBABA.model_id(Model.QWEN3_5_397B_A17B),
+            Provider.ALIBABA.model_id(Model.QWQ_PLUS),
             Provider.ALIBABA.model_id(Model.QWEN_MAX),
             Provider.GITHUB.model_id(Model.GPT_4O),
         ],
@@ -187,6 +227,14 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
             Provider.OPENROUTER.model_id(Model.GPT_4O_MINI),
             Provider.GITHUB.model_id(Model.GPT_4O_MINI),
             Provider.OLLAMA.model_id(Model.OLLAMA_QWEN3_CODER_480B_CLOUD),
+            # Alibaba tail — "flash"-class only: this chain resolves a
+            # structured RouterOutput, so it needs models that reliably honor
+            # function_calling (the failure mode that disqualified gpt-oss:20b
+            # here), not merely the cheapest ids in the catalog.
+            Provider.ALIBABA.model_id(Model.QWEN_FLASH),
+            Provider.ALIBABA.model_id(Model.QWEN3_5_FLASH),
+            Provider.ALIBABA.model_id(Model.QWEN3_6_FLASH),
+            Provider.ALIBABA.model_id(Model.QWEN3_30B_A3B_INSTRUCT_2507),
             Provider.ALIBABA.model_id(Model.QWEN_TURBO),
         ],
         # Left empty by default: the `_default_to_standard` validator below

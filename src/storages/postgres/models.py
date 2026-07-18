@@ -231,10 +231,9 @@ class AiTool(SQLModel, table=True):
     `enabled` is a separate, admin-owned on/off switch (`PATCH
     /admin/tools/{name}`) — a deploy kill-switch for a tool that's flaky or
     not yet safe in production, independent of the deferred ACL layer above.
-    `Layer2CatalogStore.retrieve` filters it out at the SQL `WHERE`, same
-    spot `metadata_filter` will eventually join in. `sync_tool_catalog`
-    never writes this field, so a re-sync can't silently re-enable a tool an
-    admin turned off."""
+    `Layer2CatalogStore.retrieve` filters it out at the SQL `WHERE`.
+    `sync_tool_catalog` never writes this field, so a re-sync can't silently
+    re-enable a tool an admin turned off."""
 
     __tablename__ = "ai_tools"
     # GIN over `tool_metadata` (JSONB) for the deferred ACL filter. Declared

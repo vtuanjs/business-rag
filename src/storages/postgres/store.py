@@ -544,13 +544,10 @@ class PostgresToolCatalogStore:
         domain_id: str,
         embedding: list[float] | None,
         limit: int,
-        metadata_filter: dict[str, Any] | None = None,
     ) -> list[str]:
         # No query embedding (embedding model unavailable) → the router
         # can't rank, so it degrades to "no retrieval" and the caller falls
         # back, rather than returning an arbitrary unranked slice.
-        # `metadata_filter` is accepted for the deferred ACL layer but not
-        # yet applied — see `AiTool`/`ToolCatalogStore`.
         if embedding is None:
             return []
         # Same pgvector-in-Postgres / brute-force-in-SQLite split as

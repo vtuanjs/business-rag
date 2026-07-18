@@ -21,8 +21,6 @@ from fastapi import Depends, FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sse_starlette.sse import EventSourceResponse
 
-from ai_gateway.embeddings import prewarm_embeddings
-from ai_gateway.reranking import prewarm_reranker
 from ai_gateway.settings import get_settings as get_gateway_settings
 from evals.retrieval_tasks import reconcile_stale_retrieval_eval_runs
 from evals.tasks import reconcile_stale_eval_runs
@@ -92,28 +90,11 @@ async def lifespan(app: FastAPI):
     if tracing_enabled():
         configure_tracing()
     await ensure_bucket()
-    # Load the embedding model now, not on the first request that routes a
-    # tool or does a document search — construction loads weights (seconds)
-    # and blocks the event loop, so paying it once at startup keeps the first
-    # real request fast. Required, not best-effort: a False result (extra not
-    # installed, or the model failed to load) means every tool-routing,
-    # document search, and ingestion call would silently degrade to "no
-    # embedding" for the life of the process — fail startup loudly instead of
-    # masking it.
-    if not await prewarm_embeddings():
-        raise RuntimeError(
-            "embedding model failed to load — check dependencies "
-            "(langchain-huggingface/sentence-transformers) or fix the "
-            "embedding_model_chain config; refusing to start with tool "
-            "routing/document search silently broken"
-        )
-    logger.info("embedding model pre-warmed")
-    # Best-effort (the reranker degrades to RRF order, so a failure here mustn't
-    # block startup): warm the cross-encoder so the first `search_documents`
-    # doesn't pay its (568M-param, seconds-long) load inside the
-    # `retrieval.rerank` span.
-    if await prewarm_reranker(get_settings().reranker_model):
-        logger.info("reranker model pre-warmed")
+    # No model pre-warming here, deliberately: since ADR 0020 this process runs
+    # no retrieval and no tool routing (chat executes on the Hatchet worker,
+    # which warms both in its own lifespan). Its only embedding work is
+    # background ingestion, which goes through `rag_embedding_model_chain` —
+    # nothing in-process to warm.
     pool = await install_postgres_checkpointer()
     # Best-effort: covers an eval run orphaned by a crash the broker itself
     # didn't survive (task_acks_late's redelivery only helps when the broker

@@ -1,8 +1,6 @@
 """`search_documents` — the core RAG capability: dense+sparse hybrid search
-over ingested business documents, RRF-fused and reranked. Assembled here
-(the single place `tools/__init__.py` imports unconditionally) mirroring how
-`tools.escalation.agent` used to be the one place `escalation_tools_agent`
-was built.
+over ingested business documents, RRF-fused and reranked. Assembled here,
+the single place `tools/__init__.py` imports unconditionally.
 """
 
 import json
