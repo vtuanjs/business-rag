@@ -390,6 +390,14 @@ class Settings(BaseSettings):
         default_factory=lambda: [Provider.HUGGINGFACE_EMBED.model_id(Model.MINILM_L6_V2)]
     )
 
+    # How many cross-encoder rerank passes may run at once
+    # (`ai_gateway.reranking.rerank_scores`). The pass is CPU-bound and torch
+    # already parallelizes one `predict` across cores, so unbounded concurrent
+    # reranks oversubscribe the box and every request gets slower than if they
+    # had queued. Bounded low on CPU; raise it on a GPU host, where a single
+    # pass leaves the device underutilized. Env: RERANK_MAX_CONCURRENCY.
+    rerank_max_concurrency: int = 2
+
     # Circuit breaker tuning (per model). circuit_recovery_seconds is how
     # long an OPEN circuit stays open before a probe (HALF_OPEN) is allowed
     # — defaults to 30 minutes; override via env e.g. CIRCUIT_RECOVERY_SECONDS=60.

@@ -25,7 +25,9 @@ class RerankOutcome:
 
 
 class Reranker(Protocol):
-    def rerank(self, query: str, candidates: list[FusedResult], top_k: int) -> RerankOutcome: ...
+    async def rerank(
+        self, query: str, candidates: list[FusedResult], top_k: int
+    ) -> RerankOutcome: ...
 
 
 class CrossEncoderReranker:
@@ -38,7 +40,7 @@ class CrossEncoderReranker:
     def __init__(self, model_name: str | None = None):
         self._model_name = model_name or get_settings().reranker_model
 
-    def rerank(self, query: str, candidates: list[FusedResult], top_k: int) -> RerankOutcome:
+    async def rerank(self, query: str, candidates: list[FusedResult], top_k: int) -> RerankOutcome:
         if not candidates:
             return RerankOutcome(results=[], reranked=False)
         pairs = [
@@ -50,7 +52,7 @@ class CrossEncoderReranker:
             )
             for c in candidates
         ]
-        scores = rerank_scores(self._model_name, pairs)
+        scores = await rerank_scores(self._model_name, pairs)
         if scores is None:
             return RerankOutcome(results=candidates[:top_k], reranked=False)
         rescored = [

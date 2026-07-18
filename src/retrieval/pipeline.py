@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from retrieval.dense import dense_search
+from retrieval.embed import embed_query
 from retrieval.fuse import FusedResult, reciprocal_rank_fusion
 from retrieval.graph import graph_search
 from retrieval.rerank import RerankOutcome, get_reranker
@@ -57,6 +58,14 @@ async def retrieve_chunks(
     # Label each task so the fused count per channel is reportable without
     # positional bookkeeping — RRF is order-agnostic, so the fused ranking
     # doesn't care which list is which.
+    # Embedded once here rather than inside each channel: `dense_search` and
+    # `graph_search` both search on the *same* query vector, and each computing
+    # it independently pays a second forward pass through a model that
+    # serializes per-process anyway (`ai_gateway.embeddings._MODEL_LOCKS`).
+    # `None` (the model is unavailable) is passed through unchanged — both
+    # channels already degrade to an empty list on it.
+    query_embedding = await embed_query(query)
+
     labels: list[str] = ["dense", "sparse"]
     tasks = [
         dense_search(
@@ -64,6 +73,7 @@ async def retrieve_chunks(
             chunk_store=chunk_store,
             limit=settings.retrieval_dense_limit,
             principal_ids=principal_ids,
+            embedding=query_embedding,
         ),
         chunk_store.sparse_search(
             query=query, limit=settings.retrieval_sparse_limit, principal_ids=principal_ids
@@ -82,6 +92,7 @@ async def retrieve_chunks(
                 fuzzy=settings.graph_retrieval_fuzzy,
                 fuzzy_threshold=settings.graph_retrieval_fuzzy_threshold,
                 principal_ids=principal_ids,
+                embedding=query_embedding,
             )
         )
     for expanded in extra_queries:
@@ -103,5 +114,14 @@ async def retrieve_chunks(
         result_lists.append(rows)
         counts[label] += len(rows)
     fused = reciprocal_rank_fusion(*result_lists)
-    rerank = get_reranker().rerank(query, fused, top_k=settings.retrieval_rerank_top_k)
+    # Truncate *after* fusion, not per channel: RRF needs each channel's full
+    # ranking to score agreement across them, but the cross-encoder — the
+    # expensive step — only needs the head that could plausibly survive into
+    # `retrieval_rerank_top_k`.
+    candidates = (
+        fused[: settings.retrieval_rerank_candidates]
+        if settings.retrieval_rerank_candidates > 0
+        else fused
+    )
+    rerank = await get_reranker().rerank(query, candidates, top_k=settings.retrieval_rerank_top_k)
     return RetrievalOutcome(rerank=rerank, fused=fused, counts=counts)

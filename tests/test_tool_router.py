@@ -482,7 +482,7 @@ class _StubReranker:
     def __init__(self, outcome):
         self.outcome = outcome
 
-    def rerank(self, query, candidates, top_k):
+    async def rerank(self, query, candidates, top_k):
         return self.outcome
 
 
@@ -493,6 +493,7 @@ class TestRetrievalConfidenceScore:
     on it."""
 
     def _stub_search_infra(self, monkeypatch, *, outcome):
+        monkeypatch.setattr("retrieval.pipeline.embed_query", _stub_embed_query)
         monkeypatch.setattr("retrieval.pipeline.dense_search", _empty_dense_search)
         monkeypatch.setattr(
             "tools.documents.search.get_chunk_store", _chunk_store_provider(sparse_results=[])
@@ -557,6 +558,7 @@ class TestConfidenceGating:
     def _stub(self, monkeypatch, *, top_score, min_confidence):
         from settings import RagSettings
 
+        monkeypatch.setattr("retrieval.pipeline.embed_query", _stub_embed_query)
         monkeypatch.setattr("retrieval.pipeline.dense_search", _empty_dense_search)
         monkeypatch.setattr(
             "tools.documents.search.get_chunk_store", _chunk_store_provider(sparse_results=[])
@@ -617,7 +619,9 @@ class TestRetrievalLimitsAreConfig:
         dense_limits: list[int] = []
         sparse_limits: list[int] = []
 
-        async def _recording_dense(query, *, chunk_store, limit, principal_ids=None):
+        async def _recording_dense(
+            query, *, chunk_store, limit, principal_ids=None, embedding=None
+        ):
             dense_limits.append(limit)
             return []
 
@@ -638,11 +642,12 @@ class TestRetrievalLimitsAreConfig:
             def __init__(self):
                 self.top_k: int | None = None
 
-            def rerank(self, query, candidates, top_k):
+            async def rerank(self, query, candidates, top_k):
                 self.top_k = top_k
                 return RerankOutcome(results=[], reranked=False)
 
         reranker = _RecordingReranker()
+        monkeypatch.setattr("retrieval.pipeline.embed_query", _stub_embed_query)
         monkeypatch.setattr("retrieval.pipeline.dense_search", _recording_dense)
         monkeypatch.setattr("tools.documents.search.get_chunk_store", _chunk_cm)
         monkeypatch.setattr("tools.documents.search.get_entity_store", _entity_cm)
@@ -741,13 +746,14 @@ class TestQueryExpansion:
 
         searched: list[str] = []
 
-        async def _capture_dense(query, *, chunk_store, limit, principal_ids=None):
+        async def _capture_dense(query, *, chunk_store, limit, principal_ids=None, embedding=None):
             searched.append(query)
             return []
 
         async def _extras(query, settings):
             return ["alt query", "hyde passage"]
 
+        monkeypatch.setattr("retrieval.pipeline.embed_query", _stub_embed_query)
         monkeypatch.setattr("retrieval.pipeline.dense_search", _capture_dense)
         monkeypatch.setattr(search_module, "_expand_query", _extras)
         monkeypatch.setattr(
@@ -765,5 +771,12 @@ class TestQueryExpansion:
         assert searched == ["q", "alt query", "hyde passage"]
 
 
-async def _empty_dense_search(query, *, chunk_store, limit, principal_ids=None):
+async def _stub_embed_query(query):
+    """The pipeline embeds the query once and shares that vector across channels;
+    the channels themselves are stubbed here, so any vector will do — this just
+    keeps the suite off a real model load."""
+    return [0.1, 0.2, 0.3]
+
+
+async def _empty_dense_search(query, *, chunk_store, limit, principal_ids=None, embedding=None):
     return []

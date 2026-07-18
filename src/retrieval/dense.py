@@ -1,7 +1,6 @@
 """Dense (embedding-similarity) search over `chunks`."""
 
-from ai_gateway.embeddings import embed_text
-from settings import get_settings
+from retrieval.embed import embed_query
 from storages.interface import ChunkStore
 from storages.postgres.models import Chunk
 
@@ -13,12 +12,16 @@ async def dense_search(
     limit: int = 20,
     collection_id: str | None = None,
     principal_ids: list[tuple[str, str]] | None = None,
+    embedding: list[float] | None = None,
 ) -> list[tuple[Chunk, float]]:
-    """Embeds `query` and ranks chunks by cosine distance (lower = closer).
-    Degrades to `[]` if the embedding model is unavailable — never raises."""
-    embedding = await embed_text(
-        query, model_chain=get_settings().rag_embedding_model_chain, is_query=True
-    )
+    """Ranks chunks by cosine distance to `query`'s embedding (lower = closer).
+    Degrades to `[]` if the embedding model is unavailable — never raises.
+
+    `embedding` lets a caller that already embedded `query` (see
+    `retrieval.embed`) hand the vector in rather than pay a second forward
+    pass; omitted, this embeds `query` itself."""
+    if embedding is None:
+        embedding = await embed_query(query)
     return await chunk_store.dense_search(
         embedding=embedding,
         limit=limit,

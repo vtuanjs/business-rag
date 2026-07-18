@@ -7,8 +7,7 @@ RRF ranking — its value is recall on multi-hop questions, where the answer
 lives in a chunk connected to the query's entities rather than lexically or
 semantically similar to the query itself."""
 
-from ai_gateway.embeddings import embed_text
-from settings import get_settings
+from retrieval.embed import embed_query
 from storages.interface import EntityStore
 from storages.postgres.models import Chunk
 
@@ -25,13 +24,16 @@ async def graph_search(
     fuzzy_threshold: float = 0.85,
     collection_id: str | None = None,
     principal_ids: list[tuple[str, str]] | None = None,
+    embedding: list[float] | None = None,
 ) -> list[tuple[Chunk, float]]:
-    """Embeds `query` and runs the graph traversal. Degrades to `[]` if the
-    embedding model is unavailable — never raises (same contract as
-    `retrieval.dense.dense_search`)."""
-    embedding = await embed_text(
-        query, model_chain=get_settings().rag_embedding_model_chain, is_query=True
-    )
+    """Runs the graph traversal from `query`'s embedding. Degrades to `[]` if
+    the embedding model is unavailable — never raises (same contract as
+    `retrieval.dense.dense_search`).
+
+    `embedding` lets a caller that already embedded `query` hand the vector in
+    rather than pay a second forward pass; omitted, this embeds `query` itself."""
+    if embedding is None:
+        embedding = await embed_query(query)
     return await entity_store.graph_search(
         embedding=embedding,
         entity_limit=entity_limit,

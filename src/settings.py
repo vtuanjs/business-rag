@@ -283,15 +283,27 @@ class RagSettings(BaseSettings):
     # Per-channel candidate caps for `search_documents` (tools.documents.search).
     # `retrieval_dense_limit`/`retrieval_sparse_limit` bound how many rows each
     # dense (incl. every expansion query) and sparse search returns before RRF
-    # fusion; `retrieval_rerank_top_k` is how many fused candidates the
-    # cross-encoder narrows to (the passages the model sees). These are the main
-    # latency levers: the cross-encoder rerank is CPU-bound and its cost scales
-    # with the fused candidate volume these caps feed it, so lowering them trades
-    # recall for speed. Config, not hardcoded, so they can be tuned per corpus
-    # against `just eval-retrieval` without a code change. Env:
-    # RETRIEVAL_DENSE_LIMIT / RETRIEVAL_SPARSE_LIMIT / RETRIEVAL_RERANK_TOP_K.
+    # fusion; `retrieval_rerank_candidates` caps how many *fused* candidates
+    # reach the cross-encoder; `retrieval_rerank_top_k` is how many of those it
+    # narrows to (the passages the model sees). These are the main latency
+    # levers: the cross-encoder rerank is CPU-bound and its cost scales linearly
+    # with the candidate volume fed to it, so lowering them trades recall for
+    # speed. Config, not hardcoded, so they can be tuned per corpus against
+    # `just eval-retrieval` without a code change. Env: RETRIEVAL_DENSE_LIMIT /
+    # RETRIEVAL_SPARSE_LIMIT / RETRIEVAL_RERANK_CANDIDATES /
+    # RETRIEVAL_RERANK_TOP_K.
+    #
+    # `retrieval_rerank_candidates` exists because the per-channel caps alone do
+    # *not* bound the reranker's input: query expansion adds one dense search
+    # per expanded query, so the fused list grows with
+    # `query_expansion_max_queries`/`hyde_enabled` rather than staying at
+    # dense+sparse+graph. Retrieve wide, rerank narrow — RRF has already ranked
+    # the candidates, so the cross-encoder only needs to reorder the plausible
+    # head, and scoring a long tail it will never return is pure latency. Set
+    # to 0 to rerank the whole fused list (the prior behavior).
     retrieval_dense_limit: int = 20
     retrieval_sparse_limit: int = 20
+    retrieval_rerank_candidates: int = 30
     retrieval_rerank_top_k: int = 5
 
     # Retrieval confidence gating: when set, and a real cross-encoder rerank

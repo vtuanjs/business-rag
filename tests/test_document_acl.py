@@ -170,8 +170,15 @@ async def test_acl_endpoints_require_admin(client, auth_headers, db_session_fact
     assert response.status_code == 403
 
 
+async def _stub_embed_query(query):
+    """The pipeline embeds the query once and shares that vector across channels;
+    the channels themselves are stubbed here, so any vector will do — this just
+    keeps the suite off a real model load."""
+    return [0.1, 0.2, 0.3]
+
+
 def _dense_search_provider(captured):
-    async def _fake_dense_search(query, *, chunk_store, limit, principal_ids=None):
+    async def _fake_dense_search(query, *, chunk_store, limit, principal_ids=None, embedding=None):
         captured["dense_principal_ids"] = principal_ids
         return []
 
@@ -220,7 +227,7 @@ def _graph_search_provider(captured):
 
 
 class _StubReranker:
-    def rerank(self, query, candidates, top_k):
+    async def rerank(self, query, candidates, top_k):
         from retrieval.rerank import RerankOutcome
 
         return RerankOutcome(results=[], reranked=False)
@@ -229,6 +236,7 @@ class _StubReranker:
 def _patch_search_providers(monkeypatch, captured):
     # The channels + reranker live in the shared core (`retrieval.pipeline`)
     # that `_search` delegates to; the store providers stay on the tool module.
+    monkeypatch.setattr("retrieval.pipeline.embed_query", _stub_embed_query)
     monkeypatch.setattr("retrieval.pipeline.dense_search", _dense_search_provider(captured))
     monkeypatch.setattr("retrieval.pipeline.graph_search", _graph_search_provider(captured))
     monkeypatch.setattr("retrieval.pipeline.get_reranker", lambda: _StubReranker())
