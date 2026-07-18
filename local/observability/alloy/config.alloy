@@ -1,0 +1,57 @@
+// Grafana Alloy — tails the backend's rotating log file and ships it to Loki.
+// Replaces the deprecated Promtail. Unlike the Go services this stack was
+// modelled on, this app's logger writes *plain text*, not JSON (see
+// src/pkg/logging_utils.py's LOG_FORMAT):
+//
+//   2026-07-18 12:06:46,362 WARNING ai_gateway.tracing [request_id=- thread_id=- user_id=-] <msg>
+//
+// so the processing stage is a regex over that prefix, not stage.json — it
+// lifts `level` and `logger` out into labels and leaves the message intact.
+
+// Discover the log file to tail. Match the live file exactly (not *.log): the
+// RotatingFileHandler renames app.log -> app.log.1 on rotation, and Alloy
+// follows the active file across the rename by inode — so matching only
+// app.log avoids ever picking up a rotated backup as a second target.
+local.file_match "backend" {
+  path_targets = [{
+    __path__ = "/var/log/business-rag/app.log",
+    job      = "business-rag",
+    service  = "business-rag",
+  }]
+}
+
+// Tail matched files (follows like `tail -f`; resumes via the storage path).
+loki.source.file "backend" {
+  targets    = local.file_match.backend.targets
+  forward_to = [loki.process.backend.receiver]
+}
+
+// Parse the plain-text prefix. Only `level` and `logger` become labels
+// (bounded cardinality); request_id/thread_id/user_id stay in the line to
+// avoid a high-cardinality label explosion.
+//
+// The entry timestamp is deliberately left as Loki's ingestion time rather
+// than parsed from the line: asctime is written in the host's *local* time
+// with no zone, so parsing it in the (UTC) container would shift every line.
+// For a local log viewer, ingestion time is close enough and bug-free.
+loki.process "backend" {
+  stage.regex {
+    expression = "^(?P<time>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2},\\d{3}) (?P<level>\\w+) (?P<logger>\\S+) "
+  }
+
+  stage.labels {
+    values = {
+      level  = "",
+      logger = "",
+    }
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+
+// Push to Loki.
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

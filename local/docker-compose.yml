@@ -178,6 +178,94 @@ services:
     volumes:
       - jaegerdata:/badger
 
+  # ── Metrics + logs stack (same "obs" profile as Jaeger above) ──────────────
+  # `just up-obs` brings all of this up together: Prometheus (metrics), Loki +
+  # Alloy (logs), and Grafana (viewer, wired to Prometheus/Loki/Jaeger). Opt-in
+  # like Jaeger — plain `just up` starts none of it.
+
+  # Prometheus — metrics scraper. NB: this backend does not currently expose a
+  # /metrics endpoint (its metrics/traces go through OTel into Postgres/Jaeger,
+  # ADR 0008/0021), so Prometheus only self-scrapes today; the app scrape
+  # target is present but commented in prometheus.yml, ready for a future
+  # /metrics endpoint.
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    profiles: ["obs"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    volumes:
+      # Mount the config *directory*, not the single file: single-file bind
+      # mounts are unreliable on Docker Desktop for macOS (VirtioFS resolves a
+      # freshly-written file as a directory on first create), while directory
+      # mounts are stable. Same reason for loki/alloy below.
+      - ./observability/prometheus:/etc/prometheus:ro
+      - promdata:/prometheus
+    extra_hosts:
+      # Lets the container resolve host.docker.internal on Linux (already works
+      # on Docker Desktop); needed to scrape a host-run `just dev` if/when the
+      # backend gains a /metrics endpoint.
+      - "host.docker.internal:host-gateway"
+
+  # Loki — log aggregation. Alloy pushes here; Grafana queries it as a
+  # datasource (Explore / the "Business RAG — Logs" dashboard).
+  loki:
+    image: grafana/loki:3.2.1
+    restart: unless-stopped
+    profiles: ["obs"]
+    command: -config.file=/etc/loki/loki.yml
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./observability/loki:/etc/loki:ro   # dir mount (see prometheus note)
+      - lokidata:/loki
+
+  # Grafana Alloy — log collector (replaces the deprecated Promtail). Tails the
+  # backend's rotating logs/app.log and pushes to Loki. Mounts the repo-root
+  # logs/ dir read-only, so it tails whatever `just dev` (host) writes there;
+  # the "app"-profile backend container writes app.log inside its own
+  # filesystem, so this mount is aimed at the host-run dev backend. UI on :12345.
+  alloy:
+    image: grafana/alloy:v1.5.1
+    restart: unless-stopped
+    profiles: ["obs"]
+    depends_on:
+      - loki
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    ports:
+      - "12345:12345"   # Alloy UI
+    volumes:
+      - ./observability/alloy:/etc/alloy:ro   # dir mount (see prometheus note)
+      - ../logs:/var/log/business-rag:ro
+      - alloydata:/var/lib/alloy/data
+
+  # Grafana — dashboards + Explore over Prometheus/Loki/Jaeger. Anonymous
+  # admin (local only). Host 3000/8000 are taken by backend/web, so :8001.
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    profiles: ["obs"]
+    depends_on:
+      - prometheus
+      - loki
+      - jaeger
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    ports:
+      - "8001:3000"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+
   # Backend — the FastAPI app (production Dockerfile at repo root). Opt-in
   # via the "app" profile: `just up` (no profile) starts infra only, for
   # running the app straight off the host checkout (`just dev`);
@@ -292,3 +380,7 @@ volumes:
   redisdata:
   jaegerdata:
   hatchetconfig:
+  promdata:
+  lokidata:
+  alloydata:
+  grafanadata:

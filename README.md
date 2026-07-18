@@ -89,6 +89,10 @@ Or via the API: `POST /files` (multipart upload) → `{path: "/files/<key>"}` pe
 
 Tracing is a no-op unless `OTEL_TRACING_ENABLED` is set (see `.env.example`). When enabled, token/cost (`llm_usage`) and quality scores (`cost_usd`, `tool_compliance`, `router_degraded`, eval criteria — `trace_scores`) write to this app's own Postgres at 100%, since billing and drift need them complete; full span waterfalls ship to **Jaeger** (`just up-obs`) at `OTEL_SAMPLE_RATE` (default 10%), correlated by the Hatchet `workflow_run_id` that also resolves in the Hatchet dashboard. The Evaluate tab (`just sync-evals` + run a suite from the dashboard against a picked model) reads scores back. Rationale: `docs/adr/0008-observability-in-app-otel-not-langfuse.md` (in-app OTel) and `docs/adr/0021-app-db-keeps-usage-and-scores-jaeger-owns-spans.md` (usage-in-DB, spans-in-Jaeger).
 
+### Observability stack (Prometheus / Loki / Alloy / Grafana, optional)
+
+`just up-obs` also brings up a self-hosted **Grafana** (http://localhost:8001, anonymous admin) wired to three datasources: **Jaeger** (traces, above), **Loki** (logs), and **Prometheus** (metrics). Logs work out of the box with no env flag — **Alloy** tails the repo-root `logs/app.log` that `just dev` writes, parses the plain-text log format (`src/pkg/logging_utils.py`), promotes `level`/`logger` to Loki labels, and pushes to Loki; the provisioned "Business RAG — Logs" dashboard reads it back. Prometheus only self-scrapes today — the backend exposes no `/metrics` endpoint yet (metrics/traces flow through OTel into Postgres/Jaeger), but the datasource and a commented scrape target are in place for when it does. Config lives in `local/observability/`; `just down-obs` stops the stack (volumes persist).
+
 ## Run
 
 ```bash

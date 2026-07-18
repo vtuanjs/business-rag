@@ -69,23 +69,26 @@ up-app:
 down-app:
     docker compose -f local/docker-compose.yml --profile app down
 
-# Start the self-hosted Jaeger trace UI (badger storage, persists across
-# restarts — see local/docker-compose.yml's jaeger service) alongside
-# whatever `just up`/`just up-app` already has running. Opt-in: routine
-# debugging is already covered by /admin's own session/span waterfall: only
-# bring this up when you specifically want Jaeger's flame-graph/search UI.
-# Set OTEL_TRACING_ENABLED=1 and OTEL_EXPORTER_OTLP_ENDPOINT in .env to
-# actually ship spans here (see .env.example) — this recipe only starts the
-# container, it doesn't turn on export.
+# Start the self-hosted observability stack (badger-backed Jaeger for traces,
+# plus Prometheus + Loki + Alloy + Grafana — see local/docker-compose.yml's
+# "obs" profile) alongside whatever `just up`/`just up-app` already has
+# running. All persist across restarts via named volumes. Opt-in: routine
+# debugging is already covered by /admin's own session/span waterfall, so only
+# bring this up when you want Jaeger's flame-graph/search UI or Grafana's log
+# dashboards. Grafana on :8001 (anonymous admin), Alloy on :12345, Prometheus
+# on :9090, Loki on :3100. Set OTEL_TRACING_ENABLED=1 and
+# OTEL_EXPORTER_OTLP_ENDPOINT in .env to actually ship spans to Jaeger (see
+# .env.example) — this recipe only starts the containers. Logs flow to Loki
+# automatically: Alloy tails the repo-root logs/app.log that `just dev` writes.
 up-obs:
     docker compose -f local/docker-compose.yml --profile obs up -d
 
-# Stop the Jaeger trace UI (data persists in its volume for next `up-obs`).
-# Deliberately `stop`, not `--profile obs down` — `down` tears down the
-# whole compose project (postgres/rustfs/redis included) regardless of
+# Stop the observability stack (data persists in named volumes for next
+# `up-obs`). Deliberately `stop`, not `--profile obs down` — `down` tears down
+# the whole compose project (postgres/rustfs/redis included) regardless of
 # --profile, since profile filtering only applies to `up`.
 down-obs:
-    docker compose -f local/docker-compose.yml stop jaeger jaeger-init
+    docker compose -f local/docker-compose.yml stop jaeger jaeger-init prometheus loki alloy grafana
 
 # Apply pending Alembic migrations (user accounts, chat thread ownership).
 # Re-sources `.env` with auto-export so it wins over any stale DATABASE_URL

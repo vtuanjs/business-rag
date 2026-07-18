@@ -1,0 +1,27 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # Prometheus scrapes itself — the one target that always exists.
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - localhost:9090
+
+  # NOTE: this backend does NOT currently expose a Prometheus /metrics
+  # endpoint. Its metrics and traces flow through OpenTelemetry into Postgres
+  # (llm_usage / trace_scores) and Jaeger (span waterfalls) — see ADR 0008 /
+  # ADR 0021 — not a scrape endpoint. Prometheus is wired here (datasource +
+  # this scrape config) so it's ready the moment the app adds one; until then
+  # it only holds its own self-scrape.
+  #
+  # When the backend grows a /metrics endpoint, uncomment the target below.
+  # `host.docker.internal` reaches a host-run `just dev`; `backend:3000` (or
+  # its real metrics port) reaches the `just up-app` container.
+  # - job_name: backend
+  #   metrics_path: /metrics
+  #   static_configs:
+  #     - targets:
+  #         - host.docker.internal:3000
+  #         - backend:3000
