@@ -265,7 +265,7 @@ class RagFlow:
         # has no reason to make this turn call search_documents again —
         # done before tool resolution so a pin lands before this turn's own
         # search (if any) is scoped by `search_document_ids_var` below.
-        await self._confirm_pending_document_focus(query)
+        await self._confirm_pending_document_focus(query, history)
         search_document_ids_var.set(self.state.document_ids or None)
         selection = await self._resolve_chat_tools(history)
         update_current_span(
@@ -641,6 +641,16 @@ class RagFlow:
                 return cls._content_text(message.content)
         return ""
 
+    @classmethod
+    def _latest_ai_text(cls, messages: list) -> str:
+        """The newest assistant turn's text — used by
+        `_confirm_pending_document_focus` to give the confirm classifier
+        the actual "stay on document" offer it's judging a reply to."""
+        for message in reversed(messages):
+            if isinstance(message, AIMessage):
+                return cls._content_text(message.content)
+        return ""
+
     def _strip_attachment_stubs(self, messages: list) -> None:
         """Strip `agents.context.attach_image_stub`'s `![attached image](...)`
         text out of every `HumanMessage` before this turn's model call —
@@ -702,7 +712,7 @@ class RagFlow:
             return result
 
     @observe(name="document_focus_confirm", kind=SpanKind.FLOW_METHOD)
-    async def _confirm_pending_document_focus(self, query: str) -> None:
+    async def _confirm_pending_document_focus(self, query: str, history: list) -> None:
         """Stay-on-document: decide whether this turn confirms
         `self.state.pending_document_id`, via a LIGHT-tier LLM call
         (`modules.document_focus_confirm.DocumentFocusConfirmModule`) rather
@@ -714,7 +724,15 @@ class RagFlow:
         runs when a round actually requested tool calls, so relying on it
         alone would silently drop a confirmation that arrives on a
         tool-free turn. Skipped entirely (no LLM call, no cost) when
-        nothing is pending, which is every ordinary turn."""
+        nothing is pending, which is every ordinary turn.
+
+        The classifier is given the assistant's own previous message (which
+        is what actually named the candidate document, per
+        `_ASK_FOCUS_NOTICE_TEMPLATE`) rather than a separately-persisted
+        title: `history` already carries it via the checkpointed
+        `messages` reducer, so there's no second field to keep in sync
+        across turns the way `pending_document_id`/`pending_document_streak`
+        must be (see `agents.graph.chat`'s return dict)."""
         settings = get_settings()
         if not settings.document_pinning_enabled:
             return
@@ -730,7 +748,7 @@ class RagFlow:
         try:
             output = await module.run(
                 DocumentFocusConfirmInput(
-                    document_title=self.state.pending_document_title or "this document",
+                    previous_answer=self._latest_ai_text(history),
                     message=query,
                 )
             )
@@ -749,7 +767,6 @@ class RagFlow:
         if pending_id not in self.state.document_ids:
             self.state.document_ids = [*self.state.document_ids, pending_id]
         self.state.pending_document_id = None
-        self.state.pending_document_title = None
         self.state.pending_document_streak = 0
         self._document_pin_note_pending = True
         score_current_trace(
@@ -793,7 +810,6 @@ class RagFlow:
             if signal.document_id not in self.state.document_ids:
                 self.state.document_ids = [*self.state.document_ids, signal.document_id]
             self.state.pending_document_id = None
-            self.state.pending_document_title = None
             self.state.pending_document_streak = 0
             self._document_pin_note_pending = True
             score_current_trace(
@@ -804,7 +820,6 @@ class RagFlow:
             )
         else:
             self.state.pending_document_id = signal.document_id
-            self.state.pending_document_title = signal.title
             self.state.pending_document_streak = streak
             messages.append(
                 SystemMessage(

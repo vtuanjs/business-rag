@@ -7,7 +7,7 @@ section and `agents.flows.rag_flow._handle_document_focus`.
 
 from contextlib import asynccontextmanager
 
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from agents.context import RagContext
 from agents.flows.rag_flow import _DOCUMENT_FOCUS_NOTE, RagFlow
@@ -39,19 +39,16 @@ class ScriptedGateway:
 
 def _flow(
     *,
+    messages=None,
     document_ids=None,
     pending_document_id=None,
-    pending_document_title=None,
     pending_document_streak=0,
     gateway=None,
 ) -> RagFlow:
-    from langchain_core.messages import HumanMessage
-
     state = RagState(
-        messages=[HumanMessage(content="q")],
+        messages=messages or [HumanMessage(content="q")],
         document_ids=document_ids or [],
         pending_document_id=pending_document_id,
-        pending_document_title=pending_document_title,
         pending_document_streak=pending_document_streak,
     )
     return RagFlow(state, RagContext(), gateway=gateway or object())
@@ -166,13 +163,20 @@ class TestHandleDocumentFocus:
         )
 
 
+_ASK_REPLY = AIMessage(
+    content="I'll focus on this Doc One document — let me know if you'd like to add more."
+)
+
+
 class TestConfirmPendingDocumentFocus:
     """`_confirm_pending_document_focus` classifies confirmation via a
     LIGHT-tier LLM call (`modules.document_focus_confirm.
     DocumentFocusConfirmModule`) instead of a keyword match — a user who
     keeps asking about the pinned candidate should count as an implicit
     "yes", which no keyword list can capture. Skipped entirely (no LLM call,
-    no cost) when nothing is pending — every ordinary turn."""
+    no cost) when nothing is pending — every ordinary turn. The classifier
+    is given the assistant's own previous message (the actual ask notice,
+    which named the document) rather than a separately-persisted title."""
 
     async def test_llm_confirmed_pins(self, monkeypatch):
         _stub_settings(monkeypatch)
@@ -180,20 +184,20 @@ class TestConfirmPendingDocumentFocus:
             [DocumentFocusConfirmOutput(reasoning="user agreed", confirmed=True)]
         )
         flow = _flow(
+            messages=[_ASK_REPLY, HumanMessage(content="yes")],
             pending_document_id="doc-1",
-            pending_document_title="Doc One",
             pending_document_streak=1,
             gateway=gateway,
         )
 
-        await flow._confirm_pending_document_focus("yes")
+        await flow._confirm_pending_document_focus("yes", flow.state.messages)
 
         assert flow.state.document_ids == ["doc-1"]
         assert flow.state.pending_document_id is None
-        assert flow.state.pending_document_title is None
         assert flow.state.pending_document_streak == 0
         assert flow._document_pin_note_pending is True
-        # The classifier sees the pending document's title, not just its id.
+        # The classifier sees the assistant's actual previous message, which
+        # is what named the document — not just a bare title/id.
         assert "Doc One" in gateway.calls[0]["messages"][-1].content
 
     async def test_confirming_an_already_pinned_document_does_not_duplicate(self, monkeypatch):
@@ -205,14 +209,14 @@ class TestConfirmPendingDocumentFocus:
             [DocumentFocusConfirmOutput(reasoning="user agreed", confirmed=True)]
         )
         flow = _flow(
+            messages=[_ASK_REPLY, HumanMessage(content="yes")],
             document_ids=["doc-1"],
             pending_document_id="doc-1",
-            pending_document_title="Doc One",
             pending_document_streak=1,
             gateway=gateway,
         )
 
-        await flow._confirm_pending_document_focus("yes")
+        await flow._confirm_pending_document_focus("yes", flow.state.messages)
 
         assert flow.state.document_ids == ["doc-1"]
 
@@ -229,14 +233,15 @@ class TestConfirmPendingDocumentFocus:
                 )
             ]
         )
+        query = "what does it say about pricing tiers?"
         flow = _flow(
+            messages=[_ASK_REPLY, HumanMessage(content=query)],
             pending_document_id="doc-1",
-            pending_document_title="Doc One",
             pending_document_streak=1,
             gateway=gateway,
         )
 
-        await flow._confirm_pending_document_focus("what does it say about pricing tiers?")
+        await flow._confirm_pending_document_focus(query, flow.state.messages)
 
         assert flow.state.document_ids == ["doc-1"]
         assert flow._document_pin_note_pending is True
@@ -246,14 +251,15 @@ class TestConfirmPendingDocumentFocus:
         gateway = ScriptedGateway(
             [DocumentFocusConfirmOutput(reasoning="unrelated question", confirmed=False)]
         )
+        query = "what about doc two instead?"
         flow = _flow(
+            messages=[_ASK_REPLY, HumanMessage(content=query)],
             pending_document_id="doc-1",
-            pending_document_title="Doc One",
             pending_document_streak=1,
             gateway=gateway,
         )
 
-        await flow._confirm_pending_document_focus("what about doc two instead?")
+        await flow._confirm_pending_document_focus(query, flow.state.messages)
 
         assert flow.state.document_ids == []
         assert flow.state.pending_document_id == "doc-1"
@@ -267,13 +273,13 @@ class TestConfirmPendingDocumentFocus:
         _stub_settings(monkeypatch)
         gateway = ScriptedGateway([RuntimeError("boom")])
         flow = _flow(
+            messages=[_ASK_REPLY, HumanMessage(content="yes")],
             pending_document_id="doc-1",
-            pending_document_title="Doc One",
             pending_document_streak=1,
             gateway=gateway,
         )
 
-        await flow._confirm_pending_document_focus("yes")
+        await flow._confirm_pending_document_focus("yes", flow.state.messages)
 
         assert flow.state.document_ids == []
         assert flow.state.pending_document_id == "doc-1"
@@ -287,7 +293,7 @@ class TestConfirmPendingDocumentFocus:
 
         flow = _flow(gateway=_BoomGateway())
 
-        await flow._confirm_pending_document_focus("yes")
+        await flow._confirm_pending_document_focus("yes", flow.state.messages)
 
         assert flow.state.document_ids == []
         assert flow._document_pin_note_pending is False
@@ -301,7 +307,7 @@ class TestConfirmPendingDocumentFocus:
 
         flow = _flow(pending_document_id="doc-1", pending_document_streak=1, gateway=_BoomGateway())
 
-        await flow._confirm_pending_document_focus("yes")
+        await flow._confirm_pending_document_focus("yes", flow.state.messages)
 
         assert flow.state.document_ids == []
         assert flow.state.pending_document_id == "doc-1"

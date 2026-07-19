@@ -316,6 +316,7 @@ async def delete_chat_thread(
 
 
 async def build_chat_state_and_context(
+    chat_graph: CompiledStateGraph,
     body: ChatRequest,
     object_store: ObjectStore,
     user_id: str,
@@ -347,7 +348,33 @@ async def build_chat_state_and_context(
         content=message_content,
         additional_kwargs={REPLAY_KEY: run_id} if run_id else {},
     )
-    state = RagState(messages=[human])
+    # Every non-`messages` field on `RagState` must be seeded here from the
+    # checkpoint explicitly, not left at the class default: LangGraph merges
+    # this whole object into the graph's channels on every turn, and for a
+    # `list`/`int`-typed field (unlike `str | None`) that merge overwrites
+    # the channel with this object's value even when it's just the type's
+    # default — silently wiping `document_ids`/`pending_document_streak`
+    # (and `total_tokens_used`) back to empty/zero every single turn, since a
+    # fresh `RagState(messages=[human])` always carries those defaults. This
+    # bit "stay on document" hard: a pinned document, or a streak building
+    # toward one, reset before the very next turn ever saw it, so the ask
+    # notice fired over and over instead of once. `aget_state` reads the
+    # true persisted values as of the end of the *previous* turn (the same
+    # call `thread_full_event`/`thread_context_usage` already make) — for a
+    # brand-new thread `values` is `{}` and every field below falls back to
+    # `RagState`'s own default, same as before.
+    snapshot = await chat_graph.aget_state({"configurable": {"thread_id": thread_id}})
+    values = snapshot.values or {}
+    state = RagState(
+        messages=[human],
+        chat_summary=values.get("chat_summary"),
+        condensed_message_count=values.get("condensed_message_count") or 0,
+        total_tokens_used=values.get("total_tokens_used") or 0,
+        context_window=values.get("context_window"),
+        document_ids=values.get("document_ids") or [],
+        pending_document_id=values.get("pending_document_id"),
+        pending_document_streak=values.get("pending_document_streak") or 0,
+    )
     context = default_context(state)
     # search_documents's ACL scope for this turn: the caller themselves plus
     # the "every authenticated user" role every document is granted by

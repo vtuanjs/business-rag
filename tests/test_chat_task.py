@@ -18,9 +18,11 @@ from langchain_core.messages import HumanMessage
 from api import chat_task as chat_task_module
 from api import service
 from api.chat_task import ChatTaskInput, chat_turn, run_chat_turn
+from api.schemas import ChatRequest
 from orchestrator import ConcurrencyLimitStrategy, RateLimitDuration
 from orchestrator.settings import get_hatchet_settings
 from settings import RagSettings
+from tests.conftest import FakeObjectStore
 
 
 class _FakeSnapshot:
@@ -417,3 +419,97 @@ class TestThreadContextUsage:
         graph = _FakeGraph({"total_tokens_used": 500})  # no context_window
 
         assert await service.thread_context_usage(graph, "t") is None
+
+
+class _FakeExperimentStore:
+    """Best-effort per `assign_running_experiments`: a store that fails (or,
+    here, just returns no running experiments) never blocks a turn."""
+
+    async def list_running(self):
+        return []
+
+
+class TestBuildChatStateCarriesForwardAccumulatorFields:
+    """`build_chat_state_and_context` must seed every non-`messages` field
+    on the fresh `RagState` from the checkpoint, not leave it at the class
+    default — `chat_graph.astream(state, ...)` merges this whole object
+    into the graph's channels every turn, and for a `list`/`int`-typed field
+    that merge overwrites the channel with this object's value even when
+    it's just the type default. Leaving `document_ids`/`pending_document_streak`
+    at their defaults silently wiped a pinned "stay on document" scope (and
+    a building streak) on the very next turn, no matter what the previous
+    turn had just persisted — the model's own document-focus notice kept
+    re-firing every turn instead of once. See `agents.flows.rag_flow`'s
+    "stay on document" feature and `RagState`."""
+
+    async def _build(self, monkeypatch, graph, **overrides):
+        monkeypatch.setattr(
+            service, "get_settings", lambda: RagSettings(_env_file=None, **overrides)
+        )
+        state, _context, _applied = await service.build_chat_state_and_context(
+            graph,
+            ChatRequest(message="how does QLoRA compare?"),
+            FakeObjectStore(),
+            "1",
+            _FakeExperimentStore(),
+            "t",
+        )
+        return state
+
+    async def test_carries_forward_document_focus_state(self, monkeypatch):
+        graph = _FakeGraph(
+            {
+                "document_ids": ["doc-1"],
+                "pending_document_id": None,
+                "pending_document_streak": 0,
+                "total_tokens_used": 606,
+                "condensed_message_count": 2,
+                "chat_summary": "prior summary",
+                "context_window": 131072,
+            }
+        )
+
+        state = await self._build(monkeypatch, graph)
+
+        assert state.document_ids == ["doc-1"]
+        assert state.pending_document_id is None
+        assert state.pending_document_streak == 0
+        assert state.total_tokens_used == 606
+        assert state.condensed_message_count == 2
+        assert state.chat_summary == "prior summary"
+        assert state.context_window == 131072
+        # The new human turn is still the only message on the *input* —
+        # the checkpointer's own `add_messages` reducer appends it to the
+        # persisted history; this function must not also inject the past
+        # conversation into `messages`.
+        assert len(state.messages) == 1
+
+    async def test_carries_forward_a_pending_but_unconfirmed_candidate(self, monkeypatch):
+        """The exact case that was breaking: a candidate detected but not
+        yet confirmed/streak-pinned must still be pending next turn, not
+        reset to a fresh, never-before-seen candidate."""
+        graph = _FakeGraph(
+            {
+                "document_ids": [],
+                "pending_document_id": "doc-1",
+                "pending_document_streak": 1,
+            }
+        )
+
+        state = await self._build(monkeypatch, graph)
+
+        assert state.pending_document_id == "doc-1"
+        assert state.pending_document_streak == 1
+
+    async def test_fresh_thread_with_no_checkpoint_uses_defaults(self, monkeypatch):
+        graph = _FakeGraph({})
+
+        state = await self._build(monkeypatch, graph)
+
+        assert state.document_ids == []
+        assert state.pending_document_id is None
+        assert state.pending_document_streak == 0
+        assert state.total_tokens_used == 0
+        assert state.condensed_message_count == 0
+        assert state.chat_summary is None
+        assert state.context_window is None

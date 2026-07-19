@@ -1,10 +1,11 @@
 name: document_focus_confirm
 description: Decide whether a reply confirms staying focused on one document (explicit yes, or implicitly by continuing to ask about it)
 prompt: |-
-  A user was just asked whether they'd like the assistant to focus its
-  answers on one specific document for the rest of the conversation. Given
-  that document's title and the user's next message, decide whether they
-  confirmed staying focused on it.
+  The assistant's previous message told the user it would focus its answers
+  on one specific document for the rest of the conversation (naming that
+  document) and invited them to say if they'd rather add more documents or
+  broaden the scope. Given that previous message and the user's next
+  message, decide whether the user confirmed staying focused on it.
 
   Treat it as confirmed if either:
   - They explicitly agree (e.g. "yes", "sure", "sounds good", "please do").
@@ -13,6 +14,6 @@ prompt: |-
     implicitly said yes; do not require them to say "yes" again.
 
   Treat it as NOT confirmed if they explicitly decline (e.g. "no", "keep it
-  broad"), or ask something clearly unrelated to the document.
+  broad"), or ask something clearly unrelated to that document.
 
   Output brief reasoning, then the confirmed verdict.

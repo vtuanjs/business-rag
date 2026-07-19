@@ -18,7 +18,11 @@ DEFAULT_DOCUMENT_FOCUS_CONFIRM_PROMPT = load_prompt("document_focus_confirm").pr
 
 
 class DocumentFocusConfirmInput(BaseModel):
-    document_title: str
+    # The assistant's own prior turn — the message that actually named the
+    # candidate document (per `_ASK_FOCUS_NOTICE_TEMPLATE`) — rather than a
+    # bare title, so the classifier has real context to judge continuity
+    # against instead of just an id-shaped label.
+    previous_answer: str
     message: str
 
 
@@ -27,8 +31,9 @@ class DocumentFocusConfirmOutput(BaseModel):
     # `RouterOutput`/`JudgeModule`), not the other way round.
     reasoning: str
     confirmed: bool = Field(
-        description="Whether the message confirms staying focused on this document — either "
-        "an explicit agreement, or by continuing to ask about the same document/topic."
+        description="Whether the message confirms staying focused on the document the "
+        "assistant's previous message offered to focus on — either an explicit agreement, "
+        "or by continuing to ask about that same document/topic."
     )
 
 
@@ -37,7 +42,7 @@ class DocumentFocusConfirmModule(BaseModule[DocumentFocusConfirmInput, DocumentF
 
     def render_input(self, data: DocumentFocusConfirmInput) -> str:
         return (
-            f"Document previously offered: {data.document_title}\n\n"
+            f"Assistant's previous message:\n{data.previous_answer}\n\n"
             f"User's next message:\n{data.message}"
         )
 
