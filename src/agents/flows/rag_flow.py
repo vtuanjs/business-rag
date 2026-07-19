@@ -106,11 +106,11 @@ _ASK_FOCUS_NOTICE_TEMPLATE = (
     "First, answer the user's question in full using the search results above, with "
     "citations as usual — this notice does not replace that answer. Then, the user's recent "
     "questions appear focused on the document '{title}'. After answering, tell them — as a "
-    "plain statement, not a yes/no question — that you'll focus your answers on this "
-    "document for the rest of the conversation, and that they can just say so if they want "
-    "to add more documents or broaden it back out. For example: \"I'll focus on this "
-    "document — let me know if you'd like to add more.\" Do not phrase it as a question "
-    "asking for permission."
+    "plain statement, not a yes/no question — that you'll decide whether to stay focused on "
+    "this document based on what they say next, and that they can just say so if they want "
+    "to add more documents or broaden it back out. For example: \"I'll stay focused on this "
+    "document based on your next message — let me know if you'd like to add more.\" Do not "
+    "phrase it as a question asking for permission."
 )
 
 # Appended verbatim to the final answer the turn a document is actually
