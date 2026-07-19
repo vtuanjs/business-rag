@@ -4,7 +4,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool as lc_tool
 
-from ai_gateway import GatewayError
+from ai_gateway import GatewayError, was_truncated
 from agents.context import RagContext
 from evals.runner import (
     CaseType,
@@ -51,9 +51,10 @@ def _stub_data_tool(monkeypatch):
 
 
 class _StreamChunk:
-    def __init__(self, text=None, tool_calls=None):
+    def __init__(self, text=None, tool_calls=None, truncated=False):
         self.text = text
         self.tool_calls = tool_calls
+        self.truncated = truncated
 
 
 class ScriptedGateway:
@@ -77,7 +78,10 @@ class ScriptedGateway:
             raise reply
         if reply.content:
             yield _StreamChunk(text=reply.content)
-        yield _StreamChunk(tool_calls=getattr(reply, "tool_calls", None) or [])
+        yield _StreamChunk(
+            tool_calls=getattr(reply, "tool_calls", None) or [],
+            truncated=was_truncated(reply),
+        )
 
 
 def tool_call_message(name="query_data", args=None, call_id="call_1"):

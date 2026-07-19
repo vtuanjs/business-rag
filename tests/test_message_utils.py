@@ -5,7 +5,7 @@ covered indirectly through `test_gateway.py`."""
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel
 
-from ai_gateway.message_utils import format_messages_for_trace, result_text
+from ai_gateway.message_utils import format_messages_for_trace, result_text, was_truncated
 
 
 class _Answer(BaseModel):
@@ -66,3 +66,20 @@ class TestResultText:
 
     def test_empty_reply_is_none(self):
         assert result_text(AIMessage(content="")) is None
+
+
+class TestWasTruncated:
+    def test_openai_length_finish_reason(self):
+        reply = AIMessage(content="partial", response_metadata={"finish_reason": "length"})
+        assert was_truncated(reply) is True
+
+    def test_anthropic_max_tokens_stop_reason(self):
+        reply = AIMessage(content="partial", response_metadata={"stop_reason": "max_tokens"})
+        assert was_truncated(reply) is True
+
+    def test_natural_stop_is_not_truncated(self):
+        reply = AIMessage(content="done", response_metadata={"finish_reason": "stop"})
+        assert was_truncated(reply) is False
+
+    def test_missing_metadata_is_not_truncated(self):
+        assert was_truncated(AIMessage(content="done")) is False

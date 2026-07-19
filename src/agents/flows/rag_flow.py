@@ -31,6 +31,7 @@ from ai_gateway import (
     estimate_tokens,
     get_gateway,
     get_last_call_usage,
+    was_truncated,
 )
 from ai_gateway.guardrails import GUARDRAIL_REGISTRY, GuardrailName, resolve_guardrails
 from pkg.utils import message_content_text, short_hash
@@ -45,6 +46,14 @@ logger = logging.getLogger(__name__)
 # Fixed refusal for guardrail-blocked input — a constant so evals and tests
 # can detect the block deterministically instead of pattern-matching prose.
 GUARDRAIL_REFUSAL = "I can't help with that request."
+
+# Control string (not a persona prompt, cf. GUARDRAIL_REFUSAL) appended as a
+# user turn to resume an answer the model cut off at the token cap — see the
+# `_continue_if_truncated*` helpers, gated by `RagContext.chat_max_continuations`.
+_CONTINUATION_NUDGE = (
+    "Continue your previous answer from exactly where it stopped. Do not repeat "
+    "any text you already wrote, and do not add any preamble or restatement."
+)
 
 # When the router confidently matched a business-data domain, force the
 # round-0 model call to actually call a tool instead of answering directly.
@@ -74,6 +83,14 @@ _TOOL_LOOP_DETECTED_SCORE = "tool_loop_detected"
 
 def _tool_call_signature(call: dict) -> tuple[str, str]:
     return call["name"], json.dumps(call.get("args", {}), sort_keys=True, default=str)
+
+
+def _length_metadata(truncated: bool) -> dict:
+    """`response_metadata` that makes `ai_gateway.was_truncated` read True —
+    stamped on a streamed reply reconstructed from `StreamChunk`s so the
+    continuation loop sees the same signal a buffered `gateway.chat` reply
+    carries natively. Empty when not truncated (nothing to record)."""
+    return {"finish_reason": "length"} if truncated else {}
 
 
 class RagFlow:
@@ -271,6 +288,14 @@ class RagFlow:
                     logger.debug(
                         "tool-loop round %d: final answer, no tool calls requested", round_num
                     )
+                    # Round 0 is a buffered `gateway.chat` (nothing streamed to
+                    # the client yet, so continue buffered); later rounds came
+                    # through `_stream_round`, so continue streaming so the tail
+                    # keeps flowing to the client live.
+                    if round_num == 0:
+                        reply = await self._continue_if_truncated_buffered(messages, reply, config)
+                    else:
+                        reply = await self._continue_if_truncated_streamed(messages, reply, config)
                     final_reply = await self._redact_output_pii(reply)
                     update_current_span(metadata={"outcome": "final_answer"})
                 else:
@@ -330,6 +355,7 @@ class RagFlow:
         )
         emit_status(StatusStage.ANSWERING)
         chunks: list[str] = []
+        truncated = False
         try:
             async for chunk in self.gateway.stream(
                 messages,
@@ -341,11 +367,14 @@ class RagFlow:
                 if chunk.text:
                     chunks.append(chunk.text)
                     emit_token(chunk.text)
+                if chunk.truncated:
+                    truncated = True
         except GatewayError:
             logger.warning("Final post-tool-loop gateway call failed; no model available")
             raise
         self._track_answering_model()
-        final = AIMessage(content="".join(chunks))
+        final = AIMessage(content="".join(chunks), response_metadata=_length_metadata(truncated))
+        final = await self._continue_if_truncated_streamed(messages, final, config)
         update_current_observation(input=query, output=self._content_text(final.content))
         self._finalize_usage(history, [*produced, final])
         return [*produced, final]
@@ -365,6 +394,7 @@ class RagFlow:
         `gateway.chat(tools=...)` result."""
         chunks: list[str] = []
         tool_calls: list[dict] = []
+        truncated = False
         async for chunk in self.gateway.stream(
             messages,
             model_chain=self.context.chat_model_chain,
@@ -379,8 +409,103 @@ class RagFlow:
                 emit_token(chunk.text)
             if chunk.tool_calls is not None:
                 tool_calls = chunk.tool_calls
+            if chunk.truncated:
+                truncated = True
         self._track_answering_model()
-        return AIMessage(content="".join(chunks), tool_calls=tool_calls)
+        # Carry the truncation signal on the reconstructed message the same way
+        # a buffered `gateway.chat` reply would, so `was_truncated` reads it
+        # uniformly — only meaningful when the round produced no tool calls.
+        return AIMessage(
+            content="".join(chunks),
+            tool_calls=tool_calls,
+            response_metadata=_length_metadata(truncated),
+        )
+
+    def _pinned_continuation_chain(self) -> list[str] | None:
+        """The single model that produced the reply we're about to continue
+        (recorded by `_track_answering_model` right after that call) — so a
+        continuation is served by the *same* model, never falling through the
+        chain to a different provider/style mid-answer. `None` (no model
+        recorded) means don't continue; a pinned model that's since gone
+        unavailable raises `GatewayError`, handled by keeping the partial
+        rather than switching."""
+        return [self._last_model_id] if self._last_model_id is not None else None
+
+    def _continuation_messages(self, messages: list, text: str) -> list:
+        """Conversation for the next continuation call: the original prompt,
+        the answer-so-far as an assistant turn, and the resume nudge."""
+        return [*messages, AIMessage(content=text), HumanMessage(content=_CONTINUATION_NUDGE)]
+
+    async def _continue_if_truncated_buffered(
+        self, messages: list, reply: AIMessage, config: dict | None
+    ) -> AIMessage:
+        """Grow a buffered (non-streamed, round-0) final answer that stopped at
+        the token cap, re-prompting the same model up to
+        `chat_max_continuations` times. Nothing was streamed to the client on
+        this path, so the concatenated text just rides the `done` event."""
+        budget = self.context.chat_max_continuations
+        if budget <= 0 or not was_truncated(reply):
+            return reply
+        pinned = self._pinned_continuation_chain()
+        if pinned is None:
+            return reply
+        text = self._content_text(reply.content)
+        for _ in range(budget):
+            try:
+                part = await self.gateway.chat(
+                    self._continuation_messages(messages, text),
+                    model_chain=pinned,
+                    temperature=self.context.chat_temperature,
+                    max_tokens=self.context.chat_max_tokens,
+                    config=config,
+                )
+            except GatewayError:
+                logger.warning("Continuation model %s unavailable; keeping partial answer", pinned)
+                break
+            self._track_answering_model()
+            text += self._content_text(getattr(part, "content", ""))
+            if not was_truncated(part):
+                break
+        return reply.model_copy(update={"content": text, "response_metadata": {}})
+
+    async def _continue_if_truncated_streamed(
+        self, messages: list, reply: AIMessage, config: dict | None
+    ) -> AIMessage:
+        """Grow a streamed final answer that stopped at the token cap, keeping
+        the tail flowing live via `emit_token` so the client sees one
+        continuous stream. Same same-model pinning and budget as the buffered
+        variant."""
+        budget = self.context.chat_max_continuations
+        if budget <= 0 or not was_truncated(reply):
+            return reply
+        pinned = self._pinned_continuation_chain()
+        if pinned is None:
+            return reply
+        text = self._content_text(reply.content)
+        for _ in range(budget):
+            chunks: list[str] = []
+            truncated = False
+            try:
+                async for chunk in self.gateway.stream(
+                    self._continuation_messages(messages, text),
+                    model_chain=pinned,
+                    temperature=self.context.chat_temperature,
+                    max_tokens=self.context.chat_max_tokens,
+                    config=config,
+                ):
+                    if chunk.text:
+                        chunks.append(chunk.text)
+                        emit_token(chunk.text)
+                    if chunk.truncated:
+                        truncated = True
+            except GatewayError:
+                logger.warning("Continuation model %s unavailable; keeping partial answer", pinned)
+                break
+            self._track_answering_model()
+            text += "".join(chunks)
+            if not truncated:
+                break
+        return reply.model_copy(update={"content": text, "response_metadata": {}})
 
     async def _resolve_chat_tools(self, history: list) -> ToolSelection:
         """Pick this turn's tools via 2-layer routing over the latest user

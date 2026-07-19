@@ -51,6 +51,7 @@ from ai_gateway.message_utils import (
     prompt_chars,
     result_text,
     usage_from_result,
+    was_truncated,
     wrap_tool_outputs,
 )
 from ai_gateway.model_selection import candidate_models, clamp_max_tokens, resolve_chain_name
@@ -80,18 +81,21 @@ class StreamChunk:
     """One item from `AIGateway.stream()`.
 
     `text` carries a content delta as it arrives (mirrors the plain-`str`
-    shape `stream()` used to yield directly). When `tools` is passed to
-    `stream()`, one extra `StreamChunk` is yielded after the underlying
-    provider stream completes, with `text=None` and `tool_calls` set to
-    whatever the accumulated chunks resolved to (`[]` if the model answered
-    in plain text without calling one) — the only way a caller can learn
-    about tool calls, since a streamed provider response only exposes them
-    once every `tool_call_chunks` delta has been merged. Without `tools`,
-    `stream()` never yields a `tool_calls` marker at all.
+    shape `stream()` used to yield directly). After the underlying provider
+    stream completes, `stream()` yields exactly one trailing marker chunk
+    (`text=None`) carrying the end-of-stream facts a caller can't see from
+    the deltas alone: `truncated` (did the provider stop because it hit the
+    output-token cap — the signal `RagFlow`'s continuation loop reads) and,
+    *only when `tools` was passed*, `tool_calls` set to whatever the
+    accumulated `tool_call_chunks` resolved to (`[]` if the model answered in
+    plain text without calling one). Without `tools`, `tool_calls` stays
+    `None` on that marker — a streamed response only exposes tool calls once
+    every delta has merged, so the marker is the only place they can surface.
     """
 
     text: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -483,8 +487,14 @@ class AIGateway:
                 )
             )
             self._tracer.on_call_end(succeeded=True, attempts=len(attempts) + 1)
-            if tools:
-                yield StreamChunk(tool_calls=accumulated.tool_calls if accumulated else [])
+            # One trailing marker with the end-of-stream facts the deltas
+            # can't carry: whether the provider truncated at the output cap
+            # (always), and the resolved tool calls (only when `tools` was
+            # passed — `None` otherwise, preserving the pre-tools contract).
+            yield StreamChunk(
+                tool_calls=(accumulated.tool_calls if accumulated else []) if tools else None,
+                truncated=was_truncated(accumulated) if accumulated else False,
+            )
             return
 
         self._tracer.on_call_end(succeeded=False, attempts=len(attempts))

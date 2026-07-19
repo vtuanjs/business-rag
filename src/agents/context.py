@@ -90,6 +90,16 @@ class RagContext(BaseModel):
     chat_max_tokens: int | None = 4096
     memory_max_tokens: int | None = 1024
 
+    # When a chat answer stops because it hit `chat_max_tokens` (not because
+    # it was finished), auto-continue it up to this many extra model calls,
+    # re-prompting the *same* model that produced the truncated part so the
+    # continuation doesn't switch provider/style mid-answer. 0 (the default)
+    # is off — truncation just ends the answer, cheap and predictable. Raise
+    # it only when occasional genuinely-long answers must complete verbatim;
+    # each continuation re-sends the prompt + prior output as input tokens,
+    # so it is not free. See `RagFlow._continue_if_truncated*`.
+    chat_max_continuations: int = 0
+
     chat_system_prompt: str = _prompt_field(
         DEFAULT_CHAT_PROMPT, "Business-knowledge RAG chat persona"
     )

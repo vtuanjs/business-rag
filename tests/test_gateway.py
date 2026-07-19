@@ -50,11 +50,13 @@ class FakeClient:
         stream_tool_call_chunks: list[dict] | None = None,
         schema_reply: BaseModel | None = None,
         returns_none: bool = False,
+        response_metadata: dict | None = None,
     ):
         self.reply = reply
         self.failures = failures
         self.exc = exc or RateLimitError("429")
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
         self.stream_chunks = stream_chunks
         self.stream_tool_call_chunks = stream_tool_call_chunks
         self.schema_reply = schema_reply
@@ -85,17 +87,35 @@ class FakeClient:
                 "parsed": parsed,
                 "parsing_error": None,
             }
-        return AIMessage(content=self.reply, usage_metadata=self.usage_metadata)
+        return AIMessage(
+            content=self.reply,
+            usage_metadata=self.usage_metadata,
+            response_metadata=self.response_metadata or {},
+        )
 
     async def astream(self, messages, **kwargs):
         self.calls += 1
         self.last_messages = messages
         if self.calls <= self.failures:
             raise self.exc
-        for chunk in self.stream_chunks or [self.reply]:
-            yield AIMessageChunk(content=chunk)
-        for tool_call_chunk in self.stream_tool_call_chunks or []:
-            yield AIMessageChunk(content="", tool_call_chunks=[tool_call_chunk])
+        # The provider's `response_metadata` (finish_reason/stop_reason) lands
+        # on the final chunk; AIMessageChunk.__add__ merges it into the
+        # accumulated message the gateway inspects for truncation.
+        text_chunks = self.stream_chunks or [self.reply]
+        for i, chunk in enumerate(text_chunks):
+            last_text = i == len(text_chunks) - 1
+            attach = last_text and not self.stream_tool_call_chunks
+            yield AIMessageChunk(
+                content=chunk,
+                response_metadata=(self.response_metadata or {}) if attach else {},
+            )
+        for i, tool_call_chunk in enumerate(self.stream_tool_call_chunks or []):
+            last = i == len(self.stream_tool_call_chunks) - 1
+            yield AIMessageChunk(
+                content="",
+                tool_call_chunks=[tool_call_chunk],
+                response_metadata=(self.response_metadata or {}) if last else {},
+            )
 
     def with_structured_output(self, schema, **kwargs):
         self.structured_output_method = kwargs.get("method")
@@ -1003,7 +1023,8 @@ async def test_anthropic_stream_marks_system_prompt_cacheable():
 
     chunks = [c async for c in gateway.stream(messages, model_chain=["anthropic:claude-haiku-4-5"])]
 
-    assert [c.text for c in chunks] == ["hi"]
+    # A trailing marker chunk (text=None) always follows the text deltas now.
+    assert [c.text for c in chunks if c.text] == ["hi"]
     assert client.last_messages[0].content == [
         {"type": "text", "text": "you are a tutor", "cache_control": {"type": "ephemeral"}}
     ]
@@ -1088,6 +1109,25 @@ async def test_stream_without_tools_never_yields_tool_calls_marker():
     chunks = [c async for c in gateway.stream("hi", model_chain=["openai:gpt-4o-mini"])]
 
     assert all(c.tool_calls is None for c in chunks)
+
+
+async def test_stream_trailing_marker_reports_truncation():
+    client = FakeClient(stream_chunks=["partial"], response_metadata={"finish_reason": "length"})
+    gateway = make_gateway({"openai:gpt-4o-mini": client})
+
+    chunks = [c async for c in gateway.stream("hi", model_chain=["openai:gpt-4o-mini"])]
+
+    assert chunks[-1].text is None
+    assert chunks[-1].truncated is True
+
+
+async def test_stream_trailing_marker_not_truncated_on_natural_stop():
+    client = FakeClient(stream_chunks=["done"], response_metadata={"finish_reason": "stop"})
+    gateway = make_gateway({"openai:gpt-4o-mini": client})
+
+    chunks = [c async for c in gateway.stream("hi", model_chain=["openai:gpt-4o-mini"])]
+
+    assert chunks[-1].truncated is False
 
 
 async def test_stream_tool_choice_is_forwarded_to_bind_tools():

@@ -13,6 +13,19 @@ from pkg.utils import wrap_untrusted_data
 logger = logging.getLogger(__name__)
 
 
+def was_truncated(message: BaseMessage) -> bool:
+    """True if the provider stopped this completion because it hit the
+    output-token cap, rather than finishing the answer. Normalizes the
+    per-provider signal so callers (the continuation loop in `RagFlow`) don't
+    special-case each one: OpenAI-wire reports `finish_reason == "length"`,
+    Anthropic reports `stop_reason == "max_tokens"`, both under
+    `response_metadata`. A message with no metadata (or an unknown reason)
+    reads as *not* truncated — continuation only ever fires on a positive
+    signal, never speculatively."""
+    metadata = getattr(message, "response_metadata", None) or {}
+    return metadata.get("finish_reason") == "length" or metadata.get("stop_reason") == "max_tokens"
+
+
 def messages_have_image(messages: Sequence[BaseMessage] | str) -> bool:
     """True if any message's content is a multimodal block list containing
     an image part — the same implicit-trigger style as `tools=` already
