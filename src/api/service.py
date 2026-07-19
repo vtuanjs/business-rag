@@ -17,7 +17,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.graph.state import CompiledStateGraph
 
 from agents.checkpointer import RETRIABLE_CHECKPOINT_ERRORS
-from agents.context import RagContext
+from agents.context import RagContext, attach_image_stub
 from agents.graph import default_context
 from agents.state import RagState
 from ai_gateway import GatewayError, image_content_block
@@ -225,8 +225,10 @@ async def build_chat_state_and_context(
         # never the base64 bytes, which would bloat the checkpointer table
         # linearly with every image ever sent in this thread. The actual
         # image is hydrated below and passed via `context` (never
-        # checkpointed) so RagFlow can attach it for this call only.
-        message_content = f"{body.message}\n\n![attached image]({body.image_path})"
+        # checkpointed) so RagFlow can attach it for this call only; RagFlow
+        # strips this stub back out of the model-facing text (see
+        # `agents.context.strip_attached_image_stub`).
+        message_content = attach_image_stub(body.message, body.image_path)
     state = RagState(messages=[HumanMessage(content=message_content)])
     context = default_context(state)
     # search_documents's ACL scope for this turn: the caller themselves plus

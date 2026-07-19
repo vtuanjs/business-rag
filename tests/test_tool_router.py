@@ -393,6 +393,31 @@ class TestFlowIntegration:
             for m in gw.calls[1]["messages"]
         )
 
+    async def test_attached_image_stub_stripped_from_model_facing_history(
+        self, known_settings, monkeypatch
+    ):
+        # A prior turn's persisted `![attached image](...)` stub (added by
+        # `api.service.build_chat_state_and_context` via
+        # `agents.context.attach_image_stub`) must never reach the model as
+        # visible text in a later turn — it's not a `search_documents`
+        # citation, and echoing it back confused models into treating it as
+        # a bogus source (see agents/context.py's `strip_attached_image_stub`).
+        _stub_layers(monkeypatch, domain_candidates=[], tool_names=[])
+        gw = ScriptedGateway([AIMessage(content="You're welcome!")])
+        state = RagState(
+            messages=[
+                HumanMessage(content="what is this?\n\n![attached image](/files/abc123)"),
+                AIMessage(content="It looks like a screenshot."),
+                HumanMessage(content="thanks"),
+            ]
+        )
+        await RagFlow(state, RagContext(), gateway=gw).chat_reply()
+
+        sent_texts = [m.content for m in gw.calls[0]["messages"] if isinstance(m, HumanMessage)]
+        assert sent_texts == ["what is this?", "thanks"]
+        # Persisted state is untouched — the stub survives for history/thumbnail rendering.
+        assert state.messages[0].content == "what is this?\n\n![attached image](/files/abc123)"
+
     async def test_chat_injects_notice_when_no_domain_found(self, known_settings, monkeypatch):
         _stub_layers(monkeypatch, domain_candidates=[], tool_names=[])
         gw = ScriptedGateway([AIMessage(content="I can't help with that specifically, but...")])

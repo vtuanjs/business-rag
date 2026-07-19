@@ -78,7 +78,11 @@ class _SearchQuery(BaseModel):
             "self-contained: resolve any pronoun or reference back to the conversation "
             "(e.g. rewrite 'what about last year?' following a question about 2024 revenue "
             "into 'revenue in 2023'), since this query is embedded and searched on its own, "
-            "with no other conversation context attached."
+            "with no other conversation context attached. A bare confirmation reply ('có', "
+            "'yes', 'sure') to something you just offered must be rewritten into the topic "
+            "you offered, not the confirmation word itself (e.g. after offering more detail "
+            "on 'quantization trade-offs in LoRA/QLoRA', a 'có' reply becomes the query "
+            "'quantization trade-offs in LoRA/QLoRA', never 'có')."
         )
     )
 

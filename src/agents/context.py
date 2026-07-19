@@ -6,12 +6,34 @@ themselves. Prompt fields carry `langgraph_type: "prompt"` metadata so
 LangGraph Studio/Platform renders them as editable prompt fields.
 """
 
+import re
+
 from pydantic import BaseModel, Field
 
 from modules.summary import DEFAULT_SUMMARY_PROMPT
 from prompts.loader import load_prompt
 
 DEFAULT_CHAT_PROMPT = load_prompt("chat").prompt
+
+_ATTACHED_IMAGE_STUB = re.compile(r"\n\n!\[attached image\]\([^)]*\)$")
+
+
+def attach_image_stub(message: str, image_path: str) -> str:
+    """The text persisted for a turn with an attached image: the message
+    plus a plain markdown image reference, so `GET /chat/threads/{id}` can
+    render a thumbnail on reload. `strip_attached_image_stub` removes this
+    again before the text reaches the model — the model gets the real
+    image via `chat_image_block` for the turn it was attached on, and a raw
+    path lingering in this (or an earlier) turn's history text is not a
+    `search_documents` citation, which is what tripped models into echoing
+    it as a spurious source."""
+    return f"{message}\n\n![attached image]({image_path})"
+
+
+def strip_attached_image_stub(text: str) -> str:
+    """Reverse of `attach_image_stub` — applied when building the
+    model-facing message list, never on persisted/checkpointed state."""
+    return _ATTACHED_IMAGE_STUB.sub("", text)
 
 
 def _prompt_field(default: str, description: str) -> str:

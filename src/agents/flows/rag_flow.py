@@ -13,7 +13,7 @@ from langchain_core.messages import (
 )
 from langchain_core.tools import BaseTool
 
-from agents.context import RagContext
+from agents.context import RagContext, strip_attached_image_stub
 from agents.memory import condense_history
 from observability.otel import (
     observe,
@@ -147,6 +147,7 @@ class RagFlow:
         if summary:
             messages.append(SystemMessage(content=f"Conversation so far (summary):\n{summary}"))
         messages.extend(recent)
+        self._strip_attachment_stubs(messages)
         self._attach_image_for_this_call(messages)
         produced: list[BaseMessage] = []
         # Maps a tool call's (name, args) signature to the content it already
@@ -331,6 +332,22 @@ class RagFlow:
             if isinstance(message, HumanMessage):
                 return cls._content_text(message.content)
         return ""
+
+    def _strip_attachment_stubs(self, messages: list) -> None:
+        """Strip `agents.context.attach_image_stub`'s `![attached image](...)`
+        text out of every `HumanMessage` before this turn's model call —
+        for this gateway call only (mirrors `_attach_image_for_this_call`'s
+        replace-don't-mutate approach, so `self.state.messages` is
+        untouched). That stub exists purely so `GET /chat/threads/{id}` can
+        render a thumbnail on reload; the model never needs the raw path —
+        the current turn's image reaches it via `chat_image_block` instead
+        — and a stray path sitting in the text confused models into echoing
+        it back as a bogus `search_documents` citation."""
+        for i, message in enumerate(messages):
+            if isinstance(message, HumanMessage) and isinstance(message.content, str):
+                stripped = strip_attached_image_stub(message.content)
+                if stripped != message.content:
+                    messages[i] = HumanMessage(content=stripped)
 
     def _attach_image_for_this_call(self, messages: list) -> None:
         """Swap the newest human turn's content for a multimodal list
