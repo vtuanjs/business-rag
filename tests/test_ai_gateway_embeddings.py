@@ -8,7 +8,6 @@ import pytest
 from ai_gateway import embeddings as embeddings_module
 from ai_gateway.embeddings import build_embeddings_model, embed_text, prewarm_embeddings
 from ai_gateway.providers import Provider
-from ai_gateway.settings import Settings
 
 
 class FakeEmbeddingsClient:
@@ -31,9 +30,17 @@ class FakeEmbeddingsClient:
 
 class TestBuildEmbeddingsModel:
     def test_unsupported_provider_raises(self):
-        settings = Settings(_env_file=None)
         with pytest.raises(ValueError, match="Unsupported embedding provider"):
-            build_embeddings_model(settings, "openai:text-embedding-3-small")
+            build_embeddings_model("openai:text-embedding-3-small")
+
+    def test_served_backend_is_rejected(self):
+        # `ollama:` used to be a supported embedding backend. It was removed
+        # because its quantized vectors don't share a space with the in-process
+        # fp32 ones, so switching backends silently invalidated the indexed
+        # corpus with nothing raising. Rejecting the id is what keeps that
+        # failure mode unreachable rather than merely undocumented.
+        with pytest.raises(ValueError, match="Unsupported embedding provider"):
+            build_embeddings_model("ollama:bge-m3")
 
     def test_huggingface_embed_provider_builds_a_client(self, monkeypatch):
         # HuggingFaceEmbeddings downloads/loads model weights on construction
@@ -56,8 +63,7 @@ class TestBuildEmbeddingsModel:
         fake_module.HuggingFaceEmbeddings = FakeHFEmbeddings
         monkeypatch.setitem(sys.modules, "langchain_huggingface", fake_module)
 
-        settings = Settings(_env_file=None)
-        build_embeddings_model(settings, "huggingface_embed:sentence-transformers/all-MiniLM-L6-v2")
+        build_embeddings_model("huggingface_embed:sentence-transformers/all-MiniLM-L6-v2")
         assert built["model_name"] == "sentence-transformers/all-MiniLM-L6-v2"
         assert built["model_kwargs"] == {}
 
@@ -80,8 +86,7 @@ class TestBuildEmbeddingsModel:
         fake_module.HuggingFaceEmbeddings = FakeHFEmbeddings
         monkeypatch.setitem(sys.modules, "langchain_huggingface", fake_module)
 
-        settings = Settings(_env_file=None)
-        build_embeddings_model(settings, "huggingface_embed:nomic-ai/nomic-embed-text-v1.5")
+        build_embeddings_model("huggingface_embed:nomic-ai/nomic-embed-text-v1.5")
         assert built["model_name"] == "nomic-ai/nomic-embed-text-v1.5"
         assert built["model_kwargs"] == {"trust_remote_code": True}
 
@@ -106,10 +111,9 @@ class TestBuildEmbeddingsModel:
         fake_module.HuggingFaceEmbeddings = FakeHFEmbeddings
         monkeypatch.setitem(sys.modules, "langchain_huggingface", fake_module)
 
-        settings = Settings(_env_file=None)
         model_id = "huggingface_embed:sentence-transformers/all-MiniLM-L6-v2"
-        first = build_embeddings_model(settings, model_id)
-        second = build_embeddings_model(settings, model_id)
+        first = build_embeddings_model(model_id)
+        second = build_embeddings_model(model_id)
         assert first is second
         assert construct_count == 1
 
@@ -117,31 +121,42 @@ class TestBuildEmbeddingsModel:
 async def test_embed_text_returns_vector_on_success(monkeypatch):
     fake = FakeEmbeddingsClient(vector=[1.0, 2.0, 3.0])
     monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
-    result = await embed_text("hello", model_chain=["huggingface_embed:all-MiniLM-L6-v2"])
+    result = await embed_text("hello", model="huggingface_embed:all-MiniLM-L6-v2")
     assert result == [1.0, 2.0, 3.0]
     assert fake.calls == 1
 
 
-async def test_embed_text_returns_none_when_every_model_fails(monkeypatch):
+async def test_embed_text_returns_none_when_the_model_fails(monkeypatch):
     fake = FakeEmbeddingsClient(exc=RuntimeError("boom"))
     monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
-    result = await embed_text("hello", model_chain=["huggingface_embed:all-MiniLM-L6-v2"])
+    result = await embed_text("hello", model="huggingface_embed:all-MiniLM-L6-v2")
     assert result is None
 
 
-async def test_embed_text_falls_through_the_chain(monkeypatch):
-    good = FakeEmbeddingsClient(vector=[9.0])
-    bad = FakeEmbeddingsClient(exc=RuntimeError("boom"))
-    clients = {"huggingface_embed:bad-model": bad, "huggingface_embed:all-MiniLM-L6-v2": good}
-    monkeypatch.setattr(
-        embeddings_module, "build_embeddings_model", lambda settings, model_id: clients[model_id]
-    )
-    result = await embed_text(
-        "hello", model_chain=["huggingface_embed:bad-model", "huggingface_embed:all-MiniLM-L6-v2"]
-    )
-    assert result == [9.0]
-    assert bad.calls == 1
-    assert good.calls == 1
+async def test_a_failed_model_is_not_retried_against_another(monkeypatch):
+    # There is deliberately no fallback chain: an embedding is only ever
+    # compared against vectors a previous run stored, so a second model would
+    # score the query against an index it didn't build — silently, since a
+    # mismatched space still returns ranked results. One attempt, then None.
+    built = []
+
+    def _build(model_id):
+        built.append(model_id)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(embeddings_module, "build_embeddings_model", _build)
+    assert await embed_text("hello", model="huggingface_embed:bad-model") is None
+    assert built == ["huggingface_embed:bad-model"]
+
+
+async def test_embed_text_returns_none_when_embeddings_are_disabled(monkeypatch):
+    # An empty EMBEDDING_MODEL disables embeddings outright — tool routing then
+    # degrades to search_documents-only rather than erroring per call.
+    def _never_called(model_id):
+        pytest.fail("no model must be built when embeddings are disabled")
+
+    monkeypatch.setattr(embeddings_module, "build_embeddings_model", _never_called)
+    assert await embed_text("hello", model="") is None
 
 
 async def test_prewarm_builds_the_model_and_reports_available(monkeypatch):
@@ -150,7 +165,7 @@ async def test_prewarm_builds_the_model_and_reports_available(monkeypatch):
     # when an embedding is available.
     fake = FakeEmbeddingsClient(vector=[1.0])
     monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
-    ok = await prewarm_embeddings(model_chain=["huggingface_embed:all-MiniLM-L6-v2"])
+    ok = await prewarm_embeddings(model="huggingface_embed:all-MiniLM-L6-v2")
     assert ok is True
     assert fake.calls == 1
 
@@ -160,7 +175,7 @@ async def test_prewarm_reports_unavailable_without_raising(monkeypatch):
     # degrade to False, never raise — startup must not break on it.
     fake = FakeEmbeddingsClient(exc=RuntimeError("no huggingface extra"))
     monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
-    ok = await prewarm_embeddings(model_chain=["huggingface_embed:all-MiniLM-L6-v2"])
+    ok = await prewarm_embeddings(model="huggingface_embed:all-MiniLM-L6-v2")
     assert ok is False
 
 
@@ -169,7 +184,7 @@ async def test_embed_text_prefixes_nomic_document_text(monkeypatch):
     monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
     await embed_text(
         "chunk body",
-        model_chain=["huggingface_embed:nomic-ai/nomic-embed-text-v1.5"],
+        model="huggingface_embed:nomic-ai/nomic-embed-text-v1.5",
         is_query=False,
     )
     assert fake.texts == ["search_document: chunk body"]
@@ -179,7 +194,7 @@ async def test_embed_text_prefixes_nomic_query_text(monkeypatch):
     fake = FakeEmbeddingsClient(vector=[1.0])
     monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
     await embed_text(
-        "what is x", model_chain=["huggingface_embed:nomic-ai/nomic-embed-text-v1.5"], is_query=True
+        "what is x", model="huggingface_embed:nomic-ai/nomic-embed-text-v1.5", is_query=True
     )
     assert fake.texts == ["search_query: what is x"]
 
@@ -187,15 +202,15 @@ async def test_embed_text_prefixes_nomic_query_text(monkeypatch):
 async def test_embed_text_does_not_prefix_non_nomic_models(monkeypatch):
     fake = FakeEmbeddingsClient(vector=[1.0])
     monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: fake)
-    await embed_text("chunk body", model_chain=["huggingface_embed:BAAI/bge-m3"], is_query=False)
+    await embed_text("chunk body", model="huggingface_embed:BAAI/bge-m3", is_query=False)
     assert fake.texts == ["chunk body"]
 
 
-async def test_embed_text_uses_settings_default_chain_when_none_passed(monkeypatch):
+async def test_embed_text_uses_settings_default_model_when_none_passed(monkeypatch):
     fake = FakeEmbeddingsClient(vector=[5.0])
     seen_model_ids = []
 
-    def _build(settings, model_id):
+    def _build(model_id):
         seen_model_ids.append(model_id)
         return fake
 
@@ -237,7 +252,7 @@ class TestConcurrencySafety:
         monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda *a, **k: client)
 
         results = await asyncio.gather(
-            *(embed_text(f"query {'x' * i}", model_chain=["huggingface_embed:m"]) for i in range(8))
+            *(embed_text(f"query {'x' * i}", model="huggingface_embed:m") for i in range(8))
         )
 
         assert overlapping is False  # never two threads inside the model at once
@@ -250,86 +265,13 @@ class TestConcurrencySafety:
             "huggingface_embed:a": FakeEmbeddingsClient(vector=[1.0]),
             "huggingface_embed:b": FakeEmbeddingsClient(vector=[2.0]),
         }
-        monkeypatch.setattr(
-            embeddings_module, "build_embeddings_model", lambda settings, mid: clients[mid]
-        )
+        monkeypatch.setattr(embeddings_module, "build_embeddings_model", lambda mid: clients[mid])
 
-        a = await embed_text("x", model_chain=["huggingface_embed:a"])
-        b = await embed_text("y", model_chain=["huggingface_embed:b"])
+        a = await embed_text("x", model="huggingface_embed:a")
+        b = await embed_text("y", model="huggingface_embed:b")
 
         assert (a, b) == ([1.0], [2.0])
         assert (
             embeddings_module._MODEL_LOCKS["huggingface_embed:a"]
             is not (embeddings_module._MODEL_LOCKS["huggingface_embed:b"])
         )
-
-
-class TestOllamaProvider:
-    """An `ollama:` id embeds against an Ollama server (`OllamaEmbeddings`)
-    instead of loading sentence-transformers in-process — the RAG embedding
-    offload path. Uses the async client and skips the in-process lock; the
-    nomic prefix still applies across packagings."""
-
-    def test_builds_ollama_embeddings_with_base_url(self, monkeypatch):
-        import sys
-        import types
-
-        embeddings_module._MODEL_CACHE.clear()
-        built = {}
-
-        class FakeOllamaEmbeddings:
-            def __init__(self, model, base_url, validate_model_on_init):
-                built.update(model=model, base_url=base_url, validate=validate_model_on_init)
-
-        fake_module = types.ModuleType("langchain_ollama")
-        fake_module.OllamaEmbeddings = FakeOllamaEmbeddings
-        monkeypatch.setitem(sys.modules, "langchain_ollama", fake_module)
-
-        settings = Settings(_env_file=None, ollama_embed_base_url="http://ollama:11434")
-        build_embeddings_model(settings, "ollama:nomic-embed-text")
-        assert built == {
-            "model": "nomic-embed-text",
-            "base_url": "http://ollama:11434",
-            "validate": False,
-        }
-
-    def test_is_nomic_across_packagings(self):
-        assert embeddings_module._is_nomic("nomic-ai/nomic-embed-text-v1.5")
-        assert embeddings_module._is_nomic("nomic-embed-text")
-        assert embeddings_module._is_nomic("nomic-embed-text:v1.5")
-        assert not embeddings_module._is_nomic("BAAI/bge-m3")
-
-    async def test_uses_async_client_and_applies_query_prefix(self, monkeypatch):
-        calls = []
-
-        class FakeOllamaClient:
-            async def aembed_query(self, text):
-                calls.append(text)
-                return [0.5, 0.6]
-
-            def embed_query(self, text):  # the locked in-process path must not run
-                pytest.fail("ollama path must use the async client, not the locked sync path")
-
-        monkeypatch.setattr(
-            embeddings_module, "build_embeddings_model", lambda *a, **k: FakeOllamaClient()
-        )
-        result = await embed_text(
-            "what is x", model_chain=["ollama:nomic-embed-text"], is_query=True
-        )
-        assert result == [0.5, 0.6]
-        # nomic prefix applied even though the id is the Ollama tag, not the HF id
-        assert calls == ["search_query: what is x"]
-
-    async def test_applies_document_prefix_on_ingest(self, monkeypatch):
-        calls = []
-
-        class FakeOllamaClient:
-            async def aembed_query(self, text):
-                calls.append(text)
-                return [0.1]
-
-        monkeypatch.setattr(
-            embeddings_module, "build_embeddings_model", lambda *a, **k: FakeOllamaClient()
-        )
-        await embed_text("chunk body", model_chain=["ollama:nomic-embed-text:v1.5"], is_query=False)
-        assert calls == ["search_document: chunk body"]

@@ -222,23 +222,27 @@ class RagSettings(BaseSettings):
         spurious drop migrations."""
         return _psycopg_dsn_from(get_storage_settings().database_url)
 
-    # Dedicated embedding model chain for RAG document/figure chunks —
-    # distinct from ai_gateway.embeddings' default chain (used by the tool/
-    # example/criteria catalogs, 384-dim) since chunk embeddings use a larger
-    # model at a different (1024) dimension (see
+    # Dedicated embedding model for RAG document/figure chunks — distinct from
+    # ai_gateway.embeddings' default chain (used by the tool/example/criteria
+    # catalogs, 384-dim) since chunk embeddings use a larger model at a
+    # different (1024) dimension (see
     # storages.postgres.models.RAG_EMBEDDING_DIM). bge-m3 is multilingual
     # (100+ languages incl. Vietnamese/Japanese/Chinese) — the reason it's the
     # default over an English-centric model like nomic-embed-text — and
-    # symmetric, so no query/document task prefix is applied (unlike nomic; see
-    # ai_gateway.embeddings._is_nomic). It pairs with the bge-reranker-v2-m3
-    # reranker, keeping retrieval and reranking linguistically consistent.
-    # Configurable via env: RAG_EMBEDDING_MODEL_CHAIN — e.g.
-    # '["ollama:bge-m3"]' to serve it from Ollama instead of in-process. Keep
-    # the chain single-backend: quantized (Ollama) and fp32 (in-process) vectors
-    # differ, so mixing them corrupts the embedding space.
-    rag_embedding_model_chain: list[str] = Field(
-        default_factory=lambda: ["huggingface_embed:BAAI/bge-m3"]
-    )
+    # symmetric, so no query/document task prefix is applied (unlike nomic).
+    # It pairs with the bge-reranker-v2-m3 reranker, keeping retrieval and
+    # reranking linguistically consistent.
+    #
+    # A single model, NOT a chain: every model has its own vector space (and
+    # often its own dimension), so falling through to a second one would score
+    # queries against a corpus indexed by the first — silently, since a
+    # mismatched space still returns ranked results. The corpus is embedded
+    # once at ingest and can't follow a per-call fallback, so there is nothing
+    # a second entry could correctly do. Changing this value means re-ingesting
+    # the corpus; changing it to a different *dimension* additionally means
+    # updating RAG_EMBEDDING_DIM + the pgvector migrations in lockstep and
+    # rebuilding the DB. Configurable via env: RAG_EMBEDDING_MODEL.
+    rag_embedding_model: str = "huggingface_embed:BAAI/bge-m3"
 
     # Cross-encoder reranker model used by retrieval.rerank after RRF fusion.
     # Configurable via env: RERANKER_MODEL.

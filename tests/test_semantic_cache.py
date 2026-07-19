@@ -55,7 +55,7 @@ class FakeBackend:
 
 
 def _patch_embed(monkeypatch, vector):
-    async def _embed(text, model_chain=None):
+    async def _embed(text, model=None):
         return vector
 
     monkeypatch.setattr(cache_module, "embed_text", _embed)

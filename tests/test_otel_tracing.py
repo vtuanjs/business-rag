@@ -413,7 +413,7 @@ class TestEmbeddingFailureIsReported:
     ):
         from ai_gateway import embeddings as embeddings_module
 
-        def _boom(settings, model_id):
+        def _boom(model_id):
             raise RuntimeError("tensor a (75) must match tensor b (14)")
 
         monkeypatch.setattr(embeddings_module, "build_embeddings_model", _boom)
@@ -424,7 +424,7 @@ class TestEmbeddingFailureIsReported:
         before = asyncio.all_tasks()
         try:
             result = await embeddings_module.embed_text(
-                "q", model_chain=["huggingface_embed:nomic-ai/nomic-embed-text-v1.5"]
+                "q", model="huggingface_embed:nomic-ai/nomic-embed-text-v1.5"
             )
             await _drain_background_writes(before)
         finally:
@@ -459,7 +459,7 @@ class TestEmbeddingFailureIsReported:
         token = otel.set_current_session(session_row.id)
         before = asyncio.all_tasks()
         try:
-            assert await embeddings_module.embed_text("q", model_chain=["huggingface_embed:m"]) == [
+            assert await embeddings_module.embed_text("q", model="huggingface_embed:m") == [
                 0.1,
                 0.2,
             ]

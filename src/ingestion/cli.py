@@ -27,7 +27,7 @@ async def _main(path: str, *, title: str | None, collection_id: str | None) -> i
     if not await prewarm_embeddings():
         logger.error(
             "embedding model failed to load — install dependencies and check "
-            "RAG_EMBEDDING_MODEL_CHAIN before ingesting"
+            "RAG_EMBEDDING_MODEL before ingesting"
         )
         return 1
 

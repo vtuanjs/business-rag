@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
     # No model pre-warming here, deliberately: since ADR 0020 this process runs
     # no retrieval and no tool routing (chat executes on the Hatchet worker,
     # which warms both in its own lifespan). Its only embedding work is
-    # background ingestion, which goes through `rag_embedding_model_chain` —
+    # background ingestion, which goes through `rag_embedding_model` —
     # nothing in-process to warm.
     pool = await install_postgres_checkpointer()
     # Best-effort: covers an eval run orphaned by a crash the broker itself

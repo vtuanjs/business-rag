@@ -1,7 +1,6 @@
 [tools]
 python = "3.12"
 node = "22"
-ollama = "latest"
 just = "latest"
 "go:github.com/pressly/goose/v3/cmd/goose" = "latest"
 sops = "latest"

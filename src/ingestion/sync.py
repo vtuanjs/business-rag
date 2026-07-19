@@ -108,7 +108,7 @@ async def _embed_chunks(
         try:
             embedding = await embed_text(
                 embed_text_input,
-                model_chain=settings.rag_embedding_model_chain,
+                model=settings.rag_embedding_model,
                 is_query=False,
             )
         except Exception as exc:  # noqa: BLE001 — normalized to EmbeddingFailure below

@@ -54,17 +54,6 @@ just init                              # mise install + uv sync
 cp .env.example .env                   # then fill in provider keys (or just OLLAMA_API_KEY for a free tier)
 ```
 
-### Ollama (local LLM)
-
-Installed and run natively via mise instead of Docker, so it isn't capped by the Docker VM's resource limits.
-
-```bash
-just ollama-up           # start the local model server + pull the default model
-just ollama-down         # stop the local model server
-```
-
-- **ollama** (`:11434`) — optional local model server, registered as the `ollama` provider. No default chain uses it (the free last-resort fallback is Ollama Cloud, needing `OLLAMA_API_KEY`); point `OLLAMA_API_URL` back here to run fully offline.
-
 ### Infrastructure (docker compose)
 
 ```bash

@@ -13,38 +13,15 @@ init:
 
 # Infrastructure only — the Hatchet worker that runs chat/background tasks is
 # `just worker`, not a daemon this recipe backgrounds.
-# Start postgres/rustfs/redis + the Hatchet engine. RAG embeddings need Ollama
-# too — it runs natively (`just ollama-up`), not as a container, so it gets
-# Metal on a Mac. Reranking runs in-process (native arm64 locally, auto-CUDA in
-# prod), so it needs no service at all.
+# Start postgres/rustfs/redis + the Hatchet engine. Embeddings and reranking
+# both run in-process (Metal on a Mac, auto-CUDA in prod), so they need no
+# service at all.
 up:
     docker compose -f local/docker-compose.yml up -d
 
 # Stop postgres/rustfs/redis + the Hatchet engine.
 down:
     docker compose -f local/docker-compose.yml down
-
-# Native (mise-managed) rather than a container on purpose: a Linux container
-# gets no Metal, so a dockerised Ollama is CPU-only while this is GPU-accelerated.
-# Serves :11434, which OLLAMA_EMBED_BASE_URL / RAG_EMBEDDING_MODEL_CHAIN point at.
-# Run it alongside `just up` before `just dev`/`just worker`; the first pull
-# fetches bge-m3 (~1.2 GB), afterwards it's cached in ~/.ollama.
-# Start the native Ollama server (RAG embeddings) and pull the embedding model.
-ollama-up:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if curl -sS -m 2 localhost:11434/api/tags >/dev/null 2>&1; then
-        echo "ollama already serving on :11434"
-    else
-        nohup ollama serve >/tmp/ollama.log 2>&1 &
-        until curl -sS -m 2 localhost:11434/api/tags >/dev/null 2>&1; do sleep 1; done
-        echo "ollama started (log: /tmp/ollama.log)"
-    fi
-    ollama pull bge-m3
-
-# Stop the native Ollama server started by `just ollama-up`.
-ollama-down:
-    -pkill -f "ollama serve"
 
 # Native (brew: `brew install text-embeddings-inference`) rather than the Docker
 # image on purpose: TEI publishes amd64-only containers, so on Apple Silicon the

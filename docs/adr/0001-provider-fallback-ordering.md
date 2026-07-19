@@ -16,5 +16,5 @@ Default chain order: OpenRouter → Hyperbolic → Groq → Cerebras → AnyAPI 
 
 ## Consequences
 
-- Local Ollama is in **no** default chain — dropped as too weak a fallback. A developer can still run fully offline with `just ollama-up` + `OLLAMA_API_URL=http://localhost:11434`.
+- Local Ollama is in **no** default chain — dropped as too weak a fallback. A developer can still run fully offline by starting an Ollama server themselves and pointing `OLLAMA_API_URL` at it (`http://localhost:11434`); there is no `just` recipe for it, since the one that existed served the (now removed) Ollama embedding backend.
 - Reordering is config (`MODEL_CHAINS`, one JSON dict keyed by chain name — `light`/`standard`/`heavy`/`router`/`default`), not code. Preserve the "quirky/free providers last" and "works with only `OLLAMA_API_KEY`" invariants when editing.

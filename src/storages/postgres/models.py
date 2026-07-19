@@ -27,7 +27,7 @@ class UserType(StrEnum):
 
 # all-MiniLM-L6-v2's output dimension (ai_gateway.embeddings' default
 # embedding model) — pgvector's `vector` column type is fixed-dimension, so
-# this must match whatever model Settings.embedding_model_chain resolves to.
+# this must match whatever model Settings.embedding_model resolves to.
 # Used by the tool/criteria catalogs (AiTool*/SemanticCacheEntry), NOT by
 # RAG document/figure chunks — see RAG_EMBEDDING_DIM below for those.
 EMBEDDING_DIM = 384
@@ -47,7 +47,7 @@ EMBEDDING_DIM = 384
 EmbeddingType = Vector(EMBEDDING_DIM).with_variant(JSON(), "sqlite")
 
 # nomic-ai/nomic-embed-text-v1.5's output dimension (RagSettings.
-# rag_embedding_model_chain, ai_gateway.embeddings) — the RAG document/figure
+# rag_embedding_model, ai_gateway.embeddings) — the RAG document/figure
 # chunk embedding model, deliberately a separate dimension/column type from
 # EMBEDDING_DIM above (the tool/criteria catalogs' 384-dim all-MiniLM-L6-v2
 # embeddings): a larger long-context model suits document retrieval better,

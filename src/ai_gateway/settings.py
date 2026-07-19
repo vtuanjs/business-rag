@@ -386,14 +386,6 @@ class Settings(BaseSettings):
     ollama_base_url: str = Field(default=OLLAMA_CLOUD_BASE_URL, validation_alias="OLLAMA_API_URL")
     ollama_api_key: str = Field(default="", validation_alias="OLLAMA_API_KEY")
 
-    # Base URL of the Ollama server used for RAG *embeddings* (nomic-embed-text),
-    # distinct from `ollama_base_url` above (Ollama Cloud, for the chat fallback
-    # chains). Points at the local/Docker Ollama that `just up` runs. Only
-    # consulted when a `RAG_EMBEDDING_MODEL_CHAIN` entry uses the `ollama:`
-    # provider (`ai_gateway.embeddings.build_embeddings_model`); the default
-    # in-process HuggingFace path ignores it. Env: OLLAMA_EMBED_BASE_URL.
-    ollama_embed_base_url: str = Field(default="http://localhost:11434")
-
     # Every fallback chain in the gateway, in one place — see
     # `_default_model_chains`'s docstring for the full rationale per chain.
     # Configurable via env, e.g.
@@ -404,16 +396,25 @@ class Settings(BaseSettings):
     # chain the override didn't mention).
     model_chains: dict[ModelChainName, list[str]] = Field(default_factory=_default_model_chains)
 
-    # Model chain for ai_gateway.embeddings.embed_text — a single
-    # Provider.HUGGINGFACE_EMBED entry by default (still a list for consistency
-    # with every other chain, and so a fallback could be added later without a
-    # code change). Runs in-process via sentence-transformers, so there's no
+    # Default model for ai_gateway.embeddings.embed_text — the general-purpose
+    # 384-dim space used by the tool/prompt/criteria catalogs (distinct from
+    # RagSettings.rag_embedding_model's 1024-dim document space; the two are
+    # never compared). Runs in-process via sentence-transformers, so there's no
     # connection config to tune — just install the `huggingface` extra.
+    #
+    # A single model, NOT a chain, for the same reason as rag_embedding_model:
+    # the catalogs are embedded once by `just sync-tools` and stored in
+    # Postgres, so falling through to a second model would rank a query against
+    # vectors a different model wrote — silently, since a mismatched space
+    # still returns ranked results, and the symptom (a tool that stops being
+    # selected) looks like ordinary routing noise. Changing this value means
+    # re-running `just sync-tools force=true`; changing its dimension also
+    # means updating EMBEDDING_DIM + the pgvector migrations in lockstep.
     # Configurable via env, e.g.
-    # EMBEDDING_MODEL_CHAIN='["huggingface_embed:sentence-transformers/all-MiniLM-L6-v2"]'.
-    # Set to an empty list to disable embeddings outright.
-    embedding_model_chain: list[str] = Field(
-        default_factory=lambda: [Provider.HUGGINGFACE_EMBED.model_id(Model.MINILM_L6_V2)]
+    # EMBEDDING_MODEL=huggingface_embed:sentence-transformers/all-MiniLM-L6-v2
+    # Set to an empty string to disable embeddings outright.
+    embedding_model: str = Field(
+        default_factory=lambda: Provider.HUGGINGFACE_EMBED.model_id(Model.MINILM_L6_V2)
     )
 
     # How many cross-encoder rerank passes may run at once

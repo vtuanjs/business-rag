@@ -16,6 +16,4 @@ async def embed_query(query: str) -> list[float] | None:
     """Embed a search query in the RAG embedding space. Returns `None` — never
     raises — when no embedding model is available, which every channel treats
     as an empty result rather than an error."""
-    return await embed_text(
-        query, model_chain=get_settings().rag_embedding_model_chain, is_query=True
-    )
+    return await embed_text(query, model=get_settings().rag_embedding_model, is_query=True)

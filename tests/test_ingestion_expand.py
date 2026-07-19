@@ -75,7 +75,7 @@ async def test_expand_chunks_is_best_effort_on_failure():
 def _capture_embed(monkeypatch):
     captured: list[str] = []
 
-    async def _fake_embed(text, *, model_chain, is_query):
+    async def _fake_embed(text, *, model, is_query):
         captured.append(text)
         return [0.1] * 8
 

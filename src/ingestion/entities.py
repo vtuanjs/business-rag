@@ -263,7 +263,7 @@ async def embed_entities(entities: list[Entity], *, settings: RagSettings) -> No
         text = entity.name if not entity.description else f"{entity.name}: {entity.description}"
         try:
             entity.embedding = await embed_text(
-                text, model_chain=settings.rag_embedding_model_chain, is_query=False
+                text, model=settings.rag_embedding_model, is_query=False
             )
         except Exception:  # noqa: BLE001 — best-effort, this entity stays unsearchable
             entity.embedding = None

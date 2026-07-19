@@ -35,7 +35,7 @@ _AS_OF = date(2024, 3, 1)
 
 @pytest.fixture
 def _stub_embed(monkeypatch):
-    async def _fake_embed(text, *, model_chain, is_query):
+    async def _fake_embed(text, *, model, is_query):
         return [0.1] * 8
 
     monkeypatch.setattr("ingestion.sync.embed_text", _fake_embed)
