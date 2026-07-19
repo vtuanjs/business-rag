@@ -105,7 +105,16 @@ worker:
     # its parent instead of being orphaned onto PID 1 — the leak the reaper
     # above can only clean up after the fact. Dev-only: the in-flight task is
     # reassigned by the engine, whereas a production worker wants the drain.
-    HATCHET_WORKER_FORCE_SHUTDOWN=true uv run watchfiles "python -m orchestrator" src
+    # watchfiles' default --sigint-timeout (5s) is shorter than the worker's
+    # own forceful-shutdown path: HATCHET_WORKER_FORCE_SHUTDOWN's
+    # `_exit_forcefully()` joins the action-listener subprocess (and the
+    # durable one) with a 5s timeout each, sequentially — up to ~10s. If a
+    # reload takes longer than watchfiles' grace window, watchfiles SIGKILLs
+    # the parent before it reaps its own listener child, which is then
+    # orphaned onto PID 1 — exactly the leak the reap loop above cleans up,
+    # but only at the *next* `just worker` start, not the current reload. A
+    # generous timeout here lets the worker's own teardown finish first.
+    HATCHET_WORKER_FORCE_SHUTDOWN=true uv run watchfiles "python -m orchestrator" src --sigint-timeout 15
 
 # Mint a Hatchet API token for the default tenant and print it. Paste the
 # result into .env as HATCHET_CLIENT_TOKEN (then `just encrypt-env`) — the
