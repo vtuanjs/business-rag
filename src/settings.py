@@ -80,6 +80,9 @@ class RagSettings(BaseSettings):
             # LIGHT keeps the added per-search latency/cost small.
             TaskType.QUERY_EXPANSION: ModelTier.LIGHT,
             TaskType.DOC_EXPANSION: ModelTier.LIGHT,
+            # A short yes/no classification (does this reply confirm the
+            # "stay on document" pin?) — LIGHT is plenty.
+            TaskType.DOCUMENT_FOCUS_CONFIRM: ModelTier.LIGHT,
         }
     )
 
@@ -103,6 +106,8 @@ class RagSettings(BaseSettings):
             TaskType.QUERY_EXPANSION: 400,
             # Up to ~5 short questions + a handful of synonym terms.
             TaskType.DOC_EXPANSION: 400,
+            # Brief reasoning + a bool.
+            TaskType.DOCUMENT_FOCUS_CONFIRM: 150,
         }
     )
 

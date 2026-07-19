@@ -12,6 +12,7 @@ from langchain_core.messages import SystemMessage
 from agents.context import RagContext
 from agents.flows.rag_flow import _DOCUMENT_FOCUS_NOTE, RagFlow
 from agents.state import RagState
+from modules.document_focus_confirm import DocumentFocusConfirmOutput
 from retrieval.fuse import FusedResult
 from retrieval.pipeline import retrieve_chunks
 from settings import RagSettings
@@ -19,16 +20,41 @@ from storages.postgres.models import Chunk
 from tools.documents.search import DocumentFocusSignal, document_focus_var
 
 
-def _flow(*, document_ids=None, pending_document_id=None, pending_document_streak=0) -> RagFlow:
+class ScriptedGateway:
+    """Returns scripted replies in order; records each call's kwargs. Same
+    shape as `tests/test_tool_router.py`'s — reused here rather than
+    imported since it's a small, self-contained test double."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    async def chat(self, messages, **kwargs):
+        self.calls.append({"messages": list(messages), **kwargs})
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def _flow(
+    *,
+    document_ids=None,
+    pending_document_id=None,
+    pending_document_title=None,
+    pending_document_streak=0,
+    gateway=None,
+) -> RagFlow:
     from langchain_core.messages import HumanMessage
 
     state = RagState(
         messages=[HumanMessage(content="q")],
         document_ids=document_ids or [],
         pending_document_id=pending_document_id,
+        pending_document_title=pending_document_title,
         pending_document_streak=pending_document_streak,
     )
-    return RagFlow(state, RagContext(), gateway=object())
+    return RagFlow(state, RagContext(), gateway=gateway or object())
 
 
 async def _return_empty_dict(*args, **kwargs):
@@ -110,17 +136,6 @@ class TestHandleDocumentFocus:
         assert flow._document_pin_note_pending is True
         assert messages == []  # no ask notice on the turn that actually pins
 
-    def test_explicit_confirmation_pins_immediately(self, monkeypatch):
-        _stub_settings(monkeypatch, document_pin_confirm_streak=5)  # would otherwise need 5 turns
-        document_focus_var.set([DocumentFocusSignal(document_id="doc-1", title="Doc One")])
-        flow = _flow(pending_document_id="doc-1", pending_document_streak=1)
-        messages: list = []
-
-        flow._handle_document_focus(messages, "yes")
-
-        assert flow.state.document_ids == ["doc-1"]
-        assert flow._document_pin_note_pending is True
-
     def test_switching_candidate_resets_streak(self, monkeypatch):
         _stub_settings(monkeypatch, document_pin_confirm_streak=2)
         document_focus_var.set([DocumentFocusSignal(document_id="doc-2", title="Doc Two")])
@@ -134,11 +149,15 @@ class TestHandleDocumentFocus:
         assert flow.state.document_ids == []
 
     def test_pin_note_text_is_exact(self, monkeypatch):
+        # confirm_streak=1: the very first sighting already meets the
+        # threshold, so this pins via the streak path regardless of the
+        # query text — confirmation-by-message-content is
+        # `_confirm_pending_document_focus`'s job now, not this method's.
         _stub_settings(monkeypatch, document_pin_confirm_streak=1)
         document_focus_var.set([DocumentFocusSignal(document_id="doc-1", title="Doc One")])
         flow = _flow()
 
-        flow._handle_document_focus([], "yes")
+        flow._handle_document_focus([], "what does doc one say about revenue?")
 
         assert flow._document_pin_note_pending is True
         assert (
@@ -148,48 +167,141 @@ class TestHandleDocumentFocus:
 
 
 class TestConfirmPendingDocumentFocus:
-    """`_confirm_pending_document_focus` must pin a bare "yes" even when this
-    turn never calls `search_documents` — a plain confirmation reply gives
-    the model no reason to search again, so `_handle_document_focus` (which
-    only ever runs after a round requested tool calls) would otherwise never
-    see the confirmation at all."""
+    """`_confirm_pending_document_focus` classifies confirmation via a
+    LIGHT-tier LLM call (`modules.document_focus_confirm.
+    DocumentFocusConfirmModule`) instead of a keyword match — a user who
+    keeps asking about the pinned candidate should count as an implicit
+    "yes", which no keyword list can capture. Skipped entirely (no LLM call,
+    no cost) when nothing is pending — every ordinary turn."""
 
-    def test_bare_yes_pins_without_a_fresh_search_signal(self, monkeypatch):
+    async def test_llm_confirmed_pins(self, monkeypatch):
         _stub_settings(monkeypatch)
-        document_focus_var.set(None)  # no search_documents call this turn
-        flow = _flow(pending_document_id="doc-1", pending_document_streak=1)
+        gateway = ScriptedGateway(
+            [DocumentFocusConfirmOutput(reasoning="user agreed", confirmed=True)]
+        )
+        flow = _flow(
+            pending_document_id="doc-1",
+            pending_document_title="Doc One",
+            pending_document_streak=1,
+            gateway=gateway,
+        )
 
-        flow._confirm_pending_document_focus("yes")
+        await flow._confirm_pending_document_focus("yes")
 
         assert flow.state.document_ids == ["doc-1"]
         assert flow.state.pending_document_id is None
+        assert flow.state.pending_document_title is None
         assert flow.state.pending_document_streak == 0
         assert flow._document_pin_note_pending is True
+        # The classifier sees the pending document's title, not just its id.
+        assert "Doc One" in gateway.calls[0]["messages"][-1].content
 
-    def test_no_pending_document_is_a_no_op(self, monkeypatch):
+    async def test_confirming_an_already_pinned_document_does_not_duplicate(self, monkeypatch):
+        """Defensive: `pending_document_id` should never already be in
+        `document_ids` by construction, but a checkpoint replay or a stale
+        pending state must not be able to append a second copy."""
         _stub_settings(monkeypatch)
-        flow = _flow()
+        gateway = ScriptedGateway(
+            [DocumentFocusConfirmOutput(reasoning="user agreed", confirmed=True)]
+        )
+        flow = _flow(
+            document_ids=["doc-1"],
+            pending_document_id="doc-1",
+            pending_document_title="Doc One",
+            pending_document_streak=1,
+            gateway=gateway,
+        )
 
-        flow._confirm_pending_document_focus("yes")
+        await flow._confirm_pending_document_focus("yes")
 
-        assert flow.state.document_ids == []
-        assert flow._document_pin_note_pending is False
+        assert flow.state.document_ids == ["doc-1"]
 
-    def test_non_affirmative_reply_leaves_pending_untouched(self, monkeypatch):
+    async def test_llm_treats_continued_topic_as_confirmed(self, monkeypatch):
+        """The whole point of moving off a keyword check: a user who just
+        keeps asking about the same document, without ever saying "yes",
+        still counts as confirmed — the classifier decides this, not a
+        literal string match."""
         _stub_settings(monkeypatch)
-        flow = _flow(pending_document_id="doc-1", pending_document_streak=1)
+        gateway = ScriptedGateway(
+            [
+                DocumentFocusConfirmOutput(
+                    reasoning="still asking about the same document", confirmed=True
+                )
+            ]
+        )
+        flow = _flow(
+            pending_document_id="doc-1",
+            pending_document_title="Doc One",
+            pending_document_streak=1,
+            gateway=gateway,
+        )
 
-        flow._confirm_pending_document_focus("what about doc two instead?")
+        await flow._confirm_pending_document_focus("what does it say about pricing tiers?")
+
+        assert flow.state.document_ids == ["doc-1"]
+        assert flow._document_pin_note_pending is True
+
+    async def test_llm_declined_leaves_pending_untouched(self, monkeypatch):
+        _stub_settings(monkeypatch)
+        gateway = ScriptedGateway(
+            [DocumentFocusConfirmOutput(reasoning="unrelated question", confirmed=False)]
+        )
+        flow = _flow(
+            pending_document_id="doc-1",
+            pending_document_title="Doc One",
+            pending_document_streak=1,
+            gateway=gateway,
+        )
+
+        await flow._confirm_pending_document_focus("what about doc two instead?")
 
         assert flow.state.document_ids == []
         assert flow.state.pending_document_id == "doc-1"
         assert flow._document_pin_note_pending is False
 
-    def test_disabled_setting_is_a_no_op(self, monkeypatch):
-        _stub_settings(monkeypatch, document_pinning_enabled=False)
-        flow = _flow(pending_document_id="doc-1", pending_document_streak=1)
+    async def test_classification_failure_leaves_pending_untouched(self, monkeypatch):
+        """Best-effort: a failed classification call must not sink the
+        turn — it just waits for the next signal/streak, same as every
+        other best-effort call in this codebase (query expansion, citation
+        title lookups, ...)."""
+        _stub_settings(monkeypatch)
+        gateway = ScriptedGateway([RuntimeError("boom")])
+        flow = _flow(
+            pending_document_id="doc-1",
+            pending_document_title="Doc One",
+            pending_document_streak=1,
+            gateway=gateway,
+        )
 
-        flow._confirm_pending_document_focus("yes")
+        await flow._confirm_pending_document_focus("yes")
+
+        assert flow.state.document_ids == []
+        assert flow.state.pending_document_id == "doc-1"
+
+    async def test_no_pending_document_skips_the_llm_call(self, monkeypatch):
+        _stub_settings(monkeypatch)
+
+        class _BoomGateway:
+            async def chat(self, *args, **kwargs):
+                raise AssertionError("must not call the gateway with nothing pending")
+
+        flow = _flow(gateway=_BoomGateway())
+
+        await flow._confirm_pending_document_focus("yes")
+
+        assert flow.state.document_ids == []
+        assert flow._document_pin_note_pending is False
+
+    async def test_disabled_setting_skips_the_llm_call(self, monkeypatch):
+        _stub_settings(monkeypatch, document_pinning_enabled=False)
+
+        class _BoomGateway:
+            async def chat(self, *args, **kwargs):
+                raise AssertionError("must not call the gateway when pinning is disabled")
+
+        flow = _flow(pending_document_id="doc-1", pending_document_streak=1, gateway=_BoomGateway())
+
+        await flow._confirm_pending_document_focus("yes")
 
         assert flow.state.document_ids == []
         assert flow.state.pending_document_id == "doc-1"

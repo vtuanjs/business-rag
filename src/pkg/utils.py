@@ -154,43 +154,6 @@ def is_meaningful_query(text: str, *, min_chars: int = MIN_MEANINGFUL_QUERY_CHAR
     return len(text.strip()) >= min_chars
 
 
-# A bare confirmation reply to something the assistant just offered/asked —
-# used by agents.flows.rag_flow's "stay on document" pin to recognize an
-# explicit yes without a model call. Vietnamese included since a bare "có"
-# is the same confirmation-word case tools.documents.search's own query
-# rewrite instructions call out.
-_AFFIRMATIVE_REPLIES = frozenset(
-    {
-        "yes",
-        "yeah",
-        "yep",
-        "yup",
-        "sure",
-        "ok",
-        "okay",
-        "please",
-        "please do",
-        "do that",
-        "go ahead",
-        "sounds good",
-        "correct",
-        "right",
-        "có",
-        "đúng",
-        "ừ",
-    }
-)
-
-
-def is_affirmative_reply(text: str) -> bool:
-    """Whether `text` is a short, bare "yes" to a preceding offer/question —
-    not a general sentiment check, just the handful of confirmation words a
-    user actually types in reply. A longer sentence (even one that starts
-    with "yes, but...") is deliberately not treated as a bare confirmation."""
-    normalized = text.strip().strip(".!?").lower()
-    return normalized in _AFFIRMATIVE_REPLIES
-
-
 def cosine_similarity(a: list[float], b: list[float]) -> float:
     """Cosine similarity of two equal-length vectors, in [-1.0, 1.0]. Pure
     stdlib (no numpy) — for the small vectors and low row counts this is

@@ -34,8 +34,14 @@ from ai_gateway import (
     was_truncated,
 )
 from ai_gateway.guardrails import GUARDRAIL_REGISTRY, GuardrailName, resolve_guardrails
-from pkg.utils import is_affirmative_reply, message_content_text, short_hash
+from modules.document_focus_confirm import (
+    DocumentFocusConfirmInput,
+    DocumentFocusConfirmModule,
+    default_document_focus_confirm_config,
+)
+from pkg.utils import message_content_text, short_hash
 from settings import get_settings
+from task_type import TaskType
 from tool_names import DomainToolName
 from tools import (
     TOOL_REGISTRY,
@@ -252,11 +258,11 @@ class RagFlow:
         self.state.condensed_message_count = len(history) - len(recent)
 
         query = self._latest_user_text(history)
-        # A bare "yes" to last turn's ask notice must pin even though it has
-        # no reason to make this turn call search_documents again — done
-        # before tool resolution so a pin lands before this turn's own
+        # A reply to last turn's ask notice must be checked even though it
+        # has no reason to make this turn call search_documents again —
+        # done before tool resolution so a pin lands before this turn's own
         # search (if any) is scoped by `search_document_ids_var` below.
-        self._confirm_pending_document_focus(query)
+        await self._confirm_pending_document_focus(query)
         search_document_ids_var.set(self.state.document_ids or None)
         selection = await self._resolve_chat_tools(history)
         update_current_span(
@@ -419,6 +425,17 @@ class RagFlow:
                             + _DOCUMENT_FOCUS_NOTE
                         }
                     )
+                    # Round 0 is unstreamed (`gateway.chat`, buffered) — the
+                    # client hasn't seen any of this answer yet, so the note
+                    # reaches it via `api.service`'s own chunk-and-emit
+                    # fallback for a turn with no live tokens. From round 1
+                    # on, real tokens already went out live via
+                    # `_stream_round`'s `emit_token`, and that fallback never
+                    # runs — so appending the note to `final_reply.content`
+                    # alone would update only the *persisted* message and
+                    # never reach the SSE client at all. Emit it explicitly.
+                    if round_num > 0:
+                        emit_token(_DOCUMENT_FOCUS_NOTE)
                 update_current_observation(
                     input=query, output=self._content_text(final_reply.content)
                 )
@@ -457,6 +474,9 @@ class RagFlow:
             final = final.model_copy(
                 update={"content": self._content_text(final.content) + _DOCUMENT_FOCUS_NOTE}
             )
+            # This whole branch is `gateway.stream` — always live-tokened,
+            # same reason as the round_num > 0 case above.
+            emit_token(_DOCUMENT_FOCUS_NOTE)
         update_current_observation(input=query, output=self._content_text(final.content))
         self._finalize_usage(history, [*produced, final])
         return [*produced, final]
@@ -678,23 +698,55 @@ class RagFlow:
             update_current_observation(input=args, output=result)
             return result
 
-    def _confirm_pending_document_focus(self, query: str) -> None:
-        """Stay-on-document: pin `self.state.pending_document_id` immediately
-        when this turn is a bare "yes" to the ask notice from a prior turn —
-        checked unconditionally, before tool resolution, because a plain
-        confirmation reply ("yes") gives the model no reason to call
-        `search_documents` again. `_handle_document_focus` below only ever
+    @observe(name="document_focus_confirm", kind=SpanKind.FLOW_METHOD)
+    async def _confirm_pending_document_focus(self, query: str) -> None:
+        """Stay-on-document: decide whether this turn confirms
+        `self.state.pending_document_id`, via a LIGHT-tier LLM call
+        (`modules.document_focus_confirm.DocumentFocusConfirmModule`) rather
+        than a keyword match — a user who keeps asking about the same
+        document has implicitly said yes, not just one who types a bare
+        "yes". Checked unconditionally, before tool resolution, because a
+        plain confirmation reply gives the model no reason to call
+        `search_documents` again — `_handle_document_focus` below only ever
         runs when a round actually requested tool calls, so relying on it
-        alone silently drops a confirmation that arrives on a tool-free
-        turn."""
+        alone would silently drop a confirmation that arrives on a
+        tool-free turn. Skipped entirely (no LLM call, no cost) when
+        nothing is pending, which is every ordinary turn."""
         settings = get_settings()
         if not settings.document_pinning_enabled:
             return
         pending_id = self.state.pending_document_id
-        if pending_id is None or not is_affirmative_reply(query):
+        if pending_id is None:
             return
-        self.state.document_ids = [*self.state.document_ids, pending_id]
+        module = DocumentFocusConfirmModule(
+            default_document_focus_confirm_config(
+                settings.model_chain_for(TaskType.DOCUMENT_FOCUS_CONFIRM)
+            ),
+            gateway=self.gateway,
+        )
+        try:
+            output = await module.run(
+                DocumentFocusConfirmInput(
+                    document_title=self.state.pending_document_title or "this document",
+                    message=query,
+                )
+            )
+            confirmed = output.confirmed
+        except Exception:  # noqa: BLE001 — best-effort; a failed classification just waits
+            # for the next turn's signal/streak instead of sinking the chat turn
+            confirmed = False
+        if not confirmed:
+            score_current_trace(
+                name=_DOCUMENT_PIN_SCORE,
+                value="confirm_declined",
+                data_type="CATEGORICAL",
+                comment=pending_id,
+            )
+            return
+        if pending_id not in self.state.document_ids:
+            self.state.document_ids = [*self.state.document_ids, pending_id]
         self.state.pending_document_id = None
+        self.state.pending_document_title = None
         self.state.pending_document_streak = 0
         self._document_pin_note_pending = True
         score_current_trace(
@@ -710,16 +762,18 @@ class RagFlow:
         if it wasn't called, or found nothing confident and new).
 
         A candidate already in `self.state.document_ids` is a no-op — it's
-        already pinned. Otherwise: if it's the same candidate the previous
-        turn was already asking about, either the user just said yes
-        (`is_affirmative_reply`) or this is the Nth consecutive turn it kept
-        matching — either pins it immediately/via streak
-        (`document_pin_confirm_streak`) and flags the deterministic
-        `_DOCUMENT_FOCUS_NOTE` for the final answer. Otherwise it's a fresh
-        candidate: start the streak at 1 and inject a `SystemMessage` asking
-        the model to ask the user about it next round (never string-appended
-        to the answer — same "notice steers the model" pattern as
-        `ToolSelection.notice`)."""
+        already pinned (by this method's own streak below, or by
+        `_confirm_pending_document_focus` earlier this same turn, whose
+        pin `search_document_ids_var` already reflects). Explicit/implicit
+        confirmation is that method's job, not this one's — this method
+        only ever sees a candidate that turn *didn't* confirm, so it just
+        tracks the streak: the Nth consecutive turn a candidate keeps
+        matching auto-pins it without a confirmation, flagging the
+        deterministic `_DOCUMENT_FOCUS_NOTE` for the final answer.
+        Otherwise it's a fresh (or reset) candidate: start the streak at 1
+        and inject a `SystemMessage` asking the model to ask the user about
+        it next round (never string-appended to the answer — same "notice
+        steers the model" pattern as `ToolSelection.notice`)."""
         settings = get_settings()
         if not settings.document_pinning_enabled:
             return
@@ -729,24 +783,25 @@ class RagFlow:
             return
         container.clear()  # consumed — don't reprocess in a later round this turn
         if self.state.pending_document_id == signal.document_id:
-            confirmed = is_affirmative_reply(query)
             streak = self.state.pending_document_streak + 1
         else:
-            confirmed = False
             streak = 1
-        if confirmed or streak >= settings.document_pin_confirm_streak:
-            self.state.document_ids = [*self.state.document_ids, signal.document_id]
+        if streak >= settings.document_pin_confirm_streak:
+            if signal.document_id not in self.state.document_ids:
+                self.state.document_ids = [*self.state.document_ids, signal.document_id]
             self.state.pending_document_id = None
+            self.state.pending_document_title = None
             self.state.pending_document_streak = 0
             self._document_pin_note_pending = True
             score_current_trace(
                 name=_DOCUMENT_PIN_SCORE,
-                value="pinned_confirmed" if confirmed else "pinned_streak",
+                value="pinned_streak",
                 data_type="CATEGORICAL",
                 comment=signal.document_id,
             )
         else:
             self.state.pending_document_id = signal.document_id
+            self.state.pending_document_title = signal.title
             self.state.pending_document_streak = streak
             messages.append(
                 SystemMessage(

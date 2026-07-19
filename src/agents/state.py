@@ -49,6 +49,12 @@ class RagState(BaseModel):
     # confirmation or enough consecutive turns on the same document to
     # auto-pin without one. `None` when nothing is pending.
     pending_document_id: str | None = None
+    # `pending_document_id`'s display title, carried across turns so
+    # `modules.document_focus_confirm` has something to show the classifier
+    # next turn — `DocumentFocusSignal.title` itself isn't persisted, only
+    # the id is otherwise. `None` alongside `pending_document_id` when
+    # nothing is pending, or when a candidate had no known title.
+    pending_document_title: str | None = None
     # Consecutive turns `pending_document_id` has kept matching while
     # unconfirmed — reset whenever the candidate changes or gets pinned.
     pending_document_streak: int = 0
