@@ -155,6 +155,11 @@ class ToolRouter:
         self, *, query: str, raw_tool_names: list[str] | None = None
     ) -> ToolSelection:
         search_documents = TOOL_REGISTRY[DomainToolName.SEARCH_DOCUMENTS]
+        # search_documents has no ToolDomain of its own (it's unconditionally
+        # bound, never a Layer 1 candidate) — recorded here, not folded into
+        # tool_domain_candidates' list, so that span stays a faithful record
+        # of what the catalog actually returned.
+        update_current_span(metadata={"always_bound_tools": [search_documents.name]})
 
         if raw_tool_names:
             # Explicit override — bypass routing entirely and bind exactly

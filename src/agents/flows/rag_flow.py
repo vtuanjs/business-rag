@@ -164,80 +164,117 @@ class RagFlow:
             )
             if round_num > 0:
                 emit_status(StatusStage.ANSWERING)
+            # One span per round groups that round's model call together with
+            # whatever tool executions it triggers — without it, a multi-round
+            # trace is a flat list of model-attempt/tool_call spans with no
+            # visual grouping of which call belongs to which round. The final
+            # answer (if this round produces one) is recorded as an
+            # observation on this span too — see `final_reply` below, which
+            # defers the *turn*-level `chat_reply` observation until after
+            # this `with` block exits, so that one still lands on the parent.
+            final_reply: AIMessage | None = None
             # Only force on round 0: after a tool has run, the model must be
             # free to compose its reply from the result.
             force_tool = selection.domain_matched and round_num == 0
-            try:
-                if round_num > 0:
-                    reply = await self._stream_round(messages, tools, config=config)
-                else:
-                    reply = await self.gateway.chat(
-                        messages,
-                        model_chain=self.context.chat_model_chain,
-                        temperature=self.context.chat_temperature,
-                        tools=tools,
-                        tool_choice=_FORCE_TOOL_CHOICE if force_tool else None,
-                        max_tokens=self.context.chat_max_tokens,
-                        config=config,
-                    )
-            except GatewayError:
-                # No tool-capable model available (e.g. keyless local dev on
-                # a tiny Ollama model) — degrade to plain chat.
-                logger.warning("No tool-capable model in chain; answering without tools")
-                break
-            requested_calls = getattr(reply, "tool_calls", None)
-            if round_num == 0 and selection.domain_matched:
-                # Deterministic, judge-free quality signal: on a confident
-                # domain match, did the model call a tool itself (1.0) or
-                # not (0.0)? The average across sessions is the
-                # tool-compliance rate — measured for free, no model cost.
-                score_current_trace(
-                    name=_TOOL_COMPLIANCE_SCORE,
-                    value=1.0 if requested_calls else 0.0,
-                    data_type="NUMERIC",
-                    comment=query[:_SCORE_COMMENT_MAX_CHARS],
+            with span(f"chat_round:{round_num}", kind=SpanKind.FLOW_METHOD):
+                update_current_span(
+                    metadata={
+                        "round": round_num,
+                        "streamed": round_num > 0,
+                        "tool_choice_forced": force_tool,
+                        "tools_offered": [tool.name for tool in tools],
+                    }
                 )
-            if not requested_calls:
-                logger.debug("tool-loop round %d: final answer, no tool calls requested", round_num)
-                reply = await self._redact_output_pii(reply)
-                update_current_observation(input=query, output=self._content_text(reply.content))
-                return [*produced, reply]
-
-            logger.info(
-                "tool-loop round %d: tool calls requested=%s",
-                round_num,
-                [call["name"] for call in requested_calls],
-            )
-            messages.append(reply)
-            produced.append(reply)
-            for call in reply.tool_calls:
-                signature = _tool_call_signature(call)
-                if signature in seen_calls:
-                    logger.warning(
-                        "tool-loop round %d: repeated call detected, replaying cached "
-                        "result instead of re-executing: %s",
-                        round_num,
-                        signature,
-                    )
+                try:
+                    if round_num > 0:
+                        reply = await self._stream_round(messages, tools, config=config)
+                    else:
+                        reply = await self.gateway.chat(
+                            messages,
+                            model_chain=self.context.chat_model_chain,
+                            temperature=self.context.chat_temperature,
+                            tools=tools,
+                            tool_choice=_FORCE_TOOL_CHOICE if force_tool else None,
+                            max_tokens=self.context.chat_max_tokens,
+                            config=config,
+                        )
+                except GatewayError:
+                    # No tool-capable model available (e.g. keyless local dev
+                    # on a tiny Ollama model) — degrade to plain chat.
+                    logger.warning("No tool-capable model in chain; answering without tools")
+                    break
+                requested_calls = getattr(reply, "tool_calls", None)
+                if round_num == 0 and selection.domain_matched:
+                    # Deterministic, judge-free quality signal: on a confident
+                    # domain match, did the model call a tool itself (1.0) or
+                    # not (0.0)? The average across sessions is the
+                    # tool-compliance rate — measured for free, no model cost.
                     score_current_trace(
-                        name=_TOOL_LOOP_DETECTED_SCORE,
-                        value=call["name"],
-                        data_type="CATEGORICAL",
+                        name=_TOOL_COMPLIANCE_SCORE,
+                        value=1.0 if requested_calls else 0.0,
+                        data_type="NUMERIC",
+                        comment=query[:_SCORE_COMMENT_MAX_CHARS],
                     )
-                    observation = ToolMessage(
-                        content=seen_calls[signature], tool_call_id=call["id"], name=call["name"]
-                    )
-                else:
-                    observation = await self._run_tool_call(call, tools_by_name)
-                    seen_calls[signature] = observation.content
-                logger.info(
-                    "tool-loop round %d: tool %s result=%r",
-                    round_num,
-                    observation.name,
-                    observation.content,
+                update_current_span(
+                    metadata={
+                        "requested_tools": [call["name"] for call in requested_calls]
+                        if requested_calls
+                        else []
+                    }
                 )
-                messages.append(observation)
-                produced.append(observation)
+                if not requested_calls:
+                    logger.debug(
+                        "tool-loop round %d: final answer, no tool calls requested", round_num
+                    )
+                    final_reply = await self._redact_output_pii(reply)
+                    update_current_span(metadata={"outcome": "final_answer"})
+                else:
+                    update_current_span(metadata={"outcome": "tool_calls_requested"})
+                    logger.info(
+                        "tool-loop round %d: tool calls requested=%s",
+                        round_num,
+                        [call["name"] for call in requested_calls],
+                    )
+                    messages.append(reply)
+                    produced.append(reply)
+                    for call in reply.tool_calls:
+                        signature = _tool_call_signature(call)
+                        if signature in seen_calls:
+                            logger.warning(
+                                "tool-loop round %d: repeated call detected, replaying cached "
+                                "result instead of re-executing: %s",
+                                round_num,
+                                signature,
+                            )
+                            score_current_trace(
+                                name=_TOOL_LOOP_DETECTED_SCORE,
+                                value=call["name"],
+                                data_type="CATEGORICAL",
+                            )
+                            observation = ToolMessage(
+                                content=seen_calls[signature],
+                                tool_call_id=call["id"],
+                                name=call["name"],
+                            )
+                        else:
+                            observation = await self._run_tool_call(call, tools_by_name)
+                            seen_calls[signature] = observation.content
+                        logger.info(
+                            "tool-loop round %d: tool %s result=%r",
+                            round_num,
+                            observation.name,
+                            observation.content,
+                        )
+                        messages.append(observation)
+                        produced.append(observation)
+            if final_reply is not None:
+                # Back on chat_reply's span now that the `with` block has
+                # exited — same span this observation landed on before
+                # chat_round existed.
+                update_current_observation(
+                    input=query, output=self._content_text(final_reply.content)
+                )
+                return [*produced, final_reply]
 
         # Round budget exhausted (or no tools granted): final answer, no tools.
         logger.debug(
