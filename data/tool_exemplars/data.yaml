@@ -1,4 +1,4 @@
-domain: business_data
+domain: data
 description: >
   Curated, read-only queries against structured business data tables/views
   (e.g. sales, inventory, customer records) via a fixed, parameterized

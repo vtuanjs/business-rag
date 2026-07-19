@@ -37,13 +37,13 @@ from storages.postgres.models import SpanKind, TraceSession, TraceSessionKind
 from storages.postgres.store import PostgresSessionStore, PostgresTraceStore
 
 
-@lc_tool("query_business_data")
-async def _fake_query_business_data(view_name: str, filters: dict | None = None) -> str:
-    """Test double for query_business_data — no real DB access."""
+@lc_tool("query_data")
+async def _fake_query_data(view_name: str, filters: dict | None = None) -> str:
+    """Test double for query_data — no real DB access."""
     return f"42 rows for {view_name}"
 
 
-def tool_call_message(name="query_business_data", args=None, call_id="call_1"):
+def tool_call_message(name="query_data", args=None, call_id="call_1"):
     return AIMessage(
         content="",
         tool_calls=[{"name": name, "args": args or {"view_name": "orders"}, "id": call_id}],
@@ -527,12 +527,10 @@ class TestSpanTreeExportedToJaeger:
         exporter = in_memory_spans()
         _stub_layers(
             monkeypatch,
-            domain_candidates=["business_data"],
-            tool_names=["query_business_data"],
+            domain_candidates=["data"],
+            tool_names=["query_data"],
         )
-        gw = RouterScriptedGateway(
-            [RouterOutput(reasoning="r", domain_id="business_data", confidence=0.9)]
-        )
+        gw = RouterScriptedGateway([RouterOutput(reasoning="r", domain_id="data", confidence=0.9)])
 
         selection = await ToolRouter(gateway=gw).select_tools(query="how many orders?")
         assert selection.domain_matched is True
@@ -540,17 +538,12 @@ class TestSpanTreeExportedToJaeger:
         spans = {s.name: s for s in exporter.get_finished_spans()}
         # The Layer-1b verdict lands on the classify span, the step that
         # produced it — not on the whole-routing parent.
-        assert (
-            spans["tool_domain_classify"].attributes["metadata.router_domain_id"] == "business_data"
-        )
+        assert spans["tool_domain_classify"].attributes["metadata.router_domain_id"] == "data"
         assert spans["tool_domain_classify"].attributes["metadata.router_confidence"] == "0.9"
-        assert (
-            spans["tool_domain_retrieval"].attributes["metadata.domain_candidates"]
-            == "['business_data']"
-        )
+        assert spans["tool_domain_retrieval"].attributes["metadata.domain_candidates"] == "['data']"
         assert (
             spans["tool_exemplar_retrieval"].attributes["metadata.tool_candidates"]
-            == "['query_business_data']"
+            == "['query_data']"
         )
 
     async def test_blocked_input_says_which_guardrail_blocked_it(
@@ -668,12 +661,10 @@ class TestSpanTreeExportedToJaeger:
         exporter = in_memory_spans()
         _stub_layers(
             monkeypatch,
-            domain_candidates=["business_data"],
-            tool_names=["query_business_data"],
+            domain_candidates=["data"],
+            tool_names=["query_data"],
         )
-        gw = RouterScriptedGateway(
-            [RouterOutput(reasoning="r", domain_id="business_data", confidence=0.9)]
-        )
+        gw = RouterScriptedGateway([RouterOutput(reasoning="r", domain_id="data", confidence=0.9)])
 
         await ToolRouter(gateway=gw).select_tools(query="how many orders?")
 

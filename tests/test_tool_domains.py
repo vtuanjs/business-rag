@@ -7,7 +7,7 @@ from task_type import TaskType
 from tools import DOMAIN_TOOLS, RAW_TOOLS_BY_DOMAIN, TOOL_REGISTRY, resolve_tools
 
 _EXPECTED_TAXONOMY_NAMES = {
-    "business_data_agent",
+    "data_agent",
 }
 
 

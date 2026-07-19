@@ -21,7 +21,9 @@ class ToolDomain(StrEnum):
     `evals.runner.EvalCase.expected_tool_domain`, for grading "any raw tool
     from this domain" without going through a registry-name indirection."""
 
-    BUSINESS_DATA = "business_data"
+    DATA = "data"
+    CALENDAR = "calendar"
+    MATH = "math"
 
 
 class DomainToolName(StrEnum):

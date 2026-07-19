@@ -132,7 +132,7 @@ class RagSettings(BaseSettings):
     # offline test suite and any caller that wants to pin specific tools
     # without paying for a routing round-trip. `search_documents` is bound
     # unconditionally by `ToolRouter` on every call either way. Configurable
-    # via env, e.g. TASK_TOOLS='{"chat": ["query_business_data"]}'.
+    # via env, e.g. TASK_TOOLS='{"chat": ["query_data"]}'.
     task_tools: dict[TaskType, list[str]] = Field(default_factory=dict)
 
     # Which guardrails (by ai_gateway.guardrails.GUARDRAIL_REGISTRY name) run

@@ -4,7 +4,7 @@ data-tool.md`. A view is a fixed SQL template plus an allowlist of filter
 columns; the model can never supply raw SQL, only a `view_name` and a
 `filters` dict checked against that allowlist. Code is the source of truth
 (same "code is source of truth, admin can toggle enabled" shape as
-`tools.TOOL_REGISTRY`) — extend `BUSINESS_DATA_VIEWS` to add a view, then
+`tools.TOOL_REGISTRY`) — extend `DATA_VIEWS` to add a view, then
 `just sync-tools`.
 """
 
@@ -37,4 +37,4 @@ class ViewSpec:
 #       sql="SELECT quarter, region, revenue_usd FROM sales_quarterly",
 #       allowed_filters=("region",),
 #   )
-BUSINESS_DATA_VIEWS: dict[str, ViewSpec] = {}
+DATA_VIEWS: dict[str, ViewSpec] = {}

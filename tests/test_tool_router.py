@@ -35,7 +35,7 @@ from tools.router import (
     ToolRouter,
 )
 
-_BUSINESS_DATA = ToolDomain.BUSINESS_DATA.value
+_DATA = ToolDomain.DATA.value
 
 
 class ScriptedGateway:
@@ -127,10 +127,10 @@ class TestSelectTools:
     async def test_raw_tool_names_override_bypasses_routing(self, known_settings):
         gw = ScriptedGateway([])
         selection = await ToolRouter(gateway=gw).select_tools(
-            query="q", raw_tool_names=["query_business_data"]
+            query="q", raw_tool_names=["query_data"]
         )
         assert [t.name for t in selection.tools] == [
-            "query_business_data",
+            "query_data",
             DomainToolName.SEARCH_DOCUMENTS.value,
         ]
         assert selection.notice is None
@@ -146,28 +146,24 @@ class TestSelectTools:
 
         # Raw-name bypass does no routing work: no SELECTING_TOOLS status.
         await ToolRouter(gateway=ScriptedGateway([])).select_tools(
-            query="q", raw_tool_names=["query_business_data"]
+            query="q", raw_tool_names=["query_data"]
         )
         assert emitted == []
 
         # Real routing (even when it degrades) emits SELECTING_TOOLS before Layer 1.
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_DATA)])
         await ToolRouter(gateway=gw).select_tools(query="how many orders were placed?")
         assert emitted == [router_module.StatusStage.SELECTING_TOOLS]
 
     async def test_happy_path_narrows_and_always_appends_search_documents(
         self, known_settings, monkeypatch
     ):
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_DATA)])
         selection = await ToolRouter(gateway=gw).select_tools(query="how many orders?")
         assert [t.name for t in selection.tools] == [
-            "query_business_data",
+            "query_data",
             DomainToolName.SEARCH_DOCUMENTS.value,
         ]
         assert selection.notice is None
@@ -177,7 +173,7 @@ class TestSelectTools:
     ):
         # Layer 1a finds nothing (empty/unsynced domain catalog) — Layer 1b
         # (RouterModule) is never even called.
-        _stub_layers(monkeypatch, domain_candidates=[], tool_names=["query_business_data"])
+        _stub_layers(monkeypatch, domain_candidates=[], tool_names=["query_data"])
         gw = ScriptedGateway([])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
         assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
@@ -199,12 +195,8 @@ class TestSelectTools:
     async def test_low_confidence_confirmation_returns_not_supported_notice(
         self, known_settings, monkeypatch
     ):
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
-        gw = ScriptedGateway(
-            [RouterOutput(reasoning="hard", domain_id=_BUSINESS_DATA, confidence=0.2)]
-        )
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
+        gw = ScriptedGateway([RouterOutput(reasoning="hard", domain_id=_DATA, confidence=0.2)])
         selection = await ToolRouter(gateway=gw).select_tools(
             query="derive a closed form for a 3xn domino tiling"
         )
@@ -212,22 +204,16 @@ class TestSelectTools:
         assert selection.notice == CATEGORY_NOT_SUPPORTED_NOTICE
 
     async def test_high_confidence_routes(self, known_settings, monkeypatch):
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
-        gw = ScriptedGateway(
-            [RouterOutput(reasoning="clear", domain_id=_BUSINESS_DATA, confidence=0.95)]
-        )
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
+        gw = ScriptedGateway([RouterOutput(reasoning="clear", domain_id=_DATA, confidence=0.95)])
         selection = await ToolRouter(gateway=gw).select_tools(query="how many orders?")
         assert [t.name for t in selection.tools] == [
-            "query_business_data",
+            "query_data",
             DomainToolName.SEARCH_DOCUMENTS.value,
         ]
 
     async def test_null_domain_returns_not_supported_notice(self, known_settings, monkeypatch):
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
         gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=None)])
         selection = await ToolRouter(gateway=gw).select_tools(query="what can you do?")
         assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
@@ -236,9 +222,7 @@ class TestSelectTools:
     async def test_hallucinated_domain_id_returns_not_supported_notice(
         self, known_settings, monkeypatch
     ):
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
         gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id="astrology")])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
         assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
@@ -249,8 +233,8 @@ class TestSelectTools:
     ):
         # Layer 1 confirms a domain, Layer 2 finds nothing within it — bind
         # only search_documents, no notice (its presence is the signal).
-        _stub_layers(monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=[])
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=[])
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_DATA)])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
         assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert selection.notice is None
@@ -261,10 +245,10 @@ class TestSelectTools:
         monkeypatch.setattr("tools.router.embed_text", _embed)
         monkeypatch.setattr(
             "tools.router.get_tool_domain_catalog_store",
-            _domain_catalog_provider([_BUSINESS_DATA]),
+            _domain_catalog_provider([_DATA]),
         )
         monkeypatch.setattr("tools.router.get_tool_catalog_store", _boom_tool_catalog_provider())
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_DATA)])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
         assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
         assert selection.notice is None
@@ -272,9 +256,7 @@ class TestSelectTools:
     async def test_router_gateway_error_returns_not_supported_notice(
         self, known_settings, monkeypatch
     ):
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
         gw = ScriptedGateway([GatewayError("no tool-capable model")])
         selection = await ToolRouter(gateway=gw).select_tools(query="q")
         assert [t.name for t in selection.tools] == [DomainToolName.SEARCH_DOCUMENTS.value]
@@ -311,9 +293,7 @@ class TestRouterDegradedSignal:
 
     async def test_confirmation_gateway_error_chirps(self, known_settings, monkeypatch):
         scores = _capture_router_scores(monkeypatch)
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
         gw = ScriptedGateway([GatewayError("no tool-capable model")])
         await ToolRouter(gateway=gw).select_tools(query="q")
         degraded = self._degraded(scores)
@@ -325,10 +305,10 @@ class TestRouterDegradedSignal:
         monkeypatch.setattr("tools.router.embed_text", _embed)
         monkeypatch.setattr(
             "tools.router.get_tool_domain_catalog_store",
-            _domain_catalog_provider([_BUSINESS_DATA]),
+            _domain_catalog_provider([_DATA]),
         )
         monkeypatch.setattr("tools.router.get_tool_catalog_store", _boom_tool_catalog_provider())
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_DATA)])
         await ToolRouter(gateway=gw).select_tools(query="q")
         degraded = self._degraded(scores)
         assert len(degraded) == 1
@@ -336,21 +316,15 @@ class TestRouterDegradedSignal:
 
     async def test_correct_null_verdict_does_not_chirp(self, known_settings, monkeypatch):
         scores = _capture_router_scores(monkeypatch)
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
         gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=None)])
         await ToolRouter(gateway=gw).select_tools(query="what can you do?")
         assert self._degraded(scores) == []
 
     async def test_low_confidence_verdict_does_not_chirp(self, known_settings, monkeypatch):
         scores = _capture_router_scores(monkeypatch)
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
-        gw = ScriptedGateway(
-            [RouterOutput(reasoning="hard", domain_id=_BUSINESS_DATA, confidence=0.2)]
-        )
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
+        gw = ScriptedGateway([RouterOutput(reasoning="hard", domain_id=_DATA, confidence=0.2)])
         await ToolRouter(gateway=gw).select_tools(query="derive a closed form")
         assert self._degraded(scores) == []
 
@@ -358,18 +332,14 @@ class TestRouterDegradedSignal:
         # Embedding worked, no domain scored — indistinguishable from a genuinely
         # off-topic query, so it's a correct verdict, not an infra failure.
         scores = _capture_router_scores(monkeypatch)
-        _stub_layers(monkeypatch, domain_candidates=[], tool_names=["query_business_data"])
+        _stub_layers(monkeypatch, domain_candidates=[], tool_names=["query_data"])
         await ToolRouter(gateway=ScriptedGateway([])).select_tools(query="q")
         assert self._degraded(scores) == []
 
     async def test_happy_path_does_not_chirp(self, known_settings, monkeypatch):
         scores = _capture_router_scores(monkeypatch)
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
-        gw = ScriptedGateway(
-            [RouterOutput(reasoning="clear", domain_id=_BUSINESS_DATA, confidence=0.95)]
-        )
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
+        gw = ScriptedGateway([RouterOutput(reasoning="clear", domain_id=_DATA, confidence=0.95)])
         await ToolRouter(gateway=gw).select_tools(query="how many orders?")
         assert self._degraded(scores) == []
 
@@ -381,37 +351,31 @@ class TestRouterModule:
             RouterInput(
                 query="how many orders?",
                 domains=[
-                    ToolDomainChoice(
-                        domain_id=_BUSINESS_DATA, description="curated business data views"
-                    )
+                    ToolDomainChoice(domain_id=_DATA, description="curated business data views")
                 ],
             )
         )
-        assert f"- {_BUSINESS_DATA}: curated business data views" in text
+        assert f"- {_DATA}: curated business data views" in text
         assert "how many orders?" in text
 
     async def test_run_returns_chosen_domain(self):
-        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA)])
+        gw = ScriptedGateway([RouterOutput(reasoning="r", domain_id=_DATA)])
         module = RouterModule(default_router_config(None), gateway=gw)
         out = await module.run(
-            RouterInput(
-                query="q", domains=[ToolDomainChoice(domain_id=_BUSINESS_DATA, description="d")]
-            )
+            RouterInput(query="q", domains=[ToolDomainChoice(domain_id=_DATA, description="d")])
         )
-        assert out.domain_id == _BUSINESS_DATA
+        assert out.domain_id == _DATA
 
 
 class TestFlowIntegration:
     async def test_chat_binds_only_the_routed_raw_tools(self, known_settings, monkeypatch):
-        # Router picks business_data, catalog returns query_business_data →
-        # the tool-loop call must bind [query_business_data, search_documents]
+        # Router picks data, catalog returns query_data →
+        # the tool-loop call must bind [query_data, search_documents]
         # directly, never a domain tool name.
-        _stub_layers(
-            monkeypatch, domain_candidates=[_BUSINESS_DATA], tool_names=["query_business_data"]
-        )
+        _stub_layers(monkeypatch, domain_candidates=[_DATA], tool_names=["query_data"])
         gw = ScriptedGateway(
             [
-                RouterOutput(reasoning="r", domain_id=_BUSINESS_DATA),
+                RouterOutput(reasoning="r", domain_id=_DATA),
                 AIMessage(content="done"),
             ]
         )
@@ -422,7 +386,7 @@ class TestFlowIntegration:
         # calls[0] = router confirmation (no tools bound); calls[1] = tool-loop round 0.
         assert "tools" not in gw.calls[0]
         bound = [t.name for t in gw.calls[1]["tools"]]
-        assert bound == ["query_business_data", DomainToolName.SEARCH_DOCUMENTS.value]
+        assert bound == ["query_data", DomainToolName.SEARCH_DOCUMENTS.value]
         # No "not supported" notice injected on the happy path.
         assert not any(
             isinstance(m, SystemMessage) and m.content == CATEGORY_NOT_SUPPORTED_NOTICE

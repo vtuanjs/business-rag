@@ -1,7 +1,7 @@
 """Tools layer: external capabilities the model can request during a call.
 
-Each routed domain lives in its own package below (currently just
-`business_data/`), each with:
+Each routed domain lives in its own package below (`data/`,
+`calendar/`, `math/`), each with:
 - `tools.py` — the raw `@tool`s, typed schema + selection-prompt docstring,
   and the domain's `RAW_TOOLS` list (the single source of that ordering)
 - `__init__.py` — exposes `RAW_TOOLS`, the thing this module assembles the
@@ -38,7 +38,9 @@ its description plus every tool's example queries.
 from langchain_core.tools import BaseTool
 
 from tool_names import ToolDomain
-from tools import business_data as business_data_domain
+from tools import data as data_domain
+from tools import date as calendar_domain
+from tools import math as math_domain
 from tools.documents import DOMAIN_TOOL as search_documents_tool
 from tools.documents import principal_ids_var as search_principal_ids_var
 from tools.exemplars import ToolDomainExemplarSpec, all_domain_exemplars
@@ -49,7 +51,9 @@ from tools.exemplars import ToolDomainExemplarSpec, all_domain_exemplars
 # domain_id`, populated by `tools.catalog.sync_tool_catalog`) are
 # derived from this, so a new domain is added in exactly one place.
 _CATALOG_DOMAINS: dict[ToolDomain, object] = {
-    ToolDomain.BUSINESS_DATA: business_data_domain,
+    ToolDomain.DATA: data_domain,
+    ToolDomain.CALENDAR: calendar_domain,
+    ToolDomain.MATH: math_domain,
 }
 
 # `search_documents` is the only remaining unconditionally-bound "domain

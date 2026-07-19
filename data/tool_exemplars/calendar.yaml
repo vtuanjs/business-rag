@@ -1,0 +1,25 @@
+domain: calendar
+description: >
+  Calendar grounding and date arithmetic — the current date/time in a
+  timezone, the number of days between two dates, and shifting a date by a
+  calendar offset. The anchor for any relative time reference ("today",
+  "last quarter", "30 days from now").
+domain_exemplars:
+  - "What's today's date?"
+  - "How many days until the contract expires on 2026-11-30?"
+  - "What date is 90 days after 2026-03-15?"
+  - "What quarter are we currently in?"
+  - "How long ago was the policy issued on 2019-04-02?"
+tool_exemplars:
+  current_datetime:
+    - "What time is it in Tokyo right now?"
+    - "What day of the week is it today?"
+    - "What's the current date in UTC?"
+  date_difference:
+    - "How many days between 2026-01-01 and 2026-03-01?"
+    - "How many days overdue is an invoice dated 2026-05-10?"
+    - "How much time passed between the two report dates?"
+  shift_date:
+    - "What date is 30 days after 2026-07-19?"
+    - "What's the same day six months from 2026-01-31?"
+    - "What was the date two weeks before 2026-02-03?"

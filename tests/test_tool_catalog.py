@@ -216,7 +216,7 @@ class TestPrune:
 
 class TestSchemaHelpers:
     def test_discovery_text_and_schema(self):
-        tool = RAW_TOOLS_BY_DOMAIN[ToolDomain.BUSINESS_DATA][0]
+        tool = RAW_TOOLS_BY_DOMAIN[ToolDomain.DATA][0]
         text = tool_discovery_text(tool)
         assert tool.name in text and tool.description in text
         schema = tool_schema_json(tool)
@@ -332,7 +332,7 @@ class TestSyncVersioning:
         await sync_tool_catalog(embed=fake_embed)  # everything at its code hash
 
         total_tools = sum(len(tools) for tools in RAW_TOOLS_BY_DOMAIN.values())
-        changed_tool = RAW_TOOLS_BY_DOMAIN[ToolDomain.BUSINESS_DATA][0].name
+        changed_tool = RAW_TOOLS_BY_DOMAIN[ToolDomain.DATA][0].name
 
         from tools.catalog import tool_content_hash as real_hash
 
@@ -364,7 +364,7 @@ class TestSyncVersioning:
 
         def changed(domain):
             base = real_hash(domain)
-            return base + "-changed" if domain is ToolDomain.BUSINESS_DATA else base
+            return base + "-changed" if domain is ToolDomain.DATA else base
 
         monkeypatch.setattr("tools.catalog.domain_content_hash", changed)
         result = await sync_tool_catalog(embed=fake_embed)

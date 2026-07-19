@@ -1,6 +1,6 @@
 """Curated, read-only access to business data tables/views. One tool,
-`query_business_data`, takes a `view_name` (from the fixed
-`BUSINESS_DATA_VIEWS` registry) plus a `filters` dict checked against that
+`query_data`, takes a `view_name` (from the fixed
+`DATA_VIEWS` registry) plus a `filters` dict checked against that
 view's `allowed_filters` — never free-form SQL from the model. See
 `docs/adr/0011-curated-business-data-tool.md`.
 """
@@ -10,19 +10,19 @@ from langchain_core.tools import BaseTool, tool
 
 from pkg.utils import wrap_untrusted_data
 from storages.postgres.session import new_session_factory
-from tools.business_data.registry import BUSINESS_DATA_VIEWS
+from tools.data.registry import DATA_VIEWS
 
 
 @tool
-async def query_business_data(view_name: str, filters: dict[str, str] | None = None) -> str:
+async def query_data(view_name: str, filters: dict[str, str] | None = None) -> str:
     """Query a curated, read-only business-data view by name. `filters` is a
     dict of column=value equality filters, restricted to that view's
     allowlisted filter columns — an unknown view name or filter column
     returns an error string rather than running anything. Returns up to the
     view's row limit as a simple text table."""
-    view = BUSINESS_DATA_VIEWS.get(view_name)
+    view = DATA_VIEWS.get(view_name)
     if view is None:
-        available = ", ".join(sorted(BUSINESS_DATA_VIEWS)) or "none registered"
+        available = ", ".join(sorted(DATA_VIEWS)) or "none registered"
         return f"Error: unknown view {view_name!r}. Available views: {available}."
 
     filters = filters or {}
@@ -55,4 +55,4 @@ async def query_business_data(view_name: str, filters: dict[str, str] | None = N
     return wrap_untrusted_data("\n".join(lines))
 
 
-RAW_TOOLS: list[BaseTool] = [query_business_data]
+RAW_TOOLS: list[BaseTool] = [query_data]

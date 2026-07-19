@@ -412,7 +412,7 @@ def _expected_tool_called(case: EvalCase, run: _RunOutput) -> tuple[bool, str | 
 # model is explicitly instructed to rewrite/resolve (`tools.documents.
 # search`'s argument-schema description, `data/prompts/chat.yaml`) — an
 # exact-string match against it would fail a correct call that paraphrased
-# or dropped filler words. Every other tool's args (e.g. query_business_data
+# or dropped filler words. Every other tool's args (e.g. query_data
 # filters) are structured and still checked exactly.
 _QUERY_ARG_KEY = "query"
 _QUERY_ARG_STOPWORDS = frozenset(

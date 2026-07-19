@@ -68,7 +68,7 @@ Ship whatever's needed to make `DocumentAcl` a real, reachable feature:
 
 If a shared knowledge base is the permanent intended design (every authenticated user sees every
 document — which matches the product's current behavior and every other subsystem's assumptions,
-e.g. `tool_exemplars`/`business_data` views have no per-tenant concept either):
+e.g. `tool_exemplars`/`data` views have no per-tenant concept either):
 
 - Drop `DocumentAcl`/`DocumentAclPrincipalType` from `storages/postgres/models.py`, generate the
   Alembic migration to drop the table (`just db-makemigration`), and remove the `principal_ids`

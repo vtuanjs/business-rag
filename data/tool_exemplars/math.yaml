@@ -1,0 +1,16 @@
+domain: math
+description: >
+  Exact numeric computation — evaluating an arithmetic expression
+  (percentages, growth rates, totals, unit conversions) rather than
+  estimating it. Not symbolic algebra or equation solving.
+domain_exemplars:
+  - "What's the percentage change from 980 to 1250?"
+  - "Calculate 15% VAT on 4,800,000."
+  - "If revenue grew from 2.4M to 3.1M, what's the growth rate?"
+  - "What is the square root of 18225?"
+  - "Divide 47,500 by 12 and round to two decimals."
+tool_exemplars:
+  calculate:
+    - "Compute (1250 - 980) / 980 * 100"
+    - "How much is 2^16?"
+    - "What's the average of 12, 19, 31 and 44?"

@@ -11,7 +11,7 @@ pipeline in `src/retrieval/`, consumed by exactly one caller,
 returns up to 5 numbered, citable passages pulled from whatever's been
 ingested (see `docs/ingestion.md`). It's **unconditionally bound** on every
 chat call — not routed through the 2-layer tool router like
-`query_business_data` is — because grounding answers in the knowledge base is
+`query_data` is — because grounding answers in the knowledge base is
 the point of this whole backend, not an optional capability the model has to
 be steered toward.
 
@@ -248,6 +248,6 @@ harness measures production, not a lookalike.
   returns `"Search is temporarily unavailable."` as a last resort, since a
   tool must never raise into the model's tool loop.
 - **`search_documents` is unconditionally bound, not routed** — unlike
-  `query_business_data` (routed through the 2-layer exemplar router, ADR
+  `query_data` (routed through the 2-layer exemplar router, ADR
   0002), grounding in the knowledge base isn't a capability to select among
   others; it's assumed relevant to nearly every chat turn in a RAG backend.

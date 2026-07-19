@@ -1,7 +1,7 @@
 # 2-layer Tool Routing — explained by example
 
 > There is no per-task allowlist. Every chat call searches the **entire**
-> `ToolDomain` taxonomy — currently just `BUSINESS_DATA` — rather than a
+> `ToolDomain` taxonomy — `DATA`, `CALENDAR`, `MATH` — rather than a
 > task first being granted a fixed set of domains. `task_tools` is a narrow
 > escape hatch: set it to an explicit list of raw tool names and that call
 > **skips routing entirely** and binds exactly those tools (used by the
@@ -14,7 +14,7 @@
 
 Beyond the always-bound `search_documents` (hybrid retrieval over ingested
 documents), the backend can expose curated, read-only lookups over
-business data (`tools/business_data/`, `query_business_data`) and future
+business data (`tools/data/`, `query_data`) and future
 domains like it. The router's job is to decide, per query, whether one of
 those domains applies *before* binding its tools to the main LLM call — so
 the prompt doesn't have to carry every domain's tool schemas on every turn.
@@ -42,15 +42,15 @@ flowchart TD
 
     C --> D{Any candidates?}
     D -- "no (empty/unsynced catalog, DB/embedding error)" --> NOTFOUND["'Domain not found':\nbind ONLY search_documents\n+ inject CATEGORY_NOT_SUPPORTED_NOTICE\ninto the model's context"]
-    D -- "yes, e.g. ['business_data']" --> E["LAYER 1b: RouterModule (LLM, structured output)\npicks only among the narrowed candidates"]
+    D -- "yes, e.g. ['data']" --> E["LAYER 1b: RouterModule (LLM, structured output)\npicks only among the narrowed candidates"]
 
     E --> F{"domain_id valid?\n+ confidence >= threshold?"}
     F -- "null / hallucinated / low confidence / gateway error" --> NOTFOUND
-    F -- "OK, e.g. domain = BUSINESS_DATA" --> G["LAYER 2: embed(query) again, query\nai_tools WHERE domain_id='business_data'\nORDER BY cosine similarity\nLIMIT tool_retrieval_limit"]
+    F -- "OK, e.g. domain = DATA" --> G["LAYER 2: embed(query) again, query\nai_tools WHERE domain_id='data'\nORDER BY cosine similarity\nLIMIT tool_retrieval_limit"]
 
     G --> H{Any tool names returned?}
     H -- "no (DB/embedding error, empty catalog)" --> ESCONLY["'Layer 2 miss':\nbind ONLY search_documents\n(no notice — its presence is the signal)"]
-    H -- "yes, e.g. ['query_business_data']" --> I[resolve_tools + search_documents]
+    H -- "yes, e.g. ['query_data']" --> I[resolve_tools + search_documents]
 
     NOTFOUND --> Z["Main LLM binds directly, calls a tool if it wants\n— no sub-agent on any branch"]
     ESCONLY --> Z
@@ -86,7 +86,7 @@ if raw_tool_names:  # RagSettings.task_tools[CHAT] defaults to [] -> falsy
 ```
 
 This override only fires when explicitly set (tests, or a
-`TASK_TOOLS='{"chat": ["query_business_data"]}'`-style config) — not the
+`TASK_TOOLS='{"chat": ["query_data"]}'`-style config) — not the
 default behavior.
 
 ### Step 2 — Layer 1a: vector search over the whole `ai_tool_domains` table
@@ -98,14 +98,14 @@ embedding = await embed_text("What was our Q3 revenue broken down by region?")
 # LIMIT domain_retrieval_limit   -- default 3, no WHERE domain_id IN (...)
 ```
 
-Result: `["business_data"]` — a candidate list, not yet a decision. An
+Result: `["data"]` — a candidate list, not yet a decision. An
 empty/unsynced/errored catalog returns `[]` and jumps straight to the
 "domain not found" branch (step 4a) without calling `RouterModule`.
 
 ### Step 3 — Layer 1b: `RouterModule` confirms (structured output)
 
 ```json
-{"reasoning": "This asks for a revenue figure from business data...", "domain_id": "business_data", "confidence": 0.92}
+{"reasoning": "This asks for a revenue figure from business data...", "domain_id": "data", "confidence": 0.92}
 ```
 
 `confidence >= router_confidence_threshold` (default 0.6) and `domain_id`
@@ -124,11 +124,11 @@ model decides whether to use `search_documents` or answer directly.
 ### Step 4b — Domain confirmed → Layer 2
 
 ```python
-# SELECT name FROM ai_tools WHERE domain_id = 'business_data'
+# SELECT name FROM ai_tools WHERE domain_id = 'data'
 # ORDER BY embedding <=> :query_embedding LIMIT tool_retrieval_limit
 ```
 
-Tools found → `[query_business_data, search_documents]`. None found
+Tools found → `[query_data, search_documents]`. None found
 (empty/errored catalog) → just `[search_documents]`, no notice.
 
 ## 3. Why two catalogs need syncing (`just sync-tools`)

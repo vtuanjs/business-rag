@@ -11,16 +11,16 @@ per-deployment schema to design against generically.
 
 ## Decision
 
-`tools.business_data` implements one tool, `query_business_data(view_name, filters)`, against a
-code-defined registry (`tools.business_data.registry.BUSINESS_DATA_VIEWS`) of `ViewSpec`s — each
+`tools.data` implements one tool, `query_data(view_name, filters)`, against a
+code-defined registry (`tools.data.registry.DATA_VIEWS`) of `ViewSpec`s — each
 a fixed, hand-authored `SELECT` plus an explicit allowlist of filter columns. The model can only
 choose a `view_name` and supply `column: value` equality filters checked against that view's
 allowlist; the SQL text itself is never model-generated or string-concatenated with caller input
 — filters are always bound parameters.
 
 The registry ships empty: this project has no assumed business schema. An operator extends
-`BUSINESS_DATA_VIEWS` with their own real tables/views, then runs `just sync-tools` to register
-it with the 2-layer tool router (`ToolDomain.BUSINESS_DATA`) same as any other tool domain.
+`DATA_VIEWS` with their own real tables/views, then runs `just sync-tools` to register
+it with the 2-layer tool router (`ToolDomain.DATA`) same as any other tool domain.
 
 ## Consequences
 
@@ -34,5 +34,5 @@ it with the 2-layer tool router (`ToolDomain.BUSINESS_DATA`) same as any other t
   is a natural next step once a concrete deployment's data-access requirements are known — left
   open deliberately rather than guessed at.
 - Unlike `search_documents` (unconditionally bound on every chat call — the core RAG capability),
-  `query_business_data` is routed normally through the 2-layer router: it's optional, its
+  `query_data` is routed normally through the 2-layer router: it's optional, its
   usefulness depends entirely on whether an operator has registered any views.
