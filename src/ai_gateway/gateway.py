@@ -24,6 +24,7 @@ on the fallback/retry/circuit-breaker orchestration itself.
 import asyncio
 import logging
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, AsyncIterator, Sequence
@@ -91,6 +92,34 @@ class StreamChunk:
 
     text: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
+
+
+@dataclass(frozen=True)
+class LastCallUsage:
+    """Which model served the most recent successful `chat()`/`stream()` call
+    on this asyncio task, and its token counts — a lightweight side channel
+    for a caller (e.g. `RagFlow`) that wants to accumulate usage across a
+    turn's several gateway calls without `chat()`/`stream()` changing their
+    long-established return shape (a plain `AIMessage`/`BaseModel`, an
+    `AsyncIterator[StreamChunk]`), which every existing call site across the
+    business-domain packages depends on."""
+
+    model_id: str
+    input_tokens: int | None
+    output_tokens: int | None
+
+
+# contextvars, not a plain module global: concurrent chat turns (each its own
+# asyncio task, e.g. two threads streaming at once) must never see each
+# other's usage — same reasoning as `tools.documents.search`'s
+# `principal_ids_var`.
+_LAST_CALL_USAGE: ContextVar[LastCallUsage | None] = ContextVar("_last_call_usage", default=None)
+
+
+def get_last_call_usage() -> LastCallUsage | None:
+    """The `LastCallUsage` set by the most recent successful `chat()`/
+    `stream()` call on this task, or `None` if none has completed yet."""
+    return _LAST_CALL_USAGE.get()
 
 
 def _with_gateway_provider_metadata(invoke_kwargs: dict[str, Any], provider: str) -> dict[str, Any]:
@@ -285,6 +314,7 @@ class AIGateway:
                 if raw_usage
                 else usage_from_result(result)
             )
+            _LAST_CALL_USAGE.set(LastCallUsage(model_id, input_tokens, output_tokens))
             self._tracer.on_attempt(
                 CallEvent(
                     model_id,
@@ -428,6 +458,19 @@ class AIGateway:
 
             await breaker.record_success()
             logger.info("AI stream succeeded: model=%s", model_id)
+            # Provider `astream` usage_metadata is unreliable (see docstring),
+            # so a streamed call's usage falls back to the same character
+            # estimate `candidate_models` filters chains by, rather than
+            # leaving it unavailable to `LastCallUsage` callers entirely.
+            stream_input_tokens, stream_output_tokens = (
+                usage_from_result(accumulated) if accumulated else (None, None)
+            )
+            if stream_input_tokens is None:
+                stream_input_tokens = estimate_tokens(chars)
+            if stream_output_tokens is None:
+                output_text = result_text(accumulated) if accumulated else None
+                stream_output_tokens = estimate_tokens(len(output_text)) if output_text else 0
+            _LAST_CALL_USAGE.set(LastCallUsage(model_id, stream_input_tokens, stream_output_tokens))
             self._tracer.on_attempt(
                 CallEvent(
                     model_id,

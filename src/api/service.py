@@ -296,6 +296,8 @@ async def stream_chat_events(
     config = {"configurable": {"thread_id": thread_id}, "callbacks": trace_callbacks()}
 
     final_messages: list[BaseMessage] | None = None
+    total_tokens_used: int | None = None
+    context_window: int | None = None
     streamed_tokens = False
     try:
         # One trace_sessions row per turn (not per thread) — the thread_id
@@ -339,6 +341,10 @@ async def stream_chat_events(
                             for node_update in payload.values():
                                 if "messages" in node_update:
                                     final_messages = node_update["messages"]
+                                if "total_tokens_used" in node_update:
+                                    total_tokens_used = node_update["total_tokens_used"]
+                                if "context_window" in node_update:
+                                    context_window = node_update["context_window"]
                     break
                 except RETRIABLE_CHECKPOINT_ERRORS as exc:
                     if streamed_tokens or attempt >= _MAX_CHECKPOINT_RETRIES:
@@ -346,6 +352,8 @@ async def stream_chat_events(
                     delay = exponential_backoff_delay(_CHECKPOINT_RETRY_BASE_SECONDS, attempt)
                     attempt += 1
                     final_messages = None
+                    total_tokens_used = None
+                    context_window = None
                     logger.warning(
                         "checkpoint connection lost before any token (attempt %d/%d), "
                         "retrying turn for thread %s in %.2fs: %s",
@@ -370,7 +378,16 @@ async def stream_chat_events(
         for chunk in _CHUNK_RE.findall(content):
             yield {"event": SSEEventType.TOKEN, "data": chunk}
     logger.debug("stream_chat_events: emitting done event")
-    yield {"event": SSEEventType.DONE, "data": json.dumps({})}
+    # `context_window` is only ever set once a model has actually answered on
+    # this thread (RagFlow._finalize_usage) — omitted (not zero) until then,
+    # so the client can tell "no data yet" apart from "0-token window".
+    done_payload: dict = {}
+    if context_window is not None:
+        done_payload["context_usage"] = {
+            "used": total_tokens_used or 0,
+            "total": context_window,
+        }
+    yield {"event": SSEEventType.DONE, "data": json.dumps(done_payload)}
 
 
 async def list_chat_threads(

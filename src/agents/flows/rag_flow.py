@@ -24,7 +24,14 @@ from observability.otel import (
 )
 from agents.state import RagState
 from status import StatusStage, emit_status, emit_token
-from ai_gateway import AIGateway, GatewayError, get_gateway
+from ai_gateway import (
+    AIGateway,
+    GatewayError,
+    context_window_for,
+    estimate_tokens,
+    get_gateway,
+    get_last_call_usage,
+)
 from ai_gateway.guardrails import GUARDRAIL_REGISTRY, GuardrailName, resolve_guardrails
 from pkg.utils import short_hash
 from settings import get_settings
@@ -79,6 +86,43 @@ class RagFlow:
         # flow's gateway so its Layer-1 router call rides the same fallback
         # chain (and the same stub in tests).
         self.tool_router = ToolRouter(gateway=self.gateway)
+        # Which model actually answered this turn (post-fallback) — read via
+        # `_track_answering_model` right after each gateway call, used only to
+        # resolve `context_window` in `_finalize_usage` below.
+        self._last_model_id: str | None = None
+
+    def _track_answering_model(self) -> None:
+        """Record which model served the latest `chat()`/`stream()` call this
+        turn — must be called immediately after each such call, before
+        another gateway call on this task overwrites
+        `ai_gateway.get_last_call_usage()`'s contextvar. Only the model id is
+        used (for `context_window` below); token counts come from the
+        conversation's own content, not provider billing — see
+        `_finalize_usage`."""
+        usage = get_last_call_usage()
+        if usage is not None:
+            self._last_model_id = usage.model_id
+
+    def _finalize_usage(self, history: list, produced: list) -> None:
+        """Recomputes `state.total_tokens_used` from scratch every turn — an
+        estimate of the whole thread's content (every user turn plus every
+        assistant reply, `history` plus this turn's newly `produced`
+        messages) — rather than summing each gateway call's provider-billed
+        input/output tokens: a call's billed input already includes the
+        entire history as its prompt, so summing across calls (let alone
+        across turns) would multiply-count the same messages instead of
+        measuring the conversation's actual size. `context_window` is the
+        last-answering model's published context-window ceiling — the
+        denominator `total_tokens_used` is approaching."""
+        content_messages = [*history, *produced]
+        chars = sum(
+            len(self._content_text(m.content))
+            for m in content_messages
+            if isinstance(m, (HumanMessage, AIMessage))
+        )
+        self.state.total_tokens_used = estimate_tokens(chars)
+        if self._last_model_id is not None:
+            self.state.context_window = context_window_for(self._last_model_id)
 
     @observe(name="chat_reply", kind=SpanKind.CHAT)
     async def chat_reply(self, *, config: dict | None = None) -> list[BaseMessage]:
@@ -203,6 +247,7 @@ class RagFlow:
                     # on a tiny Ollama model) — degrade to plain chat.
                     logger.warning("No tool-capable model in chain; answering without tools")
                     break
+                self._track_answering_model()
                 requested_calls = getattr(reply, "tool_calls", None)
                 if round_num == 0 and selection.domain_matched:
                     # Deterministic, judge-free quality signal: on a confident
@@ -274,6 +319,7 @@ class RagFlow:
                 update_current_observation(
                     input=query, output=self._content_text(final_reply.content)
                 )
+                self._finalize_usage(history, [*produced, final_reply])
                 return [*produced, final_reply]
 
         # Round budget exhausted (or no tools granted): final answer, no tools.
@@ -298,8 +344,10 @@ class RagFlow:
         except GatewayError:
             logger.warning("Final post-tool-loop gateway call failed; no model available")
             raise
+        self._track_answering_model()
         final = AIMessage(content="".join(chunks))
         update_current_observation(input=query, output=self._content_text(final.content))
+        self._finalize_usage(history, [*produced, final])
         return [*produced, final]
 
     async def _stream_round(
@@ -331,6 +379,7 @@ class RagFlow:
                 emit_token(chunk.text)
             if chunk.tool_calls is not None:
                 tool_calls = chunk.tool_calls
+        self._track_answering_model()
         return AIMessage(content="".join(chunks), tool_calls=tool_calls)
 
     async def _resolve_chat_tools(self, history: list) -> ToolSelection:

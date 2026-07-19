@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ClipboardEvent } from "react";
-import { Button, Flex, message as messageApi, Tooltip, Typography } from "antd";
+import { Button, Flex, message as messageApi, Progress, Tooltip, Typography } from "antd";
 import { ArrowUpOutlined, CopyOutlined, LikeOutlined, PaperClipOutlined } from "@ant-design/icons";
 import Markdown from "../../../components/common/Markdown";
 import { useChatThreads } from "../_logic/useChatThreads";
@@ -36,13 +36,16 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
     setActiveThreadId,
     refreshThreads,
   } = chatThreads;
-  const { send, sending, status } = useChatStream({
+  const { send, sending, status, contextUsage } = useChatStream({
     threadId,
     setActiveThreadId,
     messages,
     setMessages,
     onSent: refreshThreads,
   });
+  const contextPercent = contextUsage
+    ? Math.min(100, Math.round((contextUsage.used / contextUsage.total) * 100))
+    : 0;
   const image = useImageAttachment();
   const { isDragging, dropHandlers } = useImageDropZone(image);
 
@@ -188,16 +191,35 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
               }
             }}
           />
-          <Button
-            type="primary"
-            shape="circle"
-            className="chat-send-btn"
-            aria-label="Send"
-            icon={<ArrowUpOutlined />}
-            onClick={handleSend}
-            loading={sending || image.uploading}
-            disabled={!input.trim()}
-          />
+          <Tooltip
+            title={
+              contextUsage
+                ? `Context used: ${contextUsage.used.toLocaleString()} / ${contextUsage.total.toLocaleString()} tokens (${contextPercent}%)`
+                : "Context usage: no reply yet this thread"
+            }
+            trigger={["hover", "click"]}
+          >
+            <span className="chat-send-wrap">
+              <Progress
+                type="circle"
+                percent={contextPercent}
+                size={40}
+                showInfo={false}
+                strokeWidth={6}
+                className="chat-send-ring"
+              />
+              <Button
+                type="primary"
+                shape="circle"
+                className="chat-send-btn"
+                aria-label="Send"
+                icon={<ArrowUpOutlined />}
+                onClick={handleSend}
+                loading={sending || image.uploading}
+                disabled={!input.trim()}
+              />
+            </span>
+          </Tooltip>
         </div>
       </div>
     </Flex>

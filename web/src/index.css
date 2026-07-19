@@ -283,6 +283,23 @@ body {
   flex-shrink: 0;
 }
 
+.chat-send-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+}
+
+.chat-send-ring {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+}
+
 .chat-input-textarea {
   flex: 1;
   resize: none;

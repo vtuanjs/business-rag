@@ -10,7 +10,14 @@ from langchain_core.messages import (
 )
 from pydantic import BaseModel
 
-from ai_gateway import AIGateway, AllProvidersFailedError, GatewayError, image_content_block
+from ai_gateway import (
+    AIGateway,
+    AllProvidersFailedError,
+    GatewayError,
+    context_window_for,
+    get_last_call_usage,
+    image_content_block,
+)
 from ai_gateway.client_factory import structured_output_method
 from ai_gateway.providers import Provider
 from ai_gateway.settings import Settings
@@ -123,6 +130,56 @@ async def test_primary_model_succeeds():
     gateway = make_gateway(clients)
     result = await gateway.chat("hi", model_chain=["openai:gpt-4o-mini"])
     assert result.content == "hello"
+
+
+async def test_chat_sets_last_call_usage_from_the_succeeding_model():
+    clients = {
+        "openai:gpt-4o-mini": FakeClient(
+            reply="hi there",
+            usage_metadata={"input_tokens": 12, "output_tokens": 3, "total_tokens": 15},
+        )
+    }
+    gateway = make_gateway(clients)
+    await gateway.chat("hi", model_chain=["openai:gpt-4o-mini"])
+    usage = get_last_call_usage()
+    assert usage is not None
+    assert usage.model_id == "openai:gpt-4o-mini"
+    assert usage.input_tokens == 12
+    assert usage.output_tokens == 3
+
+
+async def test_chat_sets_last_call_usage_to_the_fallback_model_that_actually_succeeded():
+    clients = {
+        "openai:gpt-4o-mini": FakeClient(failures=1),
+        "anthropic:claude-haiku-4-5": FakeClient(
+            reply="fallback reply",
+            usage_metadata={"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+        ),
+    }
+    gateway = make_gateway(clients)
+    await gateway.chat("hi", model_chain=["openai:gpt-4o-mini", "anthropic:claude-haiku-4-5"])
+    usage = get_last_call_usage()
+    assert usage is not None
+    assert usage.model_id == "anthropic:claude-haiku-4-5"
+
+
+async def test_stream_sets_last_call_usage_estimated_when_provider_omits_it():
+    clients = {"openai:gpt-4o-mini": FakeClient(stream_chunks=["hello ", "world"])}
+    gateway = make_gateway(clients)
+    async for _ in gateway.stream("x" * 400, model_chain=["openai:gpt-4o-mini"]):
+        pass
+    usage = get_last_call_usage()
+    assert usage is not None
+    assert usage.model_id == "openai:gpt-4o-mini"
+    # No usage_metadata on the streamed chunks — falls back to the same
+    # character-count estimate candidate_models filters chains by.
+    assert usage.input_tokens is not None and usage.input_tokens > 0
+    assert usage.output_tokens is not None and usage.output_tokens > 0
+
+
+def test_context_window_for_known_and_unknown_model():
+    assert context_window_for("anthropic:claude-haiku-4-5") == 200_000
+    assert context_window_for("ollama:some-unlisted-model") is None
 
 
 async def test_chat_tags_call_with_gateway_provider_without_overwriting_caller_config():

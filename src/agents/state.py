@@ -25,6 +25,20 @@ class RagState(BaseModel):
     # past `keep_recent_turns` re-condenses turns already summarized on a
     # prior call.
     condensed_message_count: int = 0
+    # Estimated token size of the whole thread's content (every user turn
+    # plus every assistant reply) — the numerator the web UI's context-window
+    # ring divides by `context_window`. Recomputed from scratch each turn by
+    # RagFlow._finalize_usage (character-count estimate over `messages`), not
+    # summed from provider-billed per-call tokens: a call's billed input
+    # already includes the whole history as its prompt, so adding that across
+    # calls/turns would multiply-count the same messages instead of measuring
+    # the conversation's actual size.
+    total_tokens_used: int = 0
+    # The most recently used model's published context window (see
+    # ai_gateway.context_window_for), i.e. the ring's denominator. Persisted
+    # (not recomputed from context) so a client reconnecting mid-thread still
+    # gets a value without needing to know which model last answered.
+    context_window: int | None = None
 
     @model_validator(mode="after")
     def validate_has_message(self) -> "RagState":

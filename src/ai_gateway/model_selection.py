@@ -96,6 +96,17 @@ def fits_context_window(
     return prompt_tokens + (reserved or 0) <= window
 
 
+def context_window_for(model_id: str) -> int | None:
+    """`model_id`'s published context window (`MODEL_CONTEXT_WINDOW`), or
+    `None` if unrecognized/undeclared — for surfacing "how full is the
+    context window" to a caller, distinct from `fits_context_window`'s bool
+    (used only to filter the fallback chain)."""
+    model_enum = model_enum_or_none(model_id)
+    if model_enum is None:
+        return None
+    return MODEL_CONTEXT_WINDOW.get(model_enum)
+
+
 def resolve_chain_name(
     model_chain: Sequence[str] | None, settings: Settings
 ) -> ModelChainName | None:
