@@ -105,9 +105,12 @@ _DOCUMENT_PIN_SCORE = "document_pin_event"
 _ASK_FOCUS_NOTICE_TEMPLATE = (
     "First, answer the user's question in full using the search results above, with "
     "citations as usual — this notice does not replace that answer. Then, the user's recent "
-    "questions appear focused on the document '{title}'; after answering, naturally ask "
-    "whether they'd like you to focus answers on this document only for the rest of the "
-    "conversation (they can say to keep it broad, or add more documents later)."
+    "questions appear focused on the document '{title}'. After answering, tell them — as a "
+    "plain statement, not a yes/no question — that you'll focus your answers on this "
+    "document for the rest of the conversation, and that they can just say so if they want "
+    "to add more documents or broaden it back out. For example: \"I'll focus on this "
+    "document — let me know if you'd like to add more.\" Do not phrase it as a question "
+    "asking for permission."
 )
 
 # Appended verbatim to the final answer the turn a document is actually
