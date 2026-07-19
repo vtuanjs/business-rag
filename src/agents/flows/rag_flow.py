@@ -206,7 +206,14 @@ class RagFlow:
         # var starts `None` each turn and is read after each round's tool
         # calls by `_handle_document_focus`.
         search_document_ids_var.set(self.state.document_ids or None)
-        search_document_focus_var.set(None)
+        # A fresh mutable list, not `None` — `search_documents` runs via
+        # `tool.ainvoke`, which LangChain executes as a new asyncio Task on a
+        # *copied* context (`coro_with_context`), so a `.set()` inside the
+        # tool call would rebind the variable only in that copy and never
+        # reach this flow. `_search` appends to this same list object
+        # in-place instead, which a copied binding still sees (see
+        # `tools.documents.search.document_focus_var`'s docstring).
+        search_document_focus_var.set([])
         self._document_pin_note_pending = False
         # Drop an adjacent duplicate human turn (a Hatchet Replay re-runs a
         # finished turn and appends a second copy rather than overwriting it,
@@ -697,8 +704,8 @@ class RagFlow:
 
     def _handle_document_focus(self, messages: list, query: str) -> None:
         """Stay-on-document: react to whatever `search_documents` flagged
-        via `search_document_focus_var` this round (`None` if it wasn't
-        called, or found nothing confident and new).
+        via `search_document_focus_var` this round (the container is empty
+        if it wasn't called, or found nothing confident and new).
 
         A candidate already in `self.state.document_ids` is a no-op — it's
         already pinned. Otherwise: if it's the same candidate the previous
@@ -714,9 +721,11 @@ class RagFlow:
         settings = get_settings()
         if not settings.document_pinning_enabled:
             return
-        signal = search_document_focus_var.get()
+        container = search_document_focus_var.get()
+        signal = container[-1] if container else None
         if signal is None or signal.document_id in self.state.document_ids:
             return
+        container.clear()  # consumed — don't reprocess in a later round this turn
         if self.state.pending_document_id == signal.document_id:
             confirmed = is_affirmative_reply(query)
             streak = self.state.pending_document_streak + 1

@@ -63,17 +63,28 @@ document_ids_var: ContextVar[list[str] | None] = ContextVar(
 class DocumentFocusSignal:
     """A confident single-document match not yet in the thread's pin — the
     "stay on document" candidate `RagFlow._handle_document_focus` decides
-    whether to ask about or auto-pin. Set by `_search` at most once per call;
-    `None` (the contextvar default) means nothing new to report this turn."""
+    whether to ask about or auto-pin."""
 
     document_id: str
     title: str | None
 
 
 # Carries this call's focus candidate (if any) back out to the flow — see
-# `DocumentFocusSignal`. Reset to `None` at the top of every turn by
-# `RagFlow.chat_reply`, same lifetime as `principal_ids_var`.
-document_focus_var: ContextVar[DocumentFocusSignal | None] = ContextVar(
+# `DocumentFocusSignal`. Holds a *mutable list*, not a plain value, and
+# deliberately never `.set()` after the turn's initial `[]` — `search_documents`
+# is invoked via `tool.ainvoke`, and LangChain's tool-calling machinery
+# (`langchain_core.runnables.utils.coro_with_context`) runs the tool's
+# coroutine as a *new asyncio Task bound to a copied context*
+# (`contextvars.copy_context()` + `asyncio.create_task(coro, context=...)`).
+# `ContextVar.set()` inside that task rebinds the variable only in that
+# task's copied context — invisible to the flow's original context once the
+# tool call returns, so a `_search` that `.set()` a fresh signal would leak
+# it nowhere and `RagFlow._handle_document_focus` would always see `None`.
+# Appending to the *same list object* both contexts already point to sidesteps
+# that: `copy_context()` copies the variable *binding*, not the object it
+# refers to, so a mutation is visible through either binding. Reset to a
+# fresh `[]` at the top of every turn by `RagFlow.chat_reply`.
+document_focus_var: ContextVar[list[DocumentFocusSignal] | None] = ContextVar(
     "search_documents_focus_signal", default=None
 )
 
@@ -310,8 +321,11 @@ async def _search(query: str) -> str:
             and reranked[0].rrf_score >= pin_confidence
         ):
             top_document_id = reranked[0].chunk.document_id
-            if not document_ids or top_document_id not in document_ids:
-                document_focus_var.set(
+            focus_container = document_focus_var.get()
+            if focus_container is not None and (
+                not document_ids or top_document_id not in document_ids
+            ):
+                focus_container.append(
                     DocumentFocusSignal(
                         document_id=top_document_id, title=titles.get(top_document_id)
                     )
@@ -360,7 +374,8 @@ async def _search(query: str) -> str:
             # unfiltered, and what (if anything) got flagged as a new focus
             # candidate — without this, a pin silently narrowing (or failing
             # to narrow) retrieval is invisible on the trace.
-            focus_signal = document_focus_var.get()
+            focus_container = document_focus_var.get()
+            focus_signal = focus_container[-1] if focus_container else None
             update_current_span(
                 metadata={
                     "document_pin_scope": json.dumps(document_ids) if document_ids else "none",
