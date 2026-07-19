@@ -35,15 +35,28 @@ _LANGGRAPH_CHECKPOINT_TABLES = {
     "checkpoint_migrations",
 }
 
-# `pg_partman`-managed child partitions of `trace_spans`/`trace_scores`
-# (ADR 0010) — e.g. `trace_spans_p20260710`, `trace_spans_default`. Only the
+# `pg_partman`-managed child partitions of `llm_usage`/`trace_scores`
+# (ADR 0021) — e.g. `llm_usage_p20260710`, `llm_usage_default`. Only the
 # partitioned *parent* tables are declared in `models.py`; the children are
 # DDL-only objects `partman` creates/drops on its own schedule, so
 # autogenerate must never propose dropping/altering them.
-_PARTMAN_CHILD_PATTERN = re.compile(r"^(trace_spans|trace_scores)_(p\d{8}|default)$")
+_PARTMAN_CHILD_PATTERN = re.compile(r"^(llm_usage|trace_scores)_(p\d{8}|default)$")
+
+
+# `chunks.tsv` is a Postgres *generated* `tsvector` column (+ its GIN index),
+# created by raw DDL in the extensions/partitioning migration because a
+# GENERATED ALWAYS AS expression has no SQLModel equivalent. It is therefore
+# absent from `models.py`, and autogenerate would propose dropping it on
+# every run.
+_GENERATED_COLUMNS = {("chunks", "tsv")}
+_GENERATED_INDEXES = {"ix_chunks_tsv"}
 
 
 def include_object(object, name, type_, reflected, compare_to):
+    if type_ == "column" and (getattr(object.table, "name", None), name) in _GENERATED_COLUMNS:
+        return False
+    if type_ == "index" and name in _GENERATED_INDEXES:
+        return False
     # goose_seed_revisions is goose's own tracking table for db/seed/*.sql
     # (see `just seed`) — not part of the app's schema, so autogenerate
     # must never propose dropping/altering it.
