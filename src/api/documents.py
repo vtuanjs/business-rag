@@ -1,18 +1,22 @@
 """Document ingestion endpoints: create a document (a container of one or
 more uploaded `/files/<key>` files), list/track documents, manage a document's
 files (sub-documents), and poll a job's status. The actual parse/chunk/embed
-pipeline (`ingestion.jobs.run_tracked_sync`) runs via `BackgroundTasks` with
-its own DB session — it outlives the request that triggers it. Each file's
-`IngestionJob` row is created synchronously (before its background task
-starts), so the triggering request can hand a job id straight back to the
-client instead of leaving it undiscoverable until the job finishes."""
+pipeline runs on the Hatchet worker, one task per file (`ingestion.tasks`) —
+not in this process, so a deploy or restart can't kill an upload mid-parse.
+Each file's `IngestionJob` row is created synchronously (before its task is
+dispatched), so the triggering request can hand a job id straight back to the
+client instead of leaving it undiscoverable until the job finishes.
+
+These routes therefore need a running worker (`just worker`) to make progress:
+with none registered, the engine parks `ingest-file` tasks as Queued and a
+document sits PENDING — the same operational contract chat already has under
+ADR 0020."""
 
 import logging
-import tempfile
 from datetime import date
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from api.schemas import (
     AddDocumentFilesRequest,
@@ -35,9 +39,9 @@ from ingestion.jobs import (
     create_pending_job,
     ensure_document_container,
     ensure_document_file,
-    run_tracked_sync,
 )
 from ingestion.sync import recompute_document_status
+from ingestion.tasks import IngestFileInput, ingest_file_task
 from middlewares import user_id_var
 from storages import (
     Document,
@@ -57,16 +61,7 @@ from storages import (
     get_ingestion_job_store_dep,
     get_uploaded_file_store,
 )
-from storages.postgres.models import IngestionJob, IngestionJobState
-from storages.postgres.session import new_session_factory
-from storages.postgres.store import (
-    PostgresChunkStore,
-    PostgresDocumentFileStore,
-    PostgresDocumentStore,
-    PostgresEntityStore,
-    PostgresFigureStore,
-    PostgresIngestionJobStore,
-)
+from storages.postgres.models import IngestionJob
 from storages.providers import get_object_store
 
 logger = logging.getLogger(__name__)
@@ -114,7 +109,7 @@ def _document_file_response(
     )
 
 
-async def _ingest_file_in_background(
+async def _queue_ingestion(
     *,
     document_id: str,
     document_file_id: str,
@@ -122,63 +117,22 @@ async def _ingest_file_in_background(
     job: IngestionJob,
     supersedes: str | None = None,
 ) -> None:
-    """Opens its own DB session (the triggering request has already returned)
-    and hydrates the uploaded object's bytes into a temp file for Docling to
-    parse (source_uri itself is a `/files/<key>` path, not a filesystem path).
-    `job` was already created synchronously by the request handler — this only
-    runs the pipeline for one file and finishes it.
+    """Dispatches one file's pipeline to the Hatchet worker (`ingestion.tasks`).
 
-    `supersedes` (an existing file id, pre-validated by the caller) is marked
-    replaced only *after* this file ingests successfully — never up-front. A
-    superseded file is excluded from retrieval immediately, so marking it
-    before its replacement is READY would open a window where neither is
-    retrievable, and a failed ingest would leave the knowledge base
-    permanently short a document."""
-    object_store = await get_object_store()
-    key = object_key_from_path(source_uri)
-    try:
-        data, _content_type = await object_store.get(key)
-    except Exception:  # noqa: BLE001 — nothing to ingest without the bytes
-        logger.exception("background ingestion: failed to fetch %s", source_uri)
-        async with new_session_factory()() as session:
-            await PostgresIngestionJobStore(session).finish(
-                job.id, state="FAILED", error="failed to fetch uploaded object"
-            )
-        return
-
-    with tempfile.NamedTemporaryFile(suffix=Path(key).suffix, delete=True) as tmp:
-        tmp.write(data)
-        tmp.flush()
-        async with new_session_factory()() as session:
-            document_store = PostgresDocumentStore(session)
-            document_file_store = PostgresDocumentFileStore(session)
-            document_file = await document_file_store.get(document_file_id)
-            if document_file is None:  # deleted between queueing and running
-                await PostgresIngestionJobStore(session).finish(
-                    job.id, state="FAILED", error="document file no longer exists"
-                )
-                return
-            finished = await run_tracked_sync(
-                document_file=document_file,
-                document_store=document_store,
-                document_file_store=document_file_store,
-                chunk_store=PostgresChunkStore(session),
-                figure_store=PostgresFigureStore(session),
-                entity_store=PostgresEntityStore(session),
-                object_store=object_store,
-                ingestion_job_store=PostgresIngestionJobStore(session),
-                parse_path=tmp.name,
-                job=job,
-            )
-            if supersedes and finished.state == IngestionJobState.DONE:
-                await document_file_store.mark_superseded(
-                    supersedes, superseded_by_id=document_file_id
-                )
-                await recompute_document_status(
-                    document_id,
-                    document_store=document_store,
-                    document_file_store=document_file_store,
-                )
+    `job` was already created synchronously by the request handler, so the
+    caller can hand back a pollable id in the same response — this only queues
+    the work. The dispatch itself is awaited (it's a fast enqueue, not the
+    pipeline), so a queue failure surfaces to the caller as a 5xx rather than
+    leaving a job row that nothing will ever pick up."""
+    await ingest_file_task.aio_run_no_wait(
+        IngestFileInput(
+            document_id=document_id,
+            document_file_id=document_file_id,
+            source_uri=source_uri,
+            job_id=job.id,
+            supersedes=supersedes,
+        )
+    )
 
 
 async def _register_files(
@@ -187,12 +141,11 @@ async def _register_files(
     source_uris: list[str],
     valid_from: date | None = None,
     supersedes: str | None = None,
-    background_tasks: BackgroundTasks,
     document_file_store: DocumentFileStore,
     ingestion_job_store: IngestionJobStore,
 ) -> list[tuple[DocumentFile, IngestionJob]]:
     """Creates a `DocumentFile` + tracking `IngestionJob` per source_uri and
-    queues one background ingestion task each. Returns the (file, job) pairs
+    dispatches one ingest task each. Returns the (file, job) pairs
     in request order. `valid_from` applies to every file in the batch.
 
     `supersedes` is handed to the *last* file's task only, so the replaced
@@ -213,8 +166,7 @@ async def _register_files(
             document_file_id=document_file.id,
             ingestion_job_store=ingestion_job_store,
         )
-        background_tasks.add_task(
-            _ingest_file_in_background,
+        await _queue_ingestion(
             document_id=document.id,
             document_file_id=document_file.id,
             source_uri=source_uri,
@@ -228,7 +180,6 @@ async def _register_files(
 @router.post("/documents", response_model=DocumentResponse, status_code=202)
 async def create_document(
     body: DocumentRequest,
-    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     document_store: DocumentStore = Depends(get_document_store_dep),
     document_file_store: DocumentFileStore = Depends(get_document_file_store_dep),
@@ -263,7 +214,6 @@ async def create_document(
         document=document,
         source_uris=body.source_uris,
         valid_from=body.valid_from,
-        background_tasks=background_tasks,
         document_file_store=document_file_store,
         ingestion_job_store=ingestion_job_store,
     )
@@ -313,7 +263,6 @@ async def list_document_files(
 async def add_document_files(
     document_id: str,
     body: AddDocumentFilesRequest,
-    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_admin),
     document_store: DocumentStore = Depends(get_document_store_dep),
     document_file_store: DocumentFileStore = Depends(get_document_file_store_dep),
@@ -353,7 +302,6 @@ async def add_document_files(
         source_uris=body.source_uris,
         valid_from=body.valid_from,
         supersedes=body.supersedes,
-        background_tasks=background_tasks,
         document_file_store=document_file_store,
         ingestion_job_store=ingestion_job_store,
     )
@@ -429,7 +377,6 @@ async def set_document_file_valid_from(
     document_id: str,
     file_id: str,
     body: SetValidFromRequest,
-    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_admin),
     document_file_store: DocumentFileStore = Depends(get_document_file_store_dep),
     ingestion_job_store: IngestionJobStore = Depends(get_ingestion_job_store_dep),
@@ -455,8 +402,7 @@ async def set_document_file_valid_from(
         document_file_id=file_id,
         ingestion_job_store=ingestion_job_store,
     )
-    background_tasks.add_task(
-        _ingest_file_in_background,
+    await _queue_ingestion(
         document_id=document_id,
         document_file_id=file_id,
         source_uri=document_file.source_uri,

@@ -17,143 +17,28 @@ from storages.postgres.models import (
     EntityRelation,
     Figure,
     IngestionJob,
-    IngestionJobState,
     UploadedFile,
 )
 
-from api import documents as documents_module
 
-
-async def test_ingest_file_in_background_passes_hydrated_parse_path(monkeypatch):
-    """Regression: `_ingest_file_in_background` must hand `run_tracked_sync` a
-    real local `parse_path` (the temp file it hydrated the uploaded blob into)
-    — not the `/files/<key>` reference, which Docling can't open (the source
-    of an early "No such file or directory" ingestion failure)."""
-    captured: dict = {}
-
-    class _FakeObjectStore:
-        async def get(self, key):
-            return b"# hello world", "text/markdown"
-
-    async def _fake_get_object_store():
-        return _FakeObjectStore()
-
-    class _FakeSession:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-    def _fake_session_factory():
-        return lambda: _FakeSession()
-
-    class _FakeFileStore:
-        def __init__(self, _session):
-            pass
-
-        async def get(self, file_id):
-            return DocumentFile(id=file_id, document_id="doc", source_uri="/files/k.md")
-
-    async def _fake_run_tracked_sync(**kwargs):
-        captured.update(kwargs)
-        with open(kwargs["parse_path"], "rb") as handle:
-            captured["contents"] = handle.read()
-        return None
-
-    monkeypatch.setattr(documents_module, "get_object_store", _fake_get_object_store)
-    monkeypatch.setattr(documents_module, "new_session_factory", _fake_session_factory)
-    monkeypatch.setattr(documents_module, "PostgresDocumentStore", lambda s: object())
-    monkeypatch.setattr(documents_module, "PostgresDocumentFileStore", _FakeFileStore)
-    monkeypatch.setattr(documents_module, "PostgresChunkStore", lambda s: object())
-    monkeypatch.setattr(documents_module, "PostgresFigureStore", lambda s: object())
-    monkeypatch.setattr(documents_module, "PostgresEntityStore", lambda s: object())
-    monkeypatch.setattr(documents_module, "PostgresIngestionJobStore", lambda s: object())
-    monkeypatch.setattr(documents_module, "run_tracked_sync", _fake_run_tracked_sync)
-
-    job = IngestionJob(id="job", document_id="doc", document_file_id="file")
-    await documents_module._ingest_file_in_background(
-        document_id="doc", document_file_id="file", source_uri="/files/k.md", job=job
+async def test_queue_ingestion_dispatches_one_task_per_file(
+    client, auth_headers, stub_ingest_dispatch
+):
+    """`POST /documents` must hand each file to the worker (ADR 0020) rather
+    than running it in this process — with the job id it already wrote, so the
+    task works off the row the caller is handed to poll."""
+    response = await client.post(
+        "/documents",
+        json={"source_uris": ["/files/a-key", "/files/b-key"]},
+        headers=auth_headers,
     )
+    assert response.status_code == 202
 
-    assert captured["parse_path"] is not None
-    assert not captured["parse_path"].startswith("/files/")
-    assert captured["contents"] == b"# hello world"
-
-
-async def _run_background_ingest(monkeypatch, *, job_state, supersedes):
-    """Drives `_ingest_file_in_background` with `run_tracked_sync` stubbed to
-    a given outcome, returning the `mark_superseded` calls it made."""
-    marked: list[tuple] = []
-
-    class _FakeObjectStore:
-        async def get(self, key):
-            return b"# body", "text/markdown"
-
-    async def _fake_get_object_store():
-        return _FakeObjectStore()
-
-    class _FakeSession:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-    class _FakeFileStore:
-        def __init__(self, _session):
-            pass
-
-        async def get(self, file_id):
-            return DocumentFile(id=file_id, document_id="doc", source_uri="/files/k.md")
-
-        async def mark_superseded(self, file_id, *, superseded_by_id):
-            marked.append((file_id, superseded_by_id))
-            return None
-
-    async def _fake_run_tracked_sync(**kwargs):
-        return IngestionJob(id="job", document_id="doc", document_file_id="new", state=job_state)
-
-    async def _noop_recompute(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(documents_module, "get_object_store", _fake_get_object_store)
-    monkeypatch.setattr(documents_module, "new_session_factory", lambda: lambda: _FakeSession())
-    monkeypatch.setattr(documents_module, "PostgresDocumentStore", lambda s: object())
-    monkeypatch.setattr(documents_module, "PostgresDocumentFileStore", _FakeFileStore)
-    monkeypatch.setattr(documents_module, "PostgresChunkStore", lambda s: object())
-    monkeypatch.setattr(documents_module, "PostgresFigureStore", lambda s: object())
-    monkeypatch.setattr(documents_module, "PostgresEntityStore", lambda s: object())
-    monkeypatch.setattr(documents_module, "PostgresIngestionJobStore", lambda s: object())
-    monkeypatch.setattr(documents_module, "run_tracked_sync", _fake_run_tracked_sync)
-    monkeypatch.setattr(documents_module, "recompute_document_status", _noop_recompute)
-
-    job = IngestionJob(id="job", document_id="doc", document_file_id="new")
-    await documents_module._ingest_file_in_background(
-        document_id="doc",
-        document_file_id="new",
-        source_uri="/files/k.md",
-        job=job,
-        supersedes=supersedes,
-    )
-    return marked
-
-
-async def test_supersession_is_applied_only_after_a_successful_ingest(monkeypatch):
-    marked = await _run_background_ingest(
-        monkeypatch, job_state=IngestionJobState.DONE, supersedes="old"
-    )
-    assert marked == [("old", "new")]
-
-
-async def test_failed_ingest_leaves_the_old_file_live(monkeypatch):
-    """A superseded file is excluded from retrieval immediately, so marking it
-    on a failed ingest would drop the document from the knowledge base with no
-    replacement in place — the stale answer is the lesser evil."""
-    marked = await _run_background_ingest(
-        monkeypatch, job_state=IngestionJobState.FAILED, supersedes="old"
-    )
-    assert marked == []
+    assert [d.source_uri for d in stub_ingest_dispatch] == ["/files/a-key", "/files/b-key"]
+    assert all(d.job_id for d in stub_ingest_dispatch)
+    # Only the last file of a batch carries a supersede, so the replaced file
+    # is retired once — after the whole batch is in.
+    assert [d.supersedes for d in stub_ingest_dispatch] == [None, None]
 
 
 async def test_add_files_rejects_an_unknown_supersedes_id(
@@ -522,13 +407,9 @@ async def test_add_document_files_registers_rows(
         db_session_factory, fake_object_store
     )
 
-    async def _noop(**kwargs):
-        return None
-
-    # Don't run the real Docling pipeline in the background — just assert the
+    # The real pipeline never runs here: `stub_ingest_dispatch` (autouse)
+    # captures the dispatch instead of enqueueing it. This asserts the
     # rows/jobs get created and queued.
-    monkeypatch.setattr("api.documents._ingest_file_in_background", _noop)
-
     response = await client.post(
         f"/documents/{document_id}/files",
         json={"source_uris": ["/files/c-key"]},

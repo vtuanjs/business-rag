@@ -12,7 +12,7 @@ from api.platform_schemas import UploadedFileResponse
 from api.platform_settings import CONTENT_TYPE_EXTENSIONS, get_upload_settings
 from auth import get_current_user
 from middlewares import user_id_var
-from pkg.utils import uuid7
+from pkg.utils import FILES_PATH_PREFIX, uuid7
 from storages import (
     ObjectStore,
     UploadedFileStore,
@@ -22,8 +22,6 @@ from storages import (
 )
 
 router = APIRouter(tags=["platform"])
-
-FILES_PATH_PREFIX = "/files/"
 
 
 @router.get("/health")

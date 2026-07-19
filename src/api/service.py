@@ -38,8 +38,7 @@ from api.schemas import (
 )
 from observability.otel import open_session, score_current_trace, trace_callbacks
 from middlewares import request_id_var, thread_id_var, user_id_var
-from pkg.utils import exponential_backoff_delay, uuid7
-from api.platform import FILES_PATH_PREFIX
+from pkg.utils import exponential_backoff_delay, object_key_from_file_path, uuid7
 from storages import (
     ChatFeedbackStore,
     ChatThreadOwner,
@@ -105,9 +104,10 @@ DEFAULT_MESSAGE_PAGE_LIMIT = 30
 
 
 def object_key_from_path(path: str) -> str:
-    if not path.startswith(FILES_PATH_PREFIX):
+    key = object_key_from_file_path(path)
+    if key is None:
         raise HTTPException(status_code=400, detail=f"Invalid file path {path!r}")
-    return path.removeprefix(FILES_PATH_PREFIX)
+    return key
 
 
 def message_text(message: BaseMessage) -> str:

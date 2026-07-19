@@ -29,6 +29,7 @@ from evals.tasks import run_eval_case_task
 from experiments.tasks import run_canary_check
 from feedback.tasks import run_harvest
 from finetune.tasks import run_finetune_job_task
+from ingestion.tasks import ingest_file_task
 from observability.tasks import run_daily_stats, run_drift_detection
 from api.chat_task import chat_turn
 from api.runtime import install_postgres_checkpointer
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
 # engine by its decorator but never picked up, so it would queue forever.
 WORKER_TASKS = [
     chat_turn,
+    ingest_file_task,
     run_eval_case_task,
     run_retrieval_eval_run_task,
     run_finetune_job_task,

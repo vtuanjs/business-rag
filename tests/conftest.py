@@ -246,6 +246,35 @@ async def admin_headers(client, db_session_factory):
 
 
 @pytest.fixture(autouse=True)
+def stub_ingest_dispatch(monkeypatch):
+    """Capture `ingest-file` dispatches instead of enqueueing them on a real
+    engine, and yield the captured inputs so a test can assert what was queued.
+
+    Autouse for the same reason as `inline_chat_turn`: every `POST /documents`
+    now dispatches to the orchestrator (`ingestion.tasks`), so without this a
+    document test would try to reach a live Hatchet engine.
+
+    Unlike chat, the task is *not* run inline — the ingestion pipeline is
+    Docling plus a model call per chunk, which is exactly what the suite's
+    no-network rule forbids. Tests that need the pipeline's behavior drive
+    `ingestion.tasks._ingest_file` directly with stubbed stores.
+    """
+    from ingestion import tasks as ingestion_tasks
+
+    dispatched: list = []
+
+    class _Ref:
+        workflow_run_id = "test-ingest-run"
+
+    async def _dispatch(input, **kwargs):
+        dispatched.append(input)
+        return _Ref()
+
+    monkeypatch.setattr(ingestion_tasks.ingest_file_task, "aio_run_no_wait", _dispatch)
+    return dispatched
+
+
+@pytest.fixture(autouse=True)
 def inline_chat_turn(monkeypatch):
     """Run the chat task inline instead of enqueueing it on a real engine
     (ADR 0020), and replay what it streamed as the subscription.

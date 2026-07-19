@@ -26,6 +26,7 @@ from storages.interface import (
     FigureStore,
     FineTuneJobStore,
     IngestionJobStore,
+    IngestionStores,
     JobCheckpointStore,
     CircuitBreakerStore,
     CriteriaCatalogStore,
@@ -433,6 +434,26 @@ async def get_criteria_catalog_store() -> AsyncIterator[CriteriaCatalogStore]:
     request session, same shape as `get_prompt_catalog_store`."""
     async with new_session_factory()() as session:
         yield PostgresCriteriaCatalogStore(session)
+
+
+@asynccontextmanager
+async def get_ingestion_stores() -> AsyncIterator[IngestionStores]:
+    """Every store one ingestion run needs, over a **single** session — the
+    Hatchet ingest task (`ingestion.tasks`) runs outside any request, so it has
+    no `Depends(get_session)` to hang these off of. Bundled rather than six
+    separate context managers because the pipeline rolls the container
+    `Document.status` up from its files after writing chunks/figures/entities;
+    on separate sessions that recompute could read a sibling file's
+    half-committed state."""
+    async with new_session_factory()() as session:
+        yield IngestionStores(
+            document_store=PostgresDocumentStore(session),
+            document_file_store=PostgresDocumentFileStore(session),
+            chunk_store=PostgresChunkStore(session),
+            figure_store=PostgresFigureStore(session),
+            entity_store=PostgresEntityStore(session),
+            ingestion_job_store=PostgresIngestionJobStore(session),
+        )
 
 
 @asynccontextmanager

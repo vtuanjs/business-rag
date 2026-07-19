@@ -24,6 +24,7 @@ from sse_starlette.sse import EventSourceResponse
 from ai_gateway.settings import get_settings as get_gateway_settings
 from evals.retrieval_tasks import reconcile_stale_retrieval_eval_runs
 from evals.tasks import reconcile_stale_eval_runs
+from ingestion.tasks import reconcile_stale_ingestion_jobs
 from feedback.tasks import harvest_all
 from finetune import resync_finetuned_models
 from observability.otel import configure as configure_tracing
@@ -110,6 +111,14 @@ async def lifespan(app: FastAPI):
         await reconcile_stale_retrieval_eval_runs()
     except Exception:  # noqa: BLE001 — best-effort, must not block startup
         logger.exception("retrieval eval run reconciliation failed at startup")
+    # Same reasoning again for document ingestion, orphaned per file (one task
+    # per file — see `ingestion.tasks`). This one matters most of the three:
+    # an orphaned ingest leaves a document permanently absent from retrieval,
+    # where an orphaned eval only costs a result someone can re-run.
+    try:
+        await reconcile_stale_ingestion_jobs()
+    except Exception:  # noqa: BLE001 — best-effort, must not block startup
+        logger.exception("ingestion job reconciliation failed at startup")
     # Catch-up check for the daily-stats rollup (`observability.daily_stats`)
     # — the Hatchet cron (`observability.tasks`) owns the recurring 00:00
     # schedule, so this only covers the engine (or this deployment) having

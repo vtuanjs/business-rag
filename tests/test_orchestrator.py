@@ -83,6 +83,7 @@ class TestWorkerEntryComposition:
         names = {t.name for t in WORKER_TASKS}
         assert names == {
             "chat-turn",
+            "ingest-file",
             "eval-case",
             "retrieval-eval-run",
             "finetune-job",

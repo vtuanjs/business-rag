@@ -5,6 +5,7 @@ imported concretely, so a caller (or a test) can swap the backend without
 touching call sites. `storages.postgres` is the only implementation today.
 """
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Protocol, Sequence
 
@@ -796,6 +797,13 @@ class IngestionJobStore(Protocol):
 
     async def get_latest_for_document(self, document_id: str) -> IngestionJob | None: ...
 
+    # Backs the startup reconcile sweep (`ingestion.tasks`): a job still
+    # RUNNING long past `started_before` is orphaned (its worker *and* the
+    # engine died) rather than merely slow, so its file is re-queued.
+    async def list_stale_running(
+        self, *, started_before: datetime, limit: int
+    ) -> Sequence[IngestionJob]: ...
+
 
 class SessionStore(Protocol):
     """Contract for `trace_sessions` — one row per logical interaction, the
@@ -1263,3 +1271,21 @@ class DriftReportStore(Protocol):
     async def get(self, day: str) -> DriftReport | None: ...
 
     async def list_recent(self, *, limit: int) -> Sequence[DriftReport]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class IngestionStores:
+    """The six stores one ingestion run needs, bundled because they must share
+    a single session: the pipeline writes chunks/figures/entities and then
+    rolls the container `Document.status` up from its files, so splitting them
+    across sessions would let a status recompute read a sibling file's
+    half-committed state. Handed out by
+    `storages.providers.get_ingestion_stores` — the Hatchet ingest task has no
+    request-scoped session to hang `Depends` off of."""
+
+    document_store: DocumentStore
+    document_file_store: DocumentFileStore
+    chunk_store: ChunkStore
+    figure_store: FigureStore
+    entity_store: EntityStore
+    ingestion_job_store: IngestionJobStore

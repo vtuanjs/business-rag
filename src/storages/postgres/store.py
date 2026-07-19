@@ -42,6 +42,7 @@ from storages.postgres.models import (
     FineTuneJob,
     FineTuneJobStatus,
     IngestionJob,
+    IngestionJobState,
     LlmUsage,
     JobCheckpoint,
     EvalCaseResult,
@@ -1767,6 +1768,18 @@ class PostgresIngestionJobStore:
             .limit(1)
         )
         return result.first()
+
+    async def list_stale_running(
+        self, *, started_before: datetime, limit: int
+    ) -> Sequence[IngestionJob]:
+        result = await self._session.exec(
+            select(IngestionJob)
+            .where(IngestionJob.state == IngestionJobState.RUNNING)
+            .where(IngestionJob.started_at < started_before)
+            .order_by(sa.asc(IngestionJob.started_at))
+            .limit(limit)
+        )
+        return result.all()
 
 
 class PostgresSessionStore:

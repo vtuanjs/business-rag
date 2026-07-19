@@ -87,6 +87,23 @@ def naive_utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+FILES_PATH_PREFIX = "/files/"
+
+
+def object_key_from_file_path(path: str) -> str | None:
+    """`/files/<key>` → `<key>`, or `None` if `path` isn't that shape.
+
+    Lives here rather than in `api` because both sides of the ingestion
+    hand-off need it: the route validates the path before queueing a file, and
+    `ingestion.tasks` unwraps it again to fetch the bytes — and `ingestion`
+    sits below `api` in the import direction, so it can't reach the route's
+    copy. Returns `None` instead of raising so the HTTP layer owns the 400 and
+    `pkg` stays dependency-free."""
+    if not path.startswith(FILES_PATH_PREFIX):
+        return None
+    return path.removeprefix(FILES_PATH_PREFIX)
+
+
 def format_number(value: float) -> str:
     """Render a numeric tool result: whole values without a trailing `.0`,
     other floats trimmed to 10 significant digits. Handles arbitrarily large
