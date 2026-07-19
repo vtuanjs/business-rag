@@ -143,11 +143,6 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
             # A second, keyed vision fallback (Cerebras' only vision-capable
             # model) ahead of the terminal free/keyless one below.
             Provider.CEREBRAS.model_id(Model.CEREBRAS_GEMMA_4_31B),
-            # Terminal vision-only safety net (Ollama gpt-oss is text-only) —
-            # a free/keyless image-capable fallback, reached only if every
-            # keyed vision provider above fails; not a STANDARD-quality
-            # choice, just the last resort for an image-bearing call.
-            Provider.ANYAPI.model_id(Model.ANYAPI_GEMMA_4_26B_FREE),
             # Alibaba tail — the "plus"-class workhorses, newest first. The
             # two "-vl-" entries are the only Alibaba models an image-bearing
             # call can narrow to (MODEL_CAPABILITIES), so they give this
@@ -174,7 +169,6 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
             Provider.ANYAPI.model_id(Model.ANYAPI_GEMINI_2_5_PRO),
             Provider.OLLAMA.model_id(Model.OLLAMA_QWEN3_CODER_480B_CLOUD),
             Provider.GOOGLE_GENAI.model_id(Model.GEMINI_2_5_PRO),
-            Provider.ANYAPI.model_id(Model.ANYAPI_GEMMA_4_26B_FREE),
             # Alibaba tail — flagship/"max"-class ids and the strongest
             # reasoners in the catalog, since this tier's floor is quality.
             Provider.ALIBABA.model_id(Model.QWEN3_7_MAX),
