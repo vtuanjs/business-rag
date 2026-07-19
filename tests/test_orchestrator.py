@@ -130,3 +130,30 @@ class TestWorkerEntryComposition:
         with pytest.raises(StopAsyncIteration):
             await gen.__anext__()
         assert calls[-1] == "pool_close"
+
+
+class TestForceShutdown:
+    """`force_shutdown_on_shutdown_signal` decides whether SIGTERM reaps the
+    SDK's action-listener subprocess or drains in-flight tasks first. Draining
+    is what leaks orphaned listeners under `just worker`'s watchfiles reload
+    (see `HatchetSettings.hatchet_worker_force_shutdown`), so the wiring from
+    env to `ClientConfig` is worth pinning."""
+
+    def test_defaults_to_graceful_drain(self):
+        settings = HatchetSettings(_env_file=None)
+        assert settings.hatchet_worker_force_shutdown is False
+
+    def test_env_enables_force_shutdown(self, monkeypatch):
+        monkeypatch.setenv("HATCHET_WORKER_FORCE_SHUTDOWN", "true")
+        settings = HatchetSettings(_env_file=None)
+        assert settings.hatchet_worker_force_shutdown is True
+
+    def test_setting_reaches_client_config(self, monkeypatch):
+        from orchestrator import client, settings as orch_settings
+
+        for value in (True, False):
+            orch_settings.get_hatchet_settings.cache_clear()
+            monkeypatch.setenv("HATCHET_WORKER_FORCE_SHUTDOWN", "true" if value else "false")
+            config = client._build_config()
+            assert config.force_shutdown_on_shutdown_signal is value
+        orch_settings.get_hatchet_settings.cache_clear()

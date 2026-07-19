@@ -110,6 +110,10 @@ def _build_config() -> ClientConfig:
         # this ClientConfig is constructed by hand, which bypasses the nested
         # config's own env loading. "none" matches the insecure local engine.
         tls_config=ClientTLSConfig(strategy=settings.hatchet_client_tls_strategy),
+        # Reaps the action-listener subprocess on SIGTERM instead of draining
+        # in-flight tasks first — see `HatchetSettings.hatchet_worker_force_shutdown`
+        # for why the drain path leaks orphaned listeners under `just worker`.
+        force_shutdown_on_shutdown_signal=settings.hatchet_worker_force_shutdown,
         # Only override when set — otherwise leave the address the token's
         # own claims carry, which is right everywhere except the compose
         # network (see HatchetSettings.hatchet_client_host_port).

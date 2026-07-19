@@ -61,6 +61,19 @@ class HatchetSettings(BaseSettings):
     # Hatchet UI. Independent of the separate Jaeger export
     # (`OTEL_EXPORTER_OTLP_ENDPOINT`): a span can go to both, one, or neither.
     hatchet_otel_collector_enabled: bool = True
+    # Whether SIGTERM/SIGINT kills the worker immediately instead of draining
+    # in-flight tasks. Off in production, where draining is what lets a deploy
+    # finish the turns it already accepted. On under `just worker`, whose
+    # `watchfiles` reload signals only the parent `python -m orchestrator`: a
+    # graceful shutdown blocks on the in-flight task, watchfiles times out and
+    # SIGKILLs the parent, and the SDK's `multiprocessing` action listener is
+    # reparented to PID 1 still holding its gRPC stream. It then heartbeats
+    # forever against a stream the engine deactivated, so the engine keeps
+    # assigning it work that nothing executes — tasks sit RUNNING until their
+    # timeout. Forcing the exit runs `Worker._terminate_processes()`, which
+    # reaps the listener, so no reload can leak one. Safe for dev: Hatchet
+    # reassigns the killed task to the new worker.
+    hatchet_worker_force_shutdown: bool = False
 
 
 @lru_cache

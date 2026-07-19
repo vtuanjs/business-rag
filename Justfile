@@ -101,7 +101,11 @@ worker:
         echo "reaping orphaned hatchet listener $pid"
         kill -9 "$pid" 2>/dev/null || true
     done
-    uv run watchfiles "python -m orchestrator" src
+    # Force-kill on the reload SIGTERM so the action listener is reaped with
+    # its parent instead of being orphaned onto PID 1 — the leak the reaper
+    # above can only clean up after the fact. Dev-only: the in-flight task is
+    # reassigned by the engine, whereas a production worker wants the drain.
+    HATCHET_WORKER_FORCE_SHUTDOWN=true uv run watchfiles "python -m orchestrator" src
 
 # Mint a Hatchet API token for the default tenant and print it. Paste the
 # result into .env as HATCHET_CLIENT_TOKEN (then `just encrypt-env`) — the
