@@ -1,15 +1,15 @@
 """Text embeddings — a narrower capability than `AIGateway.chat`, kept as
 its own small module rather than a method on `AIGateway`: embedding calls
-are a different shape (`aembed_query`, not `ainvoke`) and, for the one
-caller today (the escalation tool domain's semantic-reuse check, a
-best-effort dedup side-channel), don't warrant the full
-circuit-breaker/retry/tracing machinery `AIGateway.chat` provides. `Provider
-SDKs imported ONLY inside ai_gateway` still applies — `embed_text` is the
-only place outside `client_factory`/`gateway` that touches a LangChain
-client directly.
+are a different shape (`aembed_query`, not `ainvoke`) and don't warrant the
+full circuit-breaker/retry/tracing machinery `AIGateway.chat` provides.
+`Provider SDKs imported ONLY inside ai_gateway` still applies — `embed_text`
+is the only place outside `client_factory`/`gateway` that touches a
+LangChain client directly.
 
-`embed_text` never raises: every caller treats a missing embedding as "skip
-the optional reuse check," not a hard failure.
+`embed_text` never raises: a retrieval channel or tool-routing layer treats
+a missing embedding as "degrade to no ranking," not a hard failure. The one
+exception is ingestion, which re-raises rather than persist a null vector
+(see `ingestion.sync`).
 """
 
 import asyncio

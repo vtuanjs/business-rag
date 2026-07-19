@@ -16,7 +16,7 @@ from pkg.utils import naive_utcnow, uuid7
 
 
 class UserType(StrEnum):
-    """Account role. `ADMIN` unlocks the `/admin` escalation-review surface
+    """Account role. `ADMIN` unlocks the `/admin` surface
     (`api.admin`, gated by `auth.get_current_admin`); everyone else
     is a plain `USER`. New registrations default to `USER` — an admin is
     seeded, not self-promoted (see `db/seed/`)."""

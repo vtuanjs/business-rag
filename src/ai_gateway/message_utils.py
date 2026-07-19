@@ -97,8 +97,8 @@ def wrap_tool_outputs(messages: Sequence[BaseMessage] | str) -> Sequence[BaseMes
     (a tool result that echoes back text containing an override phrase).
     Applied here, the single choke point every call passes through, rather
     than at each `ToolMessage`-constructing call site, so callers that reuse
-    a tool observation's raw `content` for other purposes (e.g. relaying an
-    escalation result verbatim to the user) are unaffected — only the copy
+    a tool observation's raw `content` for other purposes (e.g. relaying a
+    tool result verbatim to the user) are unaffected — only the copy
     sent to the provider is wrapped. Returns a new list; never mutates the
     caller's messages, for the same reason `apply_prompt_caching` doesn't."""
     if isinstance(messages, str):

@@ -114,27 +114,28 @@ class Model(str, Enum):
     # match MODEL_CAPABILITIES' defaults, so no explicit entry needed there.
     OLLAMA_GPT_OSS_20B_CLOUD = "gpt-oss:20b-cloud"
     OLLAMA_GPT_OSS_120B_CLOUD = "gpt-oss:120b-cloud"
-    # Qwen3-Coder on Ollama Cloud — the keyless STANDARD/HEAVY/escalation/
-    # router fallback slot previously held by OLLAMA_GPT_OSS_120B_CLOUD.
+    # Qwen3-Coder on Ollama Cloud — the keyless STANDARD/HEAVY/router
+    # fallback slot previously held by OLLAMA_GPT_OSS_120B_CLOUD.
     # DeepSeek-V3.1 (deepseek-v3.1:671b-cloud) was tried first — it's this
     # codebase's trusted strong-but-cheap tool/math reasoner elsewhere (leads
-    # HEAVY/escalation via Hyperbolic) — but Ollama Cloud gates it behind a
+    # HEAVY via Hyperbolic) — but Ollama Cloud gates it behind a
     # paid subscription (403 "this model requires a subscription" even with a
     # valid OLLAMA_API_KEY), which breaks the free-tier-fallback guarantee
     # this slot exists for (see ADR 0001). Verified live against this repo's
     # actual gateway (uv run against ai_gateway.gateway.AIGateway.chat, no
-    # test framework needed since nothing here touches the tutor-domain packages): on the
+    # test framework needed since nothing here touches the business-domain
+    # packages): on the
     # free tier, qwen3-coder:480b-cloud voluntarily called the right domain
     # tool 6/6 tries for both a math and a datetime prompt with no forced
     # tool_choice, and returned valid structured output 3/3 tries via
     # Ollama's "function_calling" method (the router's path) — gpt-oss:120b
     # matched it on structured output, but is what actually produced the
-    # forced-escalation CI failures this swap fixes: it answered simple
-    # math/date questions directly instead of voluntarily calling the tool.
+    # tool-compliance CI failures this swap fixes: it answered questions
+    # directly instead of voluntarily calling the tool.
     # That's what matters on this slot — Ollama silently ignores
     # tool_choice="required" (see chat_reply's round-0 nudge), so the model's
     # own willingness to call a tool is the only thing standing between it
-    # and a forced-escalation fallback.
+    # and an ungrounded answer.
     OLLAMA_QWEN3_CODER_480B_CLOUD = "qwen3-coder:480b-cloud"
     # Embedding model (not a chat model — used only via ai_gateway.embeddings,
     # never in a chat-completion model chain). A sentence-transformers model

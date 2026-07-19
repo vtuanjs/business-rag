@@ -21,7 +21,7 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
     env var per chain. `RagSettings.model_chain_for` looks a chain up by
     `ModelTier` (LIGHT/STANDARD/HEAVY resolve here directly, since a
     `ModelTier` member compares/hashes equal to the `ModelChainName` member
-    of the same name); ESCALATION/ROUTER are looked up the same way via
+    of the same name); ROUTER is looked up the same way via
     `RagSettings.task_model_chains`' defaults, kept here rather than in
     RagSettings so no feature-layer file references a Model/Provider name
     (see the architecture rule "feature libraries must not know model names
@@ -33,30 +33,33 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
     the tiers used to be nearly identical, which defeated the point of
     routing tasks by weight. The dividing line is what a chain is *allowed
     to fall to*, not just its primary. Each tier is tuned for its actual
-    consumer (the task(s) that resolve to it — ESCALATION/ROUTER have their
-    own chains below, so they're not sized against any tier's consumers):
-      LIGHT    — MEMORY (rolling chat-history summarization) only. A cheap
-                 compression task, so it leads with the cheapest capable
-                 model (Gemini Flash Lite); no weak 8B models, keyless Ollama
-                 + free-vision tail like the others. SambaNova/Mistral/
-                 Cloudflare/GitHub Models sit between Hyperbolic and
-                 the keyless Ollama entry (same reused per-provider model as
-                 their STANDARD-tier slot) for the same provider-diversity
-                 reason as ROUTER — a cheap, high-frequency task shouldn't
-                 collapse to the free-tier tail just because one provider is
-                 rate-limited.
-      STANDARD — CHAT, HINT, JUDGE. The workhorse quality tier: solid general
-                 reasoning, floor of Flash / Haiku / 70B / DeepSeek.
-      HEAVY    — SOLUTION (worked solutions) only. Leads GPT-4o, then
-                 *strong-but-cheap math* models (DeepSeek-V3, gpt-oss-120b)
+    consumer (the task(s) that resolve to it — ROUTER has its own chain
+    below, so it isn't sized against any tier's consumers):
+      LIGHT    — MEMORY, ROUTER, CONTEXTUALIZE, QUERY_EXPANSION,
+                 DOC_EXPANSION: cheap, high-frequency per-chunk/per-turn
+                 work, so it leads with the cheapest capable model (Gemini
+                 Flash Lite); no weak 8B models, keyless Ollama + free-vision
+                 tail like the others. SambaNova/Mistral/Cloudflare/GitHub
+                 Models sit between Hyperbolic and the keyless Ollama entry
+                 (same reused per-provider model as their STANDARD-tier slot)
+                 for the same provider-diversity reason as ROUTER — a cheap,
+                 high-frequency task shouldn't collapse to the free-tier tail
+                 just because one provider is rate-limited.
+      STANDARD — CHAT, JUDGE, CAPTION, ENTITY_EXTRACTION. The workhorse
+                 quality tier: solid general reasoning, floor of Flash /
+                 Haiku / 70B / DeepSeek.
+      HEAVY    — no task resolves here by weight; it's what
+                 `escalate_for_input_size` bumps STANDARD to past
+                 `WEIGHT_ESCALATION_TOKEN_THRESHOLD`. Leads GPT-4o, then
+                 strong-but-cheap reasoners (DeepSeek-V3, gpt-oss-120b)
                  deliberately AHEAD of the pricier flagships (Sonnet, Gemini
-                 Pro): DeepSeek-V3 is an excellent math reasoner at ~1/15th
-                 Sonnet's price, so for a math tutor that ordering is correct,
-                 not a cost bug — the flagships remain as later fallbacks.
+                 Pro) — those cost ~15x more for no gain on this workload and
+                 remain as later fallbacks, so the ordering is intentional,
+                 not a cost bug.
     No genuinely weak model (the old Llama-3.1-8B entries) appears in any of
     the three. Each Gemini slot also gets a native Provider.GOOGLE_GENAI entry
-    (Model.GEMINI_2_5_FLASH in STANDARD, Model.GEMINI_2_5_PRO in HEAVY/
-    ESCALATION) placed directly ahead of its ANYAPI_GEMINI_2_5_* counterpart —
+    (Model.GEMINI_2_5_FLASH in STANDARD, Model.GEMINI_2_5_PRO in HEAVY)
+    placed directly ahead of its ANYAPI_GEMINI_2_5_* counterpart —
     a direct Google AI Studio call skips AnyAPI's aggregator markup/hop, same
     "native provider wins when keyed, aggregator is the fallback" precedent as
     Cerebras/Groq/Hyperbolic vs. AnyAPI elsewhere in these chains. With no
@@ -71,15 +74,6 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
     the free Gemma vision model closes every chain as the last-resort
     image-capable fallback (the Ollama Cloud gpt-oss models are text-only).
 
-    ESCALATION drops ANYAPI_GEMMA_4_26B_FREE, the one entry in HEAVY that's a
-    genuinely weak free-tier model rather than a strong model that's merely
-    rate/credit-limited — every other HEAVY-tier task can tolerate landing on
-    it as a last resort, but an escalation answer that "succeeds" on a weak
-    model degrades silently (an incomplete/wrong derivation that still
-    returns 200, unlike every model ahead of it in the chain, which at least
-    fails loudly and falls through) — worse than the same question failing
-    over to the next stronger entry instead.
-
     ROUTER fires on every chat turn (high-frequency, latency-sensitive) to do
     one trivial thing — pick a tool domain and rate confidence — so it leads
     with the cheapest fast capable classifier (Gemini Flash Lite) instead of
@@ -91,7 +85,7 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
     terminal OpenRouter/Ollama entries (same per-provider model as their
     STANDARD-tier slot, reused rather than picking new ones) so a single
     provider's outage/rate-limit (e.g. Groq's daily TPD cap) doesn't collapse
-    routing straight to the degraded escalation-only fallback (ADR 0002) —
+    routing straight to the degraded search_documents-only fallback (ADR 0002) —
     observed happening live when ROUTER's only 4 entries exhausted after one
     rate-limited provider and one connection failure. Ollama Cloud stays the
     last entry regardless of how many providers precede it — it's the one
@@ -105,7 +99,7 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
     honors that — it returns the verdict as free-form prose (e.g. `null,
     0.9`) with no tool call, which the gateway's structured-output guard
     rejects, forcing a fall-through and ultimately degrading the router to
-    escalation-only (domain_matched=False) even for genuine compute
+    search_documents-only (domain_matched=False) even for genuine tool
     questions, and silently ignores tool_choice="required" in the main chat
     loop too. qwen3-coder:480b-cloud (verified live, see
     Model.OLLAMA_QWEN3_CODER_480B_CLOUD) complies reliably instead. LIGHT
@@ -192,30 +186,6 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
             Provider.ALIBABA.model_id(Model.QWEN3_VL_235B_A22B_INSTRUCT),
             Provider.ALIBABA.model_id(Model.QWEN_MAX),
         ],
-        ModelChainName.ESCALATION: [
-            Provider.OPENROUTER.model_id(Model.GPT_4O),
-            Provider.HYPERBOLIC.model_id(Model.HYPERBOLIC_DEEPSEEK_V3),
-            Provider.GROQ.model_id(Model.GROQ_GPT_OSS_120B),
-            Provider.CEREBRAS.model_id(Model.CEREBRAS_ZAI_GLM_4_7),
-            Provider.SAMBANOVA.model_id(Model.SAMBANOVA_DEEPSEEK_V3_1),
-            Provider.MISTRAL.model_id(Model.MISTRAL_LARGE),
-            Provider.CLOUDFLARE.model_id(Model.CLOUDFLARE_GPT_OSS_120B),
-            Provider.ANYAPI.model_id(Model.ANYAPI_CLAUDE_SONNET_5),
-            Provider.ANYAPI.model_id(Model.ANYAPI_GEMINI_2_5_PRO),
-            Provider.OLLAMA.model_id(Model.OLLAMA_QWEN3_CODER_480B_CLOUD),
-            Provider.GOOGLE_GENAI.model_id(Model.GEMINI_2_5_PRO),
-            # Same flagship-only Alibaba tail as HEAVY, minus the vision entry
-            # (escalation never carries an image) — every id here is a strong
-            # model that's merely quota-limited, which is what this chain
-            # requires (see the ESCALATION note above).
-            Provider.ALIBABA.model_id(Model.QWEN3_7_MAX),
-            Provider.ALIBABA.model_id(Model.QWEN3_MAX),
-            Provider.ALIBABA.model_id(Model.ALIBABA_DEEPSEEK_V4_PRO),
-            Provider.ALIBABA.model_id(Model.QWEN3_5_397B_A17B),
-            Provider.ALIBABA.model_id(Model.QWQ_PLUS),
-            Provider.ALIBABA.model_id(Model.QWEN_MAX),
-            Provider.GITHUB.model_id(Model.GPT_4O),
-        ],
         ModelChainName.ROUTER: [
             Provider.OPENROUTER.model_id(Model.GEMINI_2_5_FLASH_LITE),
             Provider.GROQ.model_id(Model.GROQ_LLAMA_3_3_70B),
@@ -258,7 +228,7 @@ class Settings(BaseSettings):
     # Native Google AI Studio key (Provider.GOOGLE_GENAI, langchain-google-genai)
     # — talks to Gemini directly instead of through the AnyAPI aggregator.
     # Placed ahead of the ANYAPI_GEMINI_2_5_FLASH/PRO entries in
-    # STANDARD/HEAVY/ESCALATION when set (see _default_model_chains); with no
+    # STANDARD/HEAVY when set (see _default_model_chains); with no
     # key, has_credentials skips it and those chains fall through to AnyAPI's
     # Gemini slugs as before.
     google_api_key: str = ""
@@ -523,7 +493,7 @@ class Settings(BaseSettings):
         """pydantic-settings replaces a dict field wholesale on override
         (env var, .env, or an init kwarg) rather than merging it key-by-key
         with the default — so `MODEL_CHAINS='{"heavy": [...]}'` would
-        otherwise silently drop light/standard/escalation/router/default
+        otherwise silently drop light/standard/router/default
         instead of overriding just "heavy". Merge any provided override on
         top of `_default_model_chains()` here instead, so each chain can
         still be overridden independently, matching the pre-consolidation
