@@ -7,6 +7,7 @@ real app uses — `storages.providers` still builds the Postgres-backed store,
 just on top of a swapped-out session."""
 
 import os
+from contextlib import asynccontextmanager
 
 # The settings that a server must never silently default (DB DSNs, the JWT
 # signing secret, the object-store endpoint/credentials, CORS, the paging
@@ -146,19 +147,32 @@ def _no_real_tool_routing_by_default(monkeypatch):
     flow calls it with no raw-tool-name override — which, unstubbed, would
     hit the real `embed_text` (loads the actual sentence-transformers model)
     and real Postgres catalog stores for every test that doesn't otherwise
-    exercise tool routing. Both `ToolDomainCatalogStore.retrieve` and
-    `ToolCatalogStore.retrieve` early-return `[]` when `embedding is None`,
-    before ever touching a session/query — so stubbing just `embed_text` to
-    return `None` makes routing deterministically degrade to "no domain
-    found" (escalation-only) everywhere, no real I/O, no need to also stub
-    the catalog-store providers. `tests/test_tool_router.py` monkeypatches
-    `embed_text` again with a real-vector stub to exercise actual routing,
-    which simply overrides this default within that test."""
+    exercise tool routing. `ToolCatalogStore.retrieve` early-returns `[]`
+    when `embedding is None`, before ever touching a session/query, so
+    stubbing `embed_text` to return `None` is enough to keep Layer 2 out of
+    real I/O. Layer 1's domain candidates are no longer embedding-ranked
+    (`ToolDomainCatalogStore.enabled_domain_ids` is a plain `SELECT`), so it
+    needs its own stub — an empty candidate list, which makes routing
+    deterministically degrade to "no domain found" (escalation-only)
+    everywhere, no real I/O. `tests/test_tool_router.py` monkeypatches
+    `embed_text` and `get_tool_domain_catalog_store` again with real stubs to
+    exercise actual routing, which simply overrides this default within that
+    test."""
 
     async def _no_embedding(_text: str):
         return None
 
     monkeypatch.setattr("tools.router.embed_text", _no_embedding)
+
+    @asynccontextmanager
+    async def _no_domain_candidates():
+        class _Store:
+            async def enabled_domain_ids(self, allowed_domain_ids):
+                return []
+
+        yield _Store()
+
+    monkeypatch.setattr("tools.router.get_tool_domain_catalog_store", _no_domain_candidates)
 
 
 @pytest.fixture
@@ -289,8 +303,6 @@ def inline_chat_turn(monkeypatch):
     they're produced). The event *sequence* — what these tests actually
     assert — is identical either way.
     """
-    from contextlib import asynccontextmanager
-
     from api import chat_task as chat_task_module
 
     # The task opens its own stores rather than receiving the route's
