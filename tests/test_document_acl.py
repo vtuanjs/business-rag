@@ -178,7 +178,9 @@ async def _stub_embed_query(query):
 
 
 def _dense_search_provider(captured):
-    async def _fake_dense_search(query, *, chunk_store, limit, principal_ids=None, embedding=None):
+    async def _fake_dense_search(
+        query, *, chunk_store, limit, document_ids=None, principal_ids=None, embedding=None
+    ):
         captured["dense_principal_ids"] = principal_ids
         return []
 
@@ -189,7 +191,7 @@ def _chunk_store_provider(captured):
     @asynccontextmanager
     async def cm():
         class _Store:
-            async def sparse_search(self, *, query, limit, principal_ids=None):
+            async def sparse_search(self, *, query, limit, document_ids=None, principal_ids=None):
                 captured["sparse_principal_ids"] = principal_ids
                 return []
 

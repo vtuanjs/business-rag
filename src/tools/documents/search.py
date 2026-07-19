@@ -5,6 +5,7 @@ the single place `tools/__init__.py` imports unconditionally.
 
 import json
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import date
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -47,6 +48,33 @@ from task_type import TaskType
 # default) means unscoped/internal — every document visible, no ACL join.
 principal_ids_var: ContextVar[list[tuple[str, str]] | None] = ContextVar(
     "search_documents_principal_ids", default=None
+)
+
+# The thread's current "stay on document" pin (empty/`None` = unrestricted).
+# Same contextvar shape and reason as `principal_ids_var` — set by
+# `agents.flows.rag_flow.RagFlow.chat_reply` before the tool loop, read here
+# to scope every retrieval channel to just these documents.
+document_ids_var: ContextVar[list[str] | None] = ContextVar(
+    "search_documents_document_ids", default=None
+)
+
+
+@dataclass(frozen=True)
+class DocumentFocusSignal:
+    """A confident single-document match not yet in the thread's pin — the
+    "stay on document" candidate `RagFlow._handle_document_focus` decides
+    whether to ask about or auto-pin. Set by `_search` at most once per call;
+    `None` (the contextvar default) means nothing new to report this turn."""
+
+    document_id: str
+    title: str | None
+
+
+# Carries this call's focus candidate (if any) back out to the flow — see
+# `DocumentFocusSignal`. Reset to `None` at the top of every turn by
+# `RagFlow.chat_reply`, same lifetime as `principal_ids_var`.
+document_focus_var: ContextVar[DocumentFocusSignal | None] = ContextVar(
+    "search_documents_focus_signal", default=None
 )
 
 _NAME = "search_documents"
@@ -217,6 +245,7 @@ async def _search(query: str) -> str:
     update_current_observation(input=query)
     principal_ids = principal_ids_var.get()
     settings = get_settings()
+    document_ids = document_ids_var.get() if settings.document_pinning_enabled else None
     try:
         # Query transformation runs first (its own LLM call) so its extra
         # queries can be dense-searched concurrently with the original inside
@@ -231,17 +260,62 @@ async def _search(query: str) -> str:
             chunk_store_factory=get_chunk_store,
             entity_store_factory=get_entity_store,
             extra_queries=extra_queries,
+            document_ids=document_ids,
             principal_ids=principal_ids,
         )
         counts = retrieval.counts
         fused = retrieval.fused
         outcome = retrieval.rerank
         reranked = outcome.results
+        # "Stay on document" expansion: a scoped search that comes back weak
+        # doesn't necessarily mean the knowledge base has nothing — it may
+        # mean the question has drifted outside the pinned document(s).
+        # Retry unfiltered once so the user still gets an answer this turn;
+        # a confident hit on a new document becomes this call's focus
+        # candidate below, same as first-detection.
+        pin_confidence = settings.document_pin_confidence
+        scoped_weak = bool(
+            document_ids
+            and (not outcome.reranked or not reranked or reranked[0].rrf_score < pin_confidence)
+        )
+        if scoped_weak:
+            unscoped_retrieval = await retrieve_chunks(
+                query,
+                settings=settings,
+                chunk_store_factory=get_chunk_store,
+                entity_store_factory=get_entity_store,
+                extra_queries=extra_queries,
+                document_ids=None,
+                principal_ids=principal_ids,
+            )
+            unscoped_outcome = unscoped_retrieval.rerank
+            if (
+                unscoped_outcome.reranked
+                and unscoped_outcome.results
+                and unscoped_outcome.results[0].rrf_score >= pin_confidence
+            ):
+                counts = unscoped_retrieval.counts
+                fused = unscoped_retrieval.fused
+                outcome = unscoped_outcome
+                reranked = outcome.results
         try:
             with span("citation_titles", kind=SpanKind.RETRIEVAL):
                 titles = await _document_titles(reranked)
         except Exception:  # noqa: BLE001 — a title lookup failure must not sink the search
             titles = {}
+        if (
+            settings.document_pinning_enabled
+            and outcome.reranked
+            and reranked
+            and reranked[0].rrf_score >= pin_confidence
+        ):
+            top_document_id = reranked[0].chunk.document_id
+            if not document_ids or top_document_id not in document_ids:
+                document_focus_var.set(
+                    DocumentFocusSignal(
+                        document_id=top_document_id, title=titles.get(top_document_id)
+                    )
+                )
         try:
             with span("citation_as_of_dates", kind=SpanKind.RETRIEVAL):
                 as_of = await _as_of_dates(reranked)
@@ -281,6 +355,21 @@ async def _search(query: str) -> str:
                 score_current_trace(
                     name=_RETRIEVAL_LOW_CONFIDENCE_SCORE, value=1.0, data_type="NUMERIC"
                 )
+            # "Stay on document" observability: whether this call was scoped
+            # to a pin, whether the scoped pass was weak enough to retry
+            # unfiltered, and what (if anything) got flagged as a new focus
+            # candidate — without this, a pin silently narrowing (or failing
+            # to narrow) retrieval is invisible on the trace.
+            focus_signal = document_focus_var.get()
+            update_current_span(
+                metadata={
+                    "document_pin_scope": json.dumps(document_ids) if document_ids else "none",
+                    "document_pin_scoped_weak": scoped_weak,
+                    "document_pin_focus_candidate": focus_signal.document_id
+                    if focus_signal
+                    else "none",
+                }
+            )
         formatted = _format_results(reranked, titles, as_of)
         if low_confidence:
             formatted = f"{_LOW_CONFIDENCE_NOTE}\n\n{formatted}"

@@ -1199,6 +1199,7 @@ class PostgresChunkStore:
         embedding: list[float] | None,
         limit: int,
         collection_id: str | None = None,
+        document_ids: Sequence[str] | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
         if embedding is None:
@@ -1209,12 +1210,14 @@ class PostgresChunkStore:
                 embedding=embedding,
                 limit=limit,
                 collection_id=collection_id,
+                document_ids=document_ids,
                 principal_ids=principal_ids,
             )
         return await self._dense_search_in_python(
             embedding=embedding,
             limit=limit,
             collection_id=collection_id,
+            document_ids=document_ids,
             principal_ids=principal_ids,
         )
 
@@ -1224,6 +1227,7 @@ class PostgresChunkStore:
         embedding: list[float],
         limit: int,
         collection_id: str | None,
+        document_ids: Sequence[str] | None,
         principal_ids: Sequence[tuple[str, str]] | None,
     ) -> list[tuple[Chunk, float]]:
         dist = Chunk.embedding.cosine_distance(embedding).label("dist")
@@ -1234,6 +1238,8 @@ class PostgresChunkStore:
         )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
+        if document_ids is not None:
+            stmt = stmt.where(Chunk.document_id.in_(document_ids))
         acl_filter = _principal_filter(principal_ids)
         if acl_filter is not None:
             stmt = stmt.where(acl_filter)
@@ -1246,6 +1252,7 @@ class PostgresChunkStore:
         embedding: list[float],
         limit: int,
         collection_id: str | None,
+        document_ids: Sequence[str] | None,
         principal_ids: Sequence[tuple[str, str]] | None,
     ) -> list[tuple[Chunk, float]]:
         stmt = (
@@ -1255,6 +1262,8 @@ class PostgresChunkStore:
         )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
+        if document_ids is not None:
+            stmt = stmt.where(Chunk.document_id.in_(document_ids))
         result = await self._session.exec(stmt)
         allowed_doc_ids: set[str] | None = None
         if principal_ids is not None:
@@ -1282,6 +1291,7 @@ class PostgresChunkStore:
         query: str,
         limit: int,
         collection_id: str | None = None,
+        document_ids: Sequence[str] | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
         dialect = self._session.bind.dialect.name if self._session.bind is not None else ""
@@ -1296,6 +1306,8 @@ class PostgresChunkStore:
         )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
+        if document_ids is not None:
+            stmt = stmt.where(Chunk.document_id.in_(document_ids))
         acl_filter = _principal_filter(principal_ids)
         if acl_filter is not None:
             stmt = stmt.where(acl_filter)
@@ -1429,6 +1441,7 @@ class PostgresEntityStore:
         fuzzy: bool = False,
         fuzzy_threshold: float = 0.85,
         collection_id: str | None = None,
+        document_ids: Sequence[str] | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
         if embedding is None:
@@ -1439,6 +1452,7 @@ class PostgresEntityStore:
                 embedding=embedding,
                 entity_limit=entity_limit,
                 collection_id=collection_id,
+                document_ids=document_ids,
                 principal_ids=principal_ids,
             )
         else:
@@ -1446,6 +1460,7 @@ class PostgresEntityStore:
                 embedding=embedding,
                 entity_limit=entity_limit,
                 collection_id=collection_id,
+                document_ids=document_ids,
                 principal_ids=principal_ids,
             )
         if not seed_ids:
@@ -1470,6 +1485,7 @@ class PostgresEntityStore:
         embedding: list[float],
         entity_limit: int,
         collection_id: str | None,
+        document_ids: Sequence[str] | None,
         principal_ids: Sequence[tuple[str, str]] | None,
     ) -> tuple[list[str], dict[str, float]]:
         dist = Entity.embedding.cosine_distance(embedding).label("dist")
@@ -1480,6 +1496,8 @@ class PostgresEntityStore:
         )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
+        if document_ids is not None:
+            stmt = stmt.where(Entity.document_id.in_(document_ids))
         acl_filter = _principal_filter(principal_ids)
         if acl_filter is not None:
             stmt = stmt.where(acl_filter)
@@ -1494,11 +1512,14 @@ class PostgresEntityStore:
         embedding: list[float],
         entity_limit: int,
         collection_id: str | None,
+        document_ids: Sequence[str] | None,
         principal_ids: Sequence[tuple[str, str]] | None,
     ) -> tuple[list[str], dict[str, float]]:
         stmt = sa.select(Entity, Document).join(Document, Document.id == Entity.document_id)
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
+        if document_ids is not None:
+            stmt = stmt.where(Entity.document_id.in_(document_ids))
         result = await self._session.exec(stmt)
         allowed_doc_ids = await self._allowed_document_ids(principal_ids)
         scored: list[tuple[str, float]] = []
