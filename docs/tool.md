@@ -20,10 +20,10 @@ those domains applies *before* binding its tools to the main LLM call — so
 the prompt doesn't have to carry every domain's tool schemas on every turn.
 
 ```
-Router (Layer 1a: vector, over the WHOLE ToolDomain taxonomy) --> candidates
+Router (Layer 1: enabled domains, plain SELECT over the WHOLE ToolDomain taxonomy) --> candidates
                                                             │
                                                             ▼
-                                (Layer 1b: LLM confirms one of the candidates) --> confirmed domain
+                                (Layer 1: LLM confirms one of the candidates) --> confirmed domain
                                                                                     │
                                                                                     ▼
                                                           Layer 2 (vector search within that domain) --> raw tools
@@ -38,11 +38,11 @@ Router (Layer 1a: vector, over the WHOLE ToolDomain taxonomy) --> candidates
 flowchart TD
     Q["User query: 'what was Q3 revenue by region?'"] --> B{task_tools has raw tool names\nfor this call?}
     B -- "yes (explicit override)" --> R0["resolve_tools(raw_tool_names) + search_documents\n— SKIPS routing entirely"]
-    B -- "no (default — every call)" --> C["LAYER 1a: embed(query), query\nai_tool_domains (no domain filter)\nORDER BY cosine similarity\nLIMIT domain_retrieval_limit"]
+    B -- "no (default — every call)" --> C["LAYER 1 candidates: SELECT id\nFROM ai_tool_domains WHERE enabled\n— no embedding, no ranking:\nthe taxonomy is a handful of domains"]
 
-    C --> D{Any candidates?}
-    D -- "no (empty/unsynced catalog, DB/embedding error)" --> NOTFOUND["'Domain not found':\nbind ONLY search_documents\n+ inject CATEGORY_NOT_SUPPORTED_NOTICE\ninto the model's context"]
-    D -- "yes, e.g. ['data']" --> E["LAYER 1b: RouterModule (LLM, structured output)\npicks only among the narrowed candidates"]
+    C --> D{Any enabled domains?}
+    D -- "no (empty/unsynced catalog, DB error)" --> NOTFOUND["'Domain not found':\nbind ONLY search_documents\n+ inject CATEGORY_NOT_SUPPORTED_NOTICE\ninto the model's context"]
+    D -- "yes, e.g. ['calendar','data','math']" --> E["LAYER 1: RouterModule (LLM, structured output)\npicks one of the enabled domains"]
 
     E --> F{"domain_id valid?\n+ confidence >= threshold?"}
     F -- "null / hallucinated / low confidence / gateway error" --> NOTFOUND
@@ -89,20 +89,22 @@ This override only fires when explicitly set (tests, or a
 `TASK_TOOLS='{"chat": ["query_data"]}'`-style config) — not the
 default behavior.
 
-### Step 2 — Layer 1a: vector search over the whole `ai_tool_domains` table
+### Step 2 — Layer 1 candidates: list the enabled domains
 
 ```python
-embedding = await embed_text("What was our Q3 revenue broken down by region?")
-# SELECT domain_id FROM ai_tool_domains
-# ORDER BY embedding <=> :query_embedding
-# LIMIT domain_retrieval_limit   -- default 3, no WHERE domain_id IN (...)
+# SELECT id FROM ai_tool_domains
+# WHERE id IN (:in_code_taxonomy) AND enabled IS TRUE
+# ORDER BY id
 ```
 
-Result: `["data"]` — a candidate list, not yet a decision. An
-empty/unsynced/errored catalog returns `[]` and jumps straight to the
-"domain not found" branch (step 4a) without calling `RouterModule`.
+Result: `["calendar", "data", "math"]` — every enabled domain, not a
+decision. No embedding and no vector search: there are only a handful of
+domains, so ranking them returned all of them anyway (see ADR 0002's
+2026-07-19 update). An empty/unsynced/errored catalog returns `[]` and jumps
+straight to the "domain not found" branch (step 4a) without calling
+`RouterModule`.
 
-### Step 3 — Layer 1b: `RouterModule` confirms (structured output)
+### Step 3 — Layer 1: `RouterModule` confirms (structured output)
 
 ```json
 {"reasoning": "This asks for a revenue figure from business data...", "domain_id": "data", "confidence": 0.92}
@@ -139,9 +141,9 @@ flowchart LR
     CodeT["Code: RAW_TOOLS_BY_DOMAIN\n(the @tools in each domain's tools.py)"] -- "just sync-tools" --> SyncT["embed(name+description)\nupsert into ai_tools"]
     SyncG --> DBG[("Postgres: ai_tool_domains\n(domain_id, description, embedding, enabled)")]
     SyncT --> DBT[("Postgres: ai_tools\n(name, domain_id, description, embedding, enabled)")]
-    DBG -- "Layer 1a (no domain filter, enabled only)" --> RouterA["ToolRouter._retrieve_domain_candidates()"]
+    DBG -- "Layer 1 (enabled only, no ranking)" --> RouterA["ToolRouter._domain_candidates()"]
     DBT -- "Layer 2" --> RouterB["ToolRouter._retrieve()"]
-    RouterA --> RouterModule["RouterModule confirms (Layer 1b)"]
+    RouterA --> RouterModule["RouterModule confirms (Layer 1)"]
     RouterModule --> RouterB
     RouterB -- "tool name" --> Registry["TOOL_REGISTRY\n(name -> callable Python tool)"]
     Registry --> LLM["Main LLM calls the real tool"]
@@ -155,7 +157,7 @@ the only such call).
 
 `AiTool`/`AiToolDomain` rows also carry an admin-owned `enabled` flag
 (`PATCH /admin/tools/{name}` / `/admin/tool-domains/{domain_id}`) — a
-production kill switch independent of code/deploy state. Both Layer 1a and
+production kill switch independent of code/deploy state. Both Layer 1 and
 Layer 2 filter disabled rows out at the SQL `WHERE` before ranking, and
 `sync_tool_catalog` never touches this field, so a re-sync can't silently
 re-enable something an admin turned off.
@@ -165,10 +167,10 @@ re-enable something an admin turned off.
 | Condition | Tools bound to the main LLM | Notice? |
 |---|---|---|
 | `task_tools` for this call has explicit raw tool names (override) | Exactly those tools + `search_documents`, **routing skipped** | No |
-| Layer 1a: empty/unsynced catalog, DB/embedding error | Only `search_documents` | **Yes** — "category not supported" |
-| Layer 1b: `domain_id = null` / unknown id / low confidence / gateway error | Only `search_documents` | **Yes** |
-| Layer 1b confirms a domain, Layer 2 returns tool names | Narrowed raw tools + `search_documents` | No |
-| Layer 1b confirms a domain, but Layer 2 is empty/errored | Only `search_documents` | No |
+| Layer 1: empty/unsynced catalog, every domain disabled, DB error | Only `search_documents` | **Yes** — "category not supported" |
+| Layer 1: `domain_id = null` / unknown id / low confidence / gateway error | Only `search_documents` | **Yes** |
+| Layer 1 confirms a domain, Layer 2 returns tool names | Narrowed raw tools + `search_documents` | No |
+| Layer 1 confirms a domain, but Layer 2 is empty/errored | Only `search_documents` | No |
 
 `search_documents` is present in **every** row above — it is bound
 unconditionally, regardless of routing outcome. There's no "which domains
@@ -183,7 +185,7 @@ code if the model still skips it; a query with no relevant tool/document
 match just gets an honest answer (or refusal).
 
 The *infrastructure* half of the two degraded branches above (embedding/DB
-error, or Layer 1b's model chain exhausted) also emits a `router_degraded`
+error, or Layer 1's model chain exhausted) also emits a `router_degraded`
 OTel score (`CATEGORICAL`, the cause as its value) so a silent routing
 collapse shows up on a dashboard instead of only appearing as a missing
 `tool_compliance` score. A correct "no domain fits" verdict does not emit
@@ -193,7 +195,7 @@ it.
 
 `tests/conftest.py` has an `autouse=True` fixture that stubs `embed_text` to
 return `None` by default for **every** test — otherwise any test that
-doesn't set a raw-tool-name override would trigger real Layer 1a/1b/2
+doesn't set a raw-tool-name override would trigger real Layer 1/2
 routing: loading a real sentence-transformers model and opening a real
 Postgres connection (violating this project's offline-test rule). Both
 `ToolDomainCatalogStore.retrieve` and `ToolCatalogStore.retrieve` return

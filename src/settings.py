@@ -159,26 +159,22 @@ class RagSettings(BaseSettings):
     # via env: MAX_TOOL_ROUNDS.
     max_tool_rounds: int = 4
 
-    # 2-layer tool routing (tools.router.ToolRouter) always runs
-    # when a task is granted *domain* tool names — there's no disable switch.
-    # Layer 1a embeds the query and narrows the allowed domains to the top
-    # `domain_retrieval_limit` candidates by MAX similarity across each domain's
-    # example queries (`ai_tool_domain_exemplars`); Layer 1b (`RouterModule`)
-    # then confirms one of those candidates. Once a domain is confirmed, Layer 2
-    # embeds the query again and ranks the confirmed domain's tools by MAX
-    # similarity across each tool's exemplars (`ai_tool_exemplars`), narrowing
-    # to the top `tool_retrieval_limit` raw tools bound directly to the model.
-    # Both catalogs are populated by `just sync-tools`. On any uncertainty —
-    # Layer 1a finds no candidates, Layer 1b confirms nothing, or Layer 2 finds
-    # nothing within a confirmed domain — the router binds only
-    # `search_documents` (see `ToolRouter`'s module docstring for the two
-    # degraded cases) rather than rebinding every domain's raw tools.
-    # `domain_retrieval_limit` is the size of the candidate set Layer 1b's LLM
-    # reads, so it can't scale with the total domain count — exemplar ranking
-    # (not the limit) is what keeps the correct domain in this fixed-size slice
-    # as the taxonomy grows to dozens of domains. Configurable via env:
-    # DOMAIN_RETRIEVAL_LIMIT / TOOL_RETRIEVAL_LIMIT.
-    domain_retrieval_limit: int = 8
+    # 2-layer tool routing (tools.router.ToolRouter) always runs when a task
+    # isn't pinned to explicit tool names — there's no disable switch.
+    # Layer 1 (`RouterModule`) confirms one domain out of every enabled one,
+    # read with a plain `SELECT` — the taxonomy is a handful of domains, so
+    # embedding-ranking it only ever returned all of them. Once a domain is
+    # confirmed, Layer 2 embeds the query and ranks *that domain's* tools by
+    # MAX similarity across each tool's exemplars (`ai_tool_exemplars`),
+    # narrowing to the top `tool_retrieval_limit` bound directly to the model.
+    # That catalog is populated by `just sync-tools`. On any uncertainty —
+    # no enabled domains, Layer 1 confirms nothing, or Layer 2 finds nothing
+    # within a confirmed domain — the router binds only `search_documents`
+    # (see `ToolRouter`'s module docstring for the two degraded cases) rather
+    # than rebinding every domain's raw tools. `tool_retrieval_limit` is the
+    # one that has to scale: a single domain may hold hundreds of tools, and
+    # exemplar ranking is what keeps the right one in this fixed-size slice.
+    # Configurable via env: TOOL_RETRIEVAL_LIMIT.
     tool_retrieval_limit: int = 5
 
     # Minimum Layer-1b router self-confidence (RouterOutput.confidence, 0-1)

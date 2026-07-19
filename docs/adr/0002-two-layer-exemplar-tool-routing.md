@@ -24,3 +24,24 @@ Exemplars live in dedicated child tables (`AiToolExemplar`/`AiToolDomainExemplar
 - The per-domain `ToolDomainAgent` sub-agents (a second LLM loop per domain) were **removed** — the router already narrows to the domain before the master LLM sees any schema, so the extra loop bought nothing.
 - Degraded outcomes still return a *usable* selection (bind only `escalation_tools_agent`), never a broad rebind of every domain.
 - Catalogs are discovery indexes over the in-code tools; `just sync-tools` rebuilds them (content-hash-gated per row). See the "Adding a tool" steps in CLAUDE.md.
+
+## Update (2026-07-19) — Layer 1a removed
+
+**Layer 1a (the embedding-ranked domain search) is gone.** Layer 1b — now just "Layer 1" — reads the enabled domains from a plain `SELECT` (`ToolDomainCatalogStore.enabled_domain_ids`). Layers 1 and 2 remain; only the domain *retrieval* step was dropped.
+
+### Why
+
+This ADR's context assumed the taxonomy would grow "to dozens of domains", with the candidate limit as the binding constraint. That is not how the codebase went. The shape that actually emerged is the opposite:
+
+- **Domains: few** (`data`, `calendar`, `math`) and expected to stay that way.
+- **Tools per domain: many** — `data` is intended to hold hundreds of curated query tools.
+
+With 3 domains and `domain_retrieval_limit = 8`, Layer 1a could not narrow anything: it returned every domain, every time. It was a provable no-op costing one embedding pass and one pgvector query per chat turn, plus a distinct failure mode (`router_degraded=domain_catalog_error`) on a step that had no decision to make.
+
+### Consequences
+
+- One less embedding + one less vector search per turn; the router's remaining LLM call is unchanged.
+- `domain_retrieval_limit` / `DOMAIN_RETRIEVAL_LIMIT` deleted. `tool_retrieval_limit` is now the only routing limit that has to scale, and it is the one that matters — Layer 2 is where hundreds of candidates get narrowed to five.
+- The exemplar *rationale* still stands unchanged for Layer 2: a concrete example query out-matches an abstract description, and that is what picks the right tool inside a large domain.
+- `ai_tool_domain_exemplars` is still written by `just sync-tools` and still shown in `/admin`, but nothing ranks against it any more. Dropping the table (and each YAML's `domain_exemplars:` block) is a follow-up — it needs a migration plus an admin/web change, so it was kept out of this change.
+- If the taxonomy ever does grow to dozens of domains, reinstate Layer 1a — the exemplar tables it needs are still there.

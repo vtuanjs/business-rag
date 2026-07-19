@@ -3,9 +3,11 @@ import { useToolDomainDetail } from "../_logic/useToolDomains";
 
 // Read-only detail view for one catalogued tool domain — opened from a row
 // click in ToolDomainsTab (list-drives-drawer pattern, mirroring
-// PromptDetailDrawer). Joins in the domain's Layer-1a retrieval exemplars
-// (`ai_tool_domain_exemplars`), what Layer 1a of the router ranks against
-// before RouterModule confirms one candidate — see ADR 0002.
+// PromptDetailDrawer). Joins in the domain's stored exemplars
+// (`ai_tool_domain_exemplars`). These are shown for reference only: routing no
+// longer ranks domains by embedding — RouterModule confirms one out of every
+// enabled domain — so they are vestigial pending their removal (ADR 0002's
+// 2026-07-19 update).
 export default function ToolDomainDetailDrawer({
   domainId,
   onClose,

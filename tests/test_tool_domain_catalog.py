@@ -1,10 +1,9 @@
-"""Tests for the Layer-1a domain catalog: PostgresToolDomainCatalogStore's
-`allowed_domain_ids`-filtered retrieval, which ranks each domain by the MAX
-similarity across its `ai_tool_domain_exemplars` rows (not a single
-description vector), plus upsert/replace_exemplars/prune. In-memory SQLite,
-stubbed embeddings — no real Postgres, no network, same rule the rest of the
-storage-layer tests follow (so retrieval exercises the Python brute-force
-path, not pgvector)."""
+"""Tests for the Layer-1 domain catalog: PostgresToolDomainCatalogStore's
+`enabled_domain_ids` candidate lookup — a plain `SELECT` filtered by the
+admin kill-switch, no embedding involved (domain ranking was removed; the
+taxonomy is too small for retrieval to narrow anything) — plus
+upsert/replace_exemplars/prune. In-memory SQLite, no real Postgres, no
+network, same rule the rest of the storage-layer tests follow."""
 
 import pytest
 from sqlmodel import select
@@ -28,81 +27,45 @@ async def _seed(store):
     await store.replace_exemplars(domain_id="text", exemplars=[("t", [0.0, 1.0, 0.0])])
 
 
-class TestRetrieve:
-    async def test_ranks_by_similarity_among_allowed_domains(self, store):
+class TestEnabledDomainIds:
+    async def test_returns_every_allowed_domain(self, store):
         await _seed(store)
-        names = await store.retrieve(
-            allowed_domain_ids=["math", "physics", "text"], embedding=[1.0, 0.0, 0.0], limit=5
-        )
-        assert names == ["math", "physics", "text"]
-
-    async def test_respects_limit(self, store):
-        await _seed(store)
-        names = await store.retrieve(
-            allowed_domain_ids=["math", "physics", "text"], embedding=[1.0, 0.0, 0.0], limit=1
-        )
-        assert names == ["math"]
+        # No narrowing: the whole allowed set comes back, which is exactly why
+        # ranking them by embedding was removed.
+        assert await store.enabled_domain_ids(["math", "physics", "text"]) == [
+            "math",
+            "physics",
+            "text",
+        ]
 
     async def test_filters_to_allowed_domains_only(self, store):
+        # A domain in the catalog but absent from the in-code taxonomy (a
+        # stale row awaiting the next sync's prune) is never a candidate.
         await _seed(store)
-        # "text" is closer to nothing here — but it must never appear since
-        # it's not in allowed_domain_ids, even though it's in the catalog.
-        names = await store.retrieve(
-            allowed_domain_ids=["math", "physics"], embedding=[0.0, 1.0, 0.0], limit=5
-        )
-        assert "text" not in names
-        assert set(names) == {"math", "physics"}
+        assert await store.enabled_domain_ids(["math", "physics"]) == ["math", "physics"]
 
-    async def test_none_embedding_returns_empty(self, store):
+    async def test_ignores_unknown_domain_ids(self, store):
         await _seed(store)
-        assert await store.retrieve(allowed_domain_ids=["math"], embedding=None, limit=5) == []
+        assert await store.enabled_domain_ids(["math", "not_catalogued"]) == ["math"]
 
     async def test_empty_allowed_domains_returns_empty(self, store):
         await _seed(store)
-        assert await store.retrieve(allowed_domain_ids=[], embedding=[1.0, 0.0, 0.0], limit=5) == []
+        assert await store.enabled_domain_ids([]) == []
 
-    async def test_skips_rows_without_embedding(self, store):
-        await _seed(store)
-        await store.upsert(domain_id="chemistry", description="x")
-        await store.replace_exemplars(domain_id="chemistry", exemplars=[("x", None)])
-        names = await store.retrieve(
-            allowed_domain_ids=["math", "physics", "text", "chemistry"],
-            embedding=[1.0, 0.0, 0.0],
-            limit=5,
-        )
-        assert "chemistry" not in names
-
-    async def test_ranked_by_max_similarity_across_exemplars(self, store):
-        # A domain whose *best* exemplar matches wins, even if its other
-        # exemplars are far — MAX across exemplars, not average.
-        await store.upsert(domain_id="math", description="math")
-        await store.replace_exemplars(
-            domain_id="math", exemplars=[("far", [0.0, 1.0, 0.0]), ("near", [1.0, 0.0, 0.0])]
-        )
-        await store.upsert(domain_id="text", description="text")
-        await store.replace_exemplars(domain_id="text", exemplars=[("mid", [0.6, 0.6, 0.0])])
-        names = await store.retrieve(
-            allowed_domain_ids=["math", "text"], embedding=[1.0, 0.0, 0.0], limit=5
-        )
-        assert names[0] == "math"  # its 'near' exemplar beats text's single 'mid' one
+    async def test_unsynced_catalog_returns_empty(self, store):
+        # Nothing seeded — the router degrades to search_documents-only.
+        assert await store.enabled_domain_ids(["math"]) == []
 
     async def test_excludes_disabled_domains(self, store):
         await _seed(store)
         await store.set_enabled("math", False)
-        names = await store.retrieve(
-            allowed_domain_ids=["math", "physics", "text"], embedding=[1.0, 0.0, 0.0], limit=5
-        )
-        assert "math" not in names
-        assert set(names) == {"physics", "text"}
+        assert await store.enabled_domain_ids(["math", "physics", "text"]) == ["physics", "text"]
 
     async def test_re_enabling_restores_candidacy(self, store):
         await _seed(store)
         await store.set_enabled("math", False)
         await store.set_enabled("math", True)
-        names = await store.retrieve(
-            allowed_domain_ids=["math", "physics", "text"], embedding=[1.0, 0.0, 0.0], limit=5
-        )
-        assert "math" in names
+        assert "math" in await store.enabled_domain_ids(["math", "physics", "text"])
 
 
 class TestSetEnabled:

@@ -6,11 +6,13 @@ allowlist either — every call searches the *entire* `ToolDomain` taxonomy. `se
 `ToolSelection` (tools to bind, plus an optional notice for the model),
 chosen by:
 
-  Layer 1a (`storages.postgres.AiToolDomain`, via `ToolDomainCatalogStore`) —
-      embeds the query and runs an embedding-ranked SQL query over every
-      `ToolDomain`, narrowing to `domain_retrieval_limit` candidates.
-  Layer 1b (`RouterModule`) — an LLM call that confirms (or rejects) one
-      candidate from that narrowed list, with a self-rated confidence.
+  Layer 1 (`RouterModule`) — an LLM call that confirms (or rejects) one
+      domain out of every enabled `ToolDomain`, with a self-rated confidence.
+      The candidate list is a plain `SELECT`
+      (`ToolDomainCatalogStore.enabled_domain_ids`), not a vector search:
+      the taxonomy is a handful of domains, fewer than an LLM can weigh in
+      one call, so embedding-ranking it only ever returned all of them —
+      pure cost. Retrieval belongs one level down, where the counts are big.
   Layer 2 (`ToolCatalogStore`) — once a domain is confirmed, a
       `domain_id`-filtered, embedding-ranked SQL query over `ai_tools`
       returns that domain's top-`tool_retrieval_limit` raw tools, resolved
@@ -20,9 +22,9 @@ chosen by:
 Two degraded outcomes, both still returning a *usable* `ToolSelection` —
 never nothing, never a broad rebind of every domain's tools:
 
-  - No domain found (Layer 1a returns no candidates — unsynced/empty domain
-    catalog, embedding/DB error, or genuinely nothing close — or Layer 1b
-    rejects every candidate: null id, hallucinated id, confidence below
+  - No domain found (no enabled domains — unsynced/empty domain
+    catalog, DB error, or every domain disabled — or Layer 1 rejects
+    every candidate: null id, hallucinated id, confidence below
     `router_confidence_threshold`, or a gateway error) — bind only
     `search_documents`, with `CATEGORY_NOT_SUPPORTED_NOTICE` injected
     into the model's context so it knows why no domain tool is available.
@@ -34,10 +36,10 @@ never nothing, never a broad rebind of every domain's tools:
 `search_documents` is bound on *every* call, unconditionally — it is the
 core RAG capability, not something routing should gate.
 
-Only the *infrastructure* half of those degraded outcomes (embedding/DB error,
-or Layer 1b's model chain exhausted) emits the `router_degraded` Langfuse score
+Only the *infrastructure* half of those degraded outcomes (a catalog DB error,
+or Layer 1's model chain exhausted) emits the `router_degraded` Langfuse score
 (`_ROUTER_DEGRADED_SCORE`) — a correct "no domain fits" verdict (null/low
--confidence/hallucinated id, or no vector candidates) does not, since that's the
+-confidence/hallucinated id) does not, since that's the
 router working as intended. See that constant for why the canary exists.
 
 `select_tools`'s `raw_tool_names` is a narrow escape hatch, not an ACL: pass
@@ -84,8 +86,8 @@ _ALL_DOMAIN_IDS = [g.value for g in ToolDomain]
 # Deterministic canary for *silent* routing degradation. The router degrades to
 # search_documents-only for two very different reasons: a correct verdict (a
 # conceptual message, or a hard problem it deliberately hands to search_documents —
-# null/low-confidence/hallucinated domain id, or no vector candidates) versus an
-# infrastructure failure (embedding/DB error, or the Layer-1b confirmation model
+# null/low-confidence/hallucinated domain id) versus an
+# infrastructure failure (a catalog DB error, or the Layer-1 confirmation model
 # being unavailable / returning unparseable structured output through the whole
 # chain). Only the latter is a problem, and today it's invisible — it shows up
 # only as the *absence* of a `tool_compliance` score (which needs a confident
@@ -106,8 +108,8 @@ _ROUTER_DEGRADED_SCORE = "router_degraded"
 class RouterDegradedCause(StrEnum):
     """Which layer's infrastructure failed, carried as the score's value."""
 
-    DOMAIN_CATALOG_ERROR = "domain_catalog_error"  # Layer 1a embedding/DB error
-    CONFIRM_UNAVAILABLE = "confirm_unavailable"  # Layer 1b model chain exhausted
+    DOMAIN_CATALOG_ERROR = "domain_catalog_error"  # Layer 1 candidate-list DB error
+    CONFIRM_UNAVAILABLE = "confirm_unavailable"  # Layer 1 model chain exhausted
     TOOL_CATALOG_ERROR = "tool_catalog_error"  # Layer 2 embedding/DB error
 
 
@@ -142,7 +144,7 @@ class ToolSelection:
 
 class ToolRouter:
     """Selects the tools to bind for one query via 2-layer routing. Holds the
-    gateway so its Layer-1b `RouterModule` call shares the caller's gateway
+    gateway so its Layer-1 `RouterModule` call shares the caller's gateway
     (and thus its stubs, in tests)."""
 
     def __init__(self, gateway: AIGateway | None = None):
@@ -178,7 +180,7 @@ class ToolRouter:
 
     @observe(name="tool_domain_classify", kind=SpanKind.ROUTING)
     async def _classify(self, query: str) -> ToolDomain | None:
-        candidates = await self._retrieve_domain_candidates(query)
+        candidates = await self._domain_candidates()
         if not candidates:
             return None
 
@@ -219,32 +221,19 @@ class ToolRouter:
         # a model may hallucinate an id outside that set.
         return {g.value: g for g in candidates}.get(output.domain_id)
 
-    @observe(name="tool_domain_retrieval", kind=SpanKind.AI_TOOL_DOMAIN_EXEMPLARS)
-    async def _retrieve_domain_candidates(self, query: str) -> list[ToolDomain]:
-        settings = get_rag_settings()
+    @observe(name="tool_domain_candidates", kind=SpanKind.ROUTING)
+    async def _domain_candidates(self) -> list[ToolDomain]:
         try:
-            # Split so the trace separates "the embedding model was slow" from
-            # "the catalog vector search was slow" — the two failure modes have
-            # nothing in common but were previously one opaque span.
-            with span("tool_domain_embed", kind=SpanKind.EMBEDDING):
-                embedding = await embed_text(query)
-            with span("tool_domain_catalog_search", kind=SpanKind.AI_TOOL_DOMAIN_EXEMPLARS):
-                async with get_tool_domain_catalog_store() as store:
-                    names = await store.retrieve(
-                        allowed_domain_ids=_ALL_DOMAIN_IDS,
-                        embedding=embedding,
-                        limit=settings.domain_retrieval_limit,
-                    )
+            async with get_tool_domain_catalog_store() as store:
+                names = await store.enabled_domain_ids(_ALL_DOMAIN_IDS)
         except Exception as exc:  # noqa: BLE001 — best-effort; degrade to "not found"
-            logger.warning("tool router: domain catalog retrieval failed: %s", exc)
+            logger.warning("tool router: domain catalog lookup failed: %s", exc)
             _emit_router_degraded(RouterDegradedCause.DOMAIN_CATALOG_ERROR)
             return []
         by_value = {g.value: g for g in ToolDomain}
         candidates = [by_value[name] for name in names if name in by_value]
-        # The raw Layer 1a vector-search result, before Layer 1b confirms
-        # (or rejects) one of these — without this, only the final pick was
-        # ever visible in a trace, never what the embedding search actually
-        # surfaced as candidates.
+        # What Layer 1 was actually offered, before it confirms (or rejects)
+        # one — without this, only the final pick is visible in a trace.
         update_current_span(metadata={"domain_candidates": [c.value for c in candidates]})
         return candidates
 
@@ -267,6 +256,6 @@ class ToolRouter:
             return []
         # Layer 2's raw vector-search result within the matched domain,
         # before `TOOL_REGISTRY` resolves names back to live tools — same
-        # "show the candidates, not just the pick" gap as Layer 1a.
+        # "show the candidates, not just the pick" gap as Layer 1.
         update_current_span(metadata={"tool_candidates": names})
         return names

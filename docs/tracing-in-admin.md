@@ -325,7 +325,7 @@ class SpanKind(StrEnum):
     MODEL_ATTEMPT = "MODEL_ATTEMPT" # one provider attempt (a CallEvent)
     FLOW_METHOD = "FLOW_METHOD"     # a TutorFlow @observe method
     TOOL = "TOOL"                   # a bounded tool-loop execution
-    TOOL_DOMAIN = "TOOL_DOMAIN"     # tool router Layer 1a domain-candidate vector lookup
+    TOOL_DOMAIN = "TOOL_DOMAIN"     # tool router Layer 1 domain-candidate lookup
     KV_CACHE_HIT = "KV_CACHE_HIT"             # AIGateway.chat's exact-match Redis cache
     SEMANTIC_CACHE_HIT = "SEMANTIC_CACHE_HIT" # escalation's embedding-similarity cache
 

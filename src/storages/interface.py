@@ -412,9 +412,17 @@ class ToolDomainCatalogStore(Protocol):
     `tools.catalog.sync_tool_catalog`). Backed by Postgres+pgvector
     — see `storages.postgres.PostgresToolDomainCatalogStore`."""
 
-    async def retrieve(
-        self, *, allowed_domain_ids: list[str], embedding: list[float] | None, limit: int
-    ) -> list[str]: ...
+    async def enabled_domain_ids(self, allowed_domain_ids: Sequence[str]) -> list[str]:
+        """The subset of `allowed_domain_ids` an admin hasn't killed, sorted by
+        id — the candidate list Layer 1b confirms one of.
+
+        Deliberately a plain `SELECT`, not an embedding-ranked search: the
+        taxonomy is a handful of domains, always fewer than the candidate
+        budget an LLM can weigh, so vector-narrowing it returned every domain
+        anyway while costing an embedding pass and a vector query per turn.
+        Layer 2 (`ToolCatalogStore.retrieve`) is where retrieval earns its
+        keep — a domain can hold hundreds of tools."""
+        ...
 
     async def upsert(self, *, domain_id: str, description: str) -> None: ...
 

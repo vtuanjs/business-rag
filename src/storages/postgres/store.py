@@ -749,59 +749,13 @@ class PostgresToolDomainCatalogStore:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def retrieve(
-        self, *, allowed_domain_ids: list[str], embedding: list[float] | None, limit: int
-    ) -> list[str]:
-        # No query embedding (embedding model unavailable) → the router
-        # can't rank, so it degrades to "no candidates" and the caller
-        # treats the domain as not found, rather than returning an
-        # arbitrary unranked slice.
-        if embedding is None or not allowed_domain_ids:
-            return []
-        dialect = self._session.bind.dialect.name if self._session.bind is not None else ""
-        if dialect == "postgresql":
-            return await self._retrieve_pgvector(
-                allowed_domain_ids=allowed_domain_ids, embedding=embedding, limit=limit
-            )
-        return await self._retrieve_in_python(
-            allowed_domain_ids=allowed_domain_ids, embedding=embedding, limit=limit
-        )
-
-    async def _retrieve_pgvector(
-        self, *, allowed_domain_ids: list[str], embedding: list[float], limit: int
-    ) -> list[str]:
-        dist = sa.func.min(AiToolDomainExemplar.embedding.cosine_distance(embedding)).label("dist")
+    async def enabled_domain_ids(self, allowed_domain_ids: Sequence[str]) -> list[str]:
         result = await self._session.exec(
-            sa.select(AiToolDomainExemplar.domain_id, dist)
-            .join(AiToolDomain, AiToolDomain.id == AiToolDomainExemplar.domain_id)
-            .where(
-                AiToolDomainExemplar.domain_id.in_(allowed_domain_ids),
-                AiToolDomainExemplar.embedding.is_not(None),
-                AiToolDomain.enabled.is_(True),
-            )
-            .group_by(AiToolDomainExemplar.domain_id)
-            .order_by(dist)
-            .limit(limit)
+            select(AiToolDomain.id)
+            .where(AiToolDomain.id.in_(list(allowed_domain_ids)), AiToolDomain.enabled.is_(True))
+            .order_by(AiToolDomain.id)
         )
-        return [row.domain_id for row in result.all()]
-
-    async def _retrieve_in_python(
-        self, *, allowed_domain_ids: list[str], embedding: list[float], limit: int
-    ) -> list[str]:
-        enabled_result = await self._session.exec(
-            select(AiToolDomain.id).where(AiToolDomain.enabled.is_(True))
-        )
-        allowed = set(allowed_domain_ids) & set(enabled_result.all())
-        result = await self._session.exec(select(AiToolDomainExemplar))
-        best: dict[str, float] = {}
-        for row in result.all():
-            if row.embedding is None or row.domain_id not in allowed:
-                continue
-            sim = cosine_similarity(embedding, row.embedding)
-            if row.domain_id not in best or sim > best[row.domain_id]:
-                best[row.domain_id] = sim
-        ranked = sorted(best.items(), key=lambda kv: kv[1], reverse=True)
-        return [domain_id for domain_id, _ in ranked[:limit]]
+        return list(result.all())
 
     async def upsert(self, *, domain_id: str, description: str) -> None:
         result = await self._session.exec(select(AiToolDomain).where(AiToolDomain.id == domain_id))

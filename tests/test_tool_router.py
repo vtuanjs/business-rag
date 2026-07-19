@@ -61,8 +61,8 @@ def _domain_catalog_provider(candidate_domain_ids):
     @asynccontextmanager
     async def cm():
         class _Store:
-            async def retrieve(self, *, allowed_domain_ids, embedding, limit):
-                return [g for g in candidate_domain_ids if g in allowed_domain_ids][:limit]
+            async def enabled_domain_ids(self, allowed_domain_ids):
+                return [g for g in candidate_domain_ids if g in allowed_domain_ids]
 
         yield _Store()
 
@@ -73,7 +73,7 @@ def _boom_domain_catalog_provider():
     @asynccontextmanager
     async def cm():
         class _Store:
-            async def retrieve(self, *, allowed_domain_ids, embedding, limit):
+            async def enabled_domain_ids(self, allowed_domain_ids):
                 raise RuntimeError("db down")
 
         yield _Store()

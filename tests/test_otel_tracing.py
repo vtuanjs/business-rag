@@ -540,7 +540,9 @@ class TestSpanTreeExportedToJaeger:
         # produced it — not on the whole-routing parent.
         assert spans["tool_domain_classify"].attributes["metadata.router_domain_id"] == "data"
         assert spans["tool_domain_classify"].attributes["metadata.router_confidence"] == "0.9"
-        assert spans["tool_domain_retrieval"].attributes["metadata.domain_candidates"] == "['data']"
+        assert (
+            spans["tool_domain_candidates"].attributes["metadata.domain_candidates"] == "['data']"
+        )
         assert (
             spans["tool_exemplar_retrieval"].attributes["metadata.tool_candidates"]
             == "['query_data']"
@@ -670,17 +672,16 @@ class TestSpanTreeExportedToJaeger:
 
         spans = {s.name: s for s in exporter.get_finished_spans()}
         for name in (
-            "tool_domain_embed",
-            "tool_domain_catalog_search",
+            "tool_domain_candidates",
             "tool_domain_confirm",
             "tool_exemplar_embed",
             "tool_exemplar_catalog_search",
         ):
             assert name in spans, f"missing step span {name}"
-        assert (
-            spans["tool_domain_embed"].parent.span_id
-            == spans["tool_domain_retrieval"].context.span_id
-        )
+        # Layer 1 no longer embeds or vector-searches for a domain (ADR 0002's
+        # 2026-07-19 update), so its candidate lookup is one span, not two.
+        assert "tool_domain_embed" not in spans
+        assert "tool_domain_catalog_search" not in spans
         assert (
             spans["tool_exemplar_embed"].parent.span_id
             == spans["tool_exemplar_retrieval"].context.span_id
