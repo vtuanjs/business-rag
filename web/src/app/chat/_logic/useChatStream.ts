@@ -1,5 +1,5 @@
-import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
-import { streamChat } from "../../../lib/api";
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { getJSON, streamChat } from "../../../lib/api";
 import type { ChatMessage } from "../../../lib/types";
 
 interface StatusEvent {
@@ -9,6 +9,16 @@ interface StatusEvent {
 export interface ContextUsage {
   used: number;
   total: number;
+}
+
+// A thread that hit its hard length cap (backend `thread_full` SSE event,
+// Settings.max_thread_tokens): the turn was refused, not answered. `summary`
+// is a carry-over summary of the whole conversation; `attemptedText` is the
+// message the user just tried to send, so "Start new chat" can restore it.
+export interface ThreadFull {
+  message: string;
+  summary: string | null;
+  attemptedText: string;
 }
 
 interface StatusEntry {
@@ -67,6 +77,46 @@ export function useChatStream({
   const [sending, setSending] = useState(false);
   const [currentStatus, setCurrentStatus] = useState<StatusEntry | null>(null);
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
+  const [threadFull, setThreadFull] = useState<ThreadFull | null>(null);
+  // The thread a live banner belongs to. A refused turn assigns threadId (via
+  // the `thread` event) in the *same* turn it raises the banner, so clearing
+  // on any threadId change would wipe the banner instantly — clear only when
+  // the user navigates to a *different* thread than the one it was raised for.
+  const bannerThreadRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (threadFull && bannerThreadRef.current !== threadId) {
+      setThreadFull(null);
+    }
+  }, [threadId, threadFull]);
+
+  // Clear the ring on a new chat / thread switch — it's about to be refetched
+  // (or stays empty for a fresh thread). Doesn't run on a same-thread
+  // follow-up (threadId unchanged), where the `done` event keeps it current.
+  useEffect(() => {
+    setContextUsage(null);
+  }, [threadId]);
+
+  // Populate the ring on page load / thread switch from the checkpointer, so
+  // it survives a refresh. Skipped mid-turn (`sending`) — the `done` event is
+  // authoritative then, and fetching could clobber it with a pre-checkpoint
+  // read.
+  useEffect(() => {
+    if (sending || !threadId) return;
+    let cancelled = false;
+    getJSON<{ context_usage: ContextUsage | null }>(
+      `/chat/threads/${encodeURIComponent(threadId)}/context`
+    )
+      .then((res) => {
+        if (!cancelled) setContextUsage(res.context_usage);
+      })
+      .catch(() => {
+        // A failed/absent fetch leaves the ring empty rather than erroring.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [threadId, sending]);
   // Forces a re-render every second while a turn is in flight so the
   // in-progress status entry's elapsed time keeps ticking up.
   const [, setTick] = useState(0);
@@ -86,8 +136,13 @@ export function useChatStream({
     if (!text || sending) return;
     setSending(true);
     setCurrentStatus(null);
+    setThreadFull(null);
     pushStatus(statusLabel({ status: "routing" }));
+    const userIndex = messages.length;
     const assistantIndex = messages.length + 1;
+    // Set when the backend refuses the turn (thread full): the message was
+    // never processed or persisted, so both optimistic bubbles are dropped.
+    let refused = false;
     // Mirror what the server persists (message text + a markdown image
     // link) in the locally-appended bubble too, so an attached image
     // renders inline immediately instead of only after a thread reload.
@@ -99,6 +154,10 @@ export function useChatStream({
     ]);
 
     let replyText = "";
+    // The thread this turn runs on — threadId for a follow-up, or the id the
+    // `thread` event assigns for a brand-new thread; stamped onto the banner
+    // so navigating away (but not this turn's own assignment) dismisses it.
+    let turnThreadId = threadId;
     try {
       await streamChat(
         {
@@ -108,6 +167,7 @@ export function useChatStream({
         },
         (event, data) => {
           if (event === "thread") {
+            turnThreadId = data;
             setActiveThreadId(data);
           } else if (event === "status") {
             pushStatus(statusLabel(JSON.parse(data)));
@@ -125,6 +185,19 @@ export function useChatStream({
             if (payload.context_usage) {
               setContextUsage(payload.context_usage);
             }
+          } else if (event === "thread_full") {
+            // Terminal: the thread hit its length cap and the turn was
+            // refused. Show the banner + carry-over summary; the optimistic
+            // bubbles are removed in `finally` since nothing was answered.
+            refused = true;
+            setCurrentStatus(null);
+            bannerThreadRef.current = turnThreadId;
+            const payload = JSON.parse(data);
+            setThreadFull({
+              message: payload.message,
+              summary: payload.summary ?? null,
+              attemptedText: text,
+            });
           } else if (event === "error") {
             setMessages((prev) => [...prev, { role: "error", content: data }]);
           }
@@ -133,18 +206,23 @@ export function useChatStream({
     } catch (err) {
       setMessages((prev) => [...prev, { role: "error", content: String(err) }]);
     } finally {
-      setMessages((prev) =>
-        prev[assistantIndex] && !prev[assistantIndex].content
+      setMessages((prev) => {
+        // A refused turn was never sent — drop both optimistic bubbles.
+        if (refused) {
+          return prev.filter((_, i) => i !== assistantIndex && i !== userIndex);
+        }
+        return prev[assistantIndex] && !prev[assistantIndex].content
           ? prev.filter((_, i) => i !== assistantIndex)
-          : prev
-      );
+          : prev;
+      });
       setSending(false);
       setCurrentStatus(null);
-      onSent?.();
+      // A refused turn didn't change the thread, so don't refresh the sidebar.
+      if (!refused) onSent?.();
     }
   }
 
   const status = renderStatusLine(currentStatus, Date.now());
 
-  return { send, sending, status, contextUsage };
+  return { send, sending, status, contextUsage, threadFull };
 }

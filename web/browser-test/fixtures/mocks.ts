@@ -25,6 +25,8 @@ interface MockConfig {
   threads: MockThread[];
   threadDetails: Record<string, unknown>;
   chatStreamEvents: SseEvent[];
+  // What GET /chat/threads/{id}/context returns (the context-usage ring).
+  contextUsage: { used: number; total: number } | null;
   user: { id: number; email: string; type: "USER" | "ADMIN"; created_at: string };
 }
 
@@ -32,6 +34,7 @@ const DEFAULTS: MockConfig = {
   health: { status: "ok", circuits: {} },
   threads: [],
   threadDetails: {},
+  contextUsage: null,
   chatStreamEvents: [
     { event: "thread", data: "mock-thread" },
     { event: "token", data: "Mocked reply." },
@@ -93,6 +96,11 @@ export async function installApiMocks(page: Page, overrides: Partial<MockConfig>
       if (request.method() === "POST") pinnedIds.add(pinMatch[1]);
       else pinnedIds.delete(pinMatch[1]);
       return route.fulfill({ status: 204, body: "" });
+    }
+
+    const contextMatch = pathname.match(/^\/chat\/threads\/([^/]+)\/context$/);
+    if (contextMatch && request.method() === "GET") {
+      return route.fulfill({ json: { context_usage: config.contextUsage } });
     }
 
     const threadMatch = pathname.match(/^\/chat\/threads\/([^/]+)$/);

@@ -5,12 +5,22 @@ fold. Regression guard for the bug where the graph node set the cursor on
 dropped it — every turn restored the default 0, re-condensed the whole history,
 and folded on every turn once the thread went over budget."""
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from agents import graph as graph_mod
-from agents.memory import condense_history
+from agents.memory import condense_history, summarize_for_handoff
 from agents.state import RagState
 from modules.summary import SummaryOutput
+
+
+class _SpyGateway:
+    def __init__(self, summary="folded summary"):
+        self.chat_calls = 0
+        self._summary = summary
+
+    async def chat(self, messages, **kwargs):
+        self.chat_calls += 1
+        return SummaryOutput(summary=self._summary)
 
 
 class _FakeRuntime:
@@ -79,3 +89,91 @@ async def test_condense_history_tail_resets_and_does_not_refold(monkeypatch):
     assert gateway.chat_calls == 1  # unchanged — did NOT refold
     assert summary2 == summary
     assert len(recent2) == len(unfolded_tail)
+
+
+async def test_tool_payloads_do_not_count_toward_budget():
+    """A large retrieval `ToolMessage` in the tail must not trip the token
+    budget: only the visible conversation (user input + assistant output)
+    counts, matching what the UI's context ring shows. Otherwise the fold
+    fires on hidden retrieved-chunk bulk far below the intended budget."""
+
+    class SpyGateway:
+        def __init__(self):
+            self.chat_calls = 0
+
+        async def chat(self, messages, **kwargs):
+            self.chat_calls += 1
+            return SummaryOutput(summary="folded summary")
+
+    gateway = SpyGateway()
+    budget = 1_000  # ~4000 chars of conversation
+
+    # Tiny conversation, but a huge tool payload (retrieved chunks) alongside
+    # it. Under conversation-only accounting this is well under budget.
+    messages = [
+        HumanMessage(content="short question"),
+        AIMessage(content="", tool_calls=[{"name": "search_documents", "args": {}, "id": "c1"}]),
+        ToolMessage(content="X" * 50_000, tool_call_id="c1", name="search_documents"),
+        AIMessage(content="short answer"),
+    ]
+    summary, recent = await condense_history(
+        messages,
+        keep_recent_turns=0,  # token budget alone governs
+        recent_history_token_budget=budget,
+        gateway=gateway,
+    )
+    assert gateway.chat_calls == 0  # the 50k-char tool payload did NOT trigger a fold
+    assert summary is None
+    assert len(recent) == len(messages)
+
+    # The same volume as actual assistant conversation text does fold.
+    messages_as_dialogue = [
+        HumanMessage(content="short question"),
+        AIMessage(content="X" * 50_000),
+    ]
+    summary2, recent2 = await condense_history(
+        messages_as_dialogue,
+        keep_recent_turns=0,
+        recent_history_token_budget=budget,
+        gateway=gateway,
+    )
+    assert gateway.chat_calls == 1  # visible conversation over budget → folded
+    assert summary2 == "folded summary"
+    assert len(recent2) == 1
+
+
+async def test_summarize_for_handoff_folds_everything_excluding_tools():
+    """The carry-over summary (thread hit its hard cap) folds the whole
+    thread — nothing kept verbatim — over the prior summary, and ignores tool
+    machinery just like the rolling fold."""
+    gateway = _SpyGateway(summary="handoff summary")
+    messages = [
+        HumanMessage(content="q1"),
+        AIMessage(content="", tool_calls=[{"name": "search_documents", "args": {}, "id": "c1"}]),
+        ToolMessage(content="X" * 10_000, tool_call_id="c1", name="search_documents"),
+        AIMessage(content="a1"),
+        HumanMessage(content="q2"),
+        AIMessage(content="a2"),
+    ]
+
+    summary = await summarize_for_handoff(
+        messages, existing_summary="earlier summary", gateway=gateway
+    )
+
+    assert gateway.chat_calls == 1
+    assert summary == "handoff summary"
+
+
+async def test_summarize_for_handoff_no_conversation_is_a_passthrough():
+    """A thread with only its prior rolling summary (no fresh conversation to
+    fold) returns that summary unchanged and makes no model call."""
+    gateway = _SpyGateway()
+
+    summary = await summarize_for_handoff(
+        [ToolMessage(content="chunks", tool_call_id="c1", name="search_documents")],
+        existing_summary="only the old summary",
+        gateway=gateway,
+    )
+
+    assert gateway.chat_calls == 0
+    assert summary == "only the old summary"

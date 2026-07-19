@@ -35,8 +35,9 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
     loadOlderMessages,
     setActiveThreadId,
     refreshThreads,
+    startNewChat,
   } = chatThreads;
-  const { send, sending, status, contextUsage } = useChatStream({
+  const { send, sending, status, contextUsage, threadFull } = useChatStream({
     threadId,
     setActiveThreadId,
     messages,
@@ -90,6 +91,22 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
     }
   }
 
+  // A full thread is closed for new turns — start a fresh one and restore the
+  // message the user just tried to send so they can resend it there. Clearing
+  // threadId also dismisses the banner (see useChatStream's threadId effect).
+  function handleStartNewChat() {
+    const restore = threadFull?.attemptedText ?? "";
+    startNewChat();
+    setInput(restore);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.style.height = "auto";
+      el.style.height = `${el.scrollHeight}px`;
+      el.focus();
+    });
+  }
+
   function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
     const file = [...e.clipboardData.files].find((f) => f.type.startsWith("image/"));
     if (file) image.attach(file);
@@ -136,6 +153,20 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
       </div>
 
       <div className="chat-composer">
+        {threadFull && (
+          <div className="chat-thread-full">
+            <Typography.Text strong>{threadFull.message}</Typography.Text>
+            {threadFull.summary && (
+              <details className="chat-thread-full-summary">
+                <summary>Conversation summary</summary>
+                <Markdown text={threadFull.summary} />
+              </details>
+            )}
+            <Button type="primary" size="small" onClick={handleStartNewChat}>
+              Start new chat
+            </Button>
+          </div>
+        )}
         {status && (
           <Typography.Text type="secondary" className="chat-status-line">
             {status}
@@ -182,6 +213,7 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
             placeholder="Ask about your documents…"
             value={input}
             maxLength={MAX_MESSAGE_LENGTH}
+            disabled={!!threadFull}
             onChange={(e) => handleInputChange(e.target.value)}
             onPaste={handlePaste}
             onKeyDown={(e) => {
@@ -194,8 +226,8 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
           <Tooltip
             title={
               contextUsage
-                ? `Context used: ${contextUsage.used.toLocaleString()} / ${contextUsage.total.toLocaleString()} tokens (${contextPercent}%)`
-                : "Context usage: no reply yet this thread"
+                ? `Thread usage: ${contextUsage.used.toLocaleString()} / ${contextUsage.total.toLocaleString()} tokens (${contextPercent}%)`
+                : "Thread usage: no messages yet"
             }
             trigger={["hover", "click"]}
           >
@@ -216,7 +248,7 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
                 icon={<ArrowUpOutlined />}
                 onClick={handleSend}
                 loading={sending || image.uploading}
-                disabled={!input.trim()}
+                disabled={!input.trim() || !!threadFull}
               />
             </span>
           </Tooltip>

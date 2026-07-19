@@ -6,7 +6,12 @@ Rolling summary: once a chat thread's unfolded tail exceeds
 trigger — not a fixed turn count) or, as a fallback, `keep_recent_turns`
 messages, everything except the newest message is folded into a running
 summary via a single `SummaryModule` call (LIGHT-tier, see `TaskType.MEMORY`),
-so long chat threads stop growing the prompt linearly. Folding this way — in
+so long chat threads stop growing the prompt linearly. Both triggers count
+only the *visible conversation* — user turns and assistant replies — never the
+tool-call requests or retrieval-payload `ToolMessage`s that also live in
+history (see `_is_conversation_message`); a turn's retrieved chunks are
+internal machinery, so the budget measures actual dialogue size and folds on
+the same content the UI's context ring shows. Folding this way — in
 one batch down to the newest message, not by shrinking just enough to
 squeeze under the cap — is what keeps cadence batchy (roughly every N tokens
 of new content, not every single turn past the threshold): the unfolded tail
@@ -18,7 +23,7 @@ before building the prompt and persists the returned summary on
 
 from typing import Any
 
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from ai_gateway import AIGateway
 from ai_gateway.models import estimate_tokens
@@ -36,6 +41,24 @@ def _format_message(message: Any) -> str:
     if not isinstance(content, str):
         content = str(content)
     return f"{role}: {content}"
+
+
+def _is_conversation_message(message: Any) -> bool:
+    """Only the visible conversation — a user's input and the assistant's
+    reply to them — counts toward the rolling-memory budget/ceiling and gets
+    folded into the summary. `ToolMessage` retrieval payloads (a
+    `search_documents` result is the top reranked chunks + context headers,
+    often several thousand tokens) and the tool-call `AIMessage`s that request
+    them are internal turn machinery: invisible to the user, re-fetched every
+    turn, and never part of "the conversation so far." Counting them would
+    fire the fold on hidden retrieval bulk instead of on actual dialogue size
+    — and it's the same content `RagFlow._finalize_usage` already excludes
+    from the context-ring token count, so the two counters would otherwise
+    disagree (fold at ~8k of Human+AI+chunks while the UI shows ~3k of
+    Human+AI)."""
+    return isinstance(message, (HumanMessage, AIMessage)) and not getattr(
+        message, "tool_calls", None
+    )
 
 
 def _estimate_message_tokens(messages: list[Any]) -> int:
@@ -59,10 +82,12 @@ async def condense_history(
     """Return (rolling summary, recent messages to keep verbatim).
 
     `recent_history_token_budget` (estimated tokens) is the primary, dynamic
-    trigger: whenever `messages`' estimated size exceeds it, a fold happens.
-    This is what makes fold cadence content-driven instead of a fixed turn
-    count — a handful of long pasted passages folds in 2 turns, a run of
-    short chat lines can stay verbatim for many more.
+    trigger: whenever the *visible conversation* in `messages` (user turns +
+    assistant replies, per `_is_conversation_message` — tool-call/retrieval
+    messages don't count) exceeds it, a fold happens. This is what makes fold
+    cadence content-driven instead of a fixed turn count — a handful of long
+    pasted passages folds in 2 turns, a run of short chat lines can stay
+    verbatim for many more.
 
     `keep_recent_turns` is a secondary, fallback trigger on message *count* —
     not the primary one — guarding against unbounded growth on threads whose
@@ -84,8 +109,15 @@ async def condense_history(
     if recent_history_token_budget is None:
         recent_history_token_budget = get_settings().recent_history_token_budget
 
-    over_turn_ceiling = keep_recent_turns > 0 and len(messages) > keep_recent_turns
-    over_token_budget = _estimate_message_tokens(messages) > recent_history_token_budget
+    # Both triggers measure only the visible conversation (see
+    # `_is_conversation_message`) — never the tool-call/retrieval-payload
+    # messages that bloat history but aren't dialogue. The fold itself still
+    # slices the full `messages` array below, so nothing is lost from history
+    # and the cursor math stays correct; only the *decision to fold* and the
+    # *summarized transcript* ignore the machinery.
+    conversation = [m for m in messages if _is_conversation_message(m)]
+    over_turn_ceiling = keep_recent_turns > 0 and len(conversation) > keep_recent_turns
+    over_token_budget = _estimate_message_tokens(conversation) > recent_history_token_budget
 
     if len(messages) <= 1 or not (over_turn_ceiling or over_token_budget):
         update_current_span(
@@ -120,8 +152,54 @@ async def condense_history(
     result = await module.run(
         SummaryInput(
             existing_summary=existing_summary,
-            transcript="\n".join(_format_message(m) for m in to_condense),
+            transcript="\n".join(
+                _format_message(m) for m in to_condense if _is_conversation_message(m)
+            ),
         ),
         config=config,
     )
     return result.summary, list(recent)
+
+
+@observe(name="summarize_for_handoff", kind=SpanKind.SUMMARY)
+async def summarize_for_handoff(
+    messages: list[Any],
+    *,
+    existing_summary: str | None = None,
+    gateway: AIGateway | None = None,
+    model_chain: list[str] | None = None,
+    temperature: float = 0.0,
+    system_prompt: str = DEFAULT_SUMMARY_PROMPT,
+    max_tokens: int | None = None,
+    config: dict | None = None,
+) -> str | None:
+    """Fold an entire thread into one carry-over summary, for seeding a new
+    chat when a thread hits its hard length cap (`Settings.max_thread_tokens`).
+
+    Unlike `condense_history`, nothing is kept verbatim — the thread is over,
+    so there is no "recent tail" to preserve: every user/assistant turn (plus
+    any prior rolling summary already folded mid-thread) is compressed into a
+    single handoff summary the next chat can start from. Tool machinery is
+    excluded (`_is_conversation_message`), same as the rolling fold. Returns
+    `existing_summary` unchanged when there is no conversation to fold — a
+    thread with nothing but the prior summary has nothing new to add."""
+    conversation = [m for m in messages if _is_conversation_message(m)]
+    if not conversation:
+        return existing_summary
+    module = SummaryModule(
+        ModuleConfig(
+            model_chain=model_chain,
+            temperature=temperature,
+            system_prompt=system_prompt,
+            max_tokens=max_tokens,
+        ),
+        gateway=gateway,
+    )
+    result = await module.run(
+        SummaryInput(
+            existing_summary=existing_summary,
+            transcript="\n".join(_format_message(m) for m in conversation),
+        ),
+        config=config,
+    )
+    return result.summary

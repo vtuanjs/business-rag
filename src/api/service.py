@@ -19,6 +19,7 @@ from langgraph.graph.state import CompiledStateGraph
 from agents.checkpointer import RETRIABLE_CHECKPOINT_ERRORS
 from agents.context import RagContext, attach_image_stub
 from agents.graph import default_context
+from agents.memory import summarize_for_handoff
 from agents.state import RagState
 from ai_gateway import GatewayError, image_content_block
 from experiments import (
@@ -35,10 +36,14 @@ from api.schemas import (
     ChatThreadDetail,
     ChatThreadPage,
     ChatThreadSummary,
+    ContextUsage,
+    ThreadContextResponse,
 )
 from observability.otel import open_session, score_current_trace, trace_callbacks
 from middlewares import request_id_var, thread_id_var, user_id_var
 from pkg.utils import exponential_backoff_delay, object_key_from_file_path, uuid7
+from settings import get_settings
+from task_type import TaskType
 from storages import (
     ChatFeedbackStore,
     ChatThreadOwner,
@@ -67,6 +72,11 @@ class SSEEventType(StrEnum):
     TOKEN = "token"
     DONE = "done"
     ERROR = "error"
+    # The thread hit its per-thread length cap (Settings.max_thread_tokens);
+    # the turn was refused, not answered. Payload is a JSON object
+    # ({message, tokens_used, limit, summary}) so the UI can disable input,
+    # prompt "start a new chat", and carry the rolling summary forward.
+    THREAD_FULL = "thread_full"
 
 
 # Splits a reply into word-sized, whitespace-preserving chunks for SSE
@@ -141,6 +151,99 @@ async def resolve_chat_thread_id(
         thread_id = uuid7()
         await chat_thread_store.create_owner(thread_id=thread_id, user_id=current_user.id)
     return thread_id
+
+
+# Shown to the user when a thread hits its hard length cap. The turn is
+# refused, not answered, so the copy has to make the next step obvious.
+THREAD_FULL_MESSAGE = (
+    "This conversation has reached its length limit. Please start a new chat to "
+    "continue — a summary of this one is included so you can pick up where you "
+    "left off."
+)
+
+
+async def thread_full_event(
+    chat_graph: CompiledStateGraph, thread_id: str
+) -> dict[str, str] | None:
+    """A terminal `thread_full` SSE event if `thread_id` has reached its hard
+    length cap (`Settings.max_thread_tokens`), else `None` (the turn proceeds).
+
+    The cap is measured on the thread's *accumulated conversation* tokens
+    (`RagState.total_tokens_used` — the same Human+AI estimate the UI's context
+    ring shows), read from the checkpointer before a turn is dispatched. A
+    fresh thread has no checkpoint yet, so it reads 0 and is never blocked on
+    its first turn; the size is the thread's state *before* this turn, so the
+    turn that crosses the cap is still answered and the *next* one is refused.
+
+    On a block we fold the whole thread — the prior rolling summary plus every
+    remaining verbatim turn — into one carry-over summary (`summarize_for_handoff`)
+    and hand it back in the event so the client can seed a new chat with it.
+    `max_thread_tokens = 0` disables the cap entirely."""
+    settings = get_settings()
+    cap = settings.max_thread_tokens
+    if cap <= 0:
+        return None
+    snapshot = await chat_graph.aget_state({"configurable": {"thread_id": thread_id}})
+    values = snapshot.values or {}
+    used = int(values.get("total_tokens_used") or 0)
+    if used < cap:
+        return None
+    summary = await summarize_for_handoff(
+        values.get("messages", []),
+        existing_summary=values.get("chat_summary"),
+        model_chain=settings.model_chain_for(TaskType.MEMORY),
+    )
+    return {
+        "event": SSEEventType.THREAD_FULL,
+        "data": json.dumps(
+            {
+                "message": THREAD_FULL_MESSAGE,
+                "tokens_used": used,
+                "limit": cap,
+                "summary": summary,
+            }
+        ),
+    }
+
+
+def _context_ring_total(context_window: int | None) -> int | None:
+    """Denominator for the context-usage ring. The hard thread cap
+    (`MAX_THREAD_TOKENS`) when it's on — the ring then shows how close the
+    thread is to being refused (`thread_full_event`) — else the last model's
+    context window. `None` when neither is known yet."""
+    cap = get_settings().max_thread_tokens
+    return cap if cap > 0 else context_window
+
+
+async def thread_context_usage(
+    chat_graph: CompiledStateGraph, thread_id: str
+) -> ContextUsage | None:
+    """The thread's context-usage ring, read from the checkpointer so it
+    survives a page refresh / thread switch (the live `done` SSE event only
+    covers the turn that just streamed). `None` until a turn has completed on
+    the thread (`total_tokens_used` unset) or when no denominator is known."""
+    snapshot = await chat_graph.aget_state({"configurable": {"thread_id": thread_id}})
+    values = snapshot.values or {}
+    raw_used = values.get("total_tokens_used")
+    if raw_used is None:
+        return None
+    total = _context_ring_total(values.get("context_window"))
+    if total is None:
+        return None
+    return ContextUsage(used=int(raw_used), total=int(total))
+
+
+async def get_thread_context(
+    chat_graph: CompiledStateGraph,
+    thread_id: str,
+    current_user: User,
+    chat_thread_store: ChatThreadStore,
+) -> ThreadContextResponse:
+    """Context-usage ring for a thread the caller owns (404 otherwise, the
+    existence-hiding rule). Lets the UI show the ring on page load / thread
+    switch, not only after a live turn's `done` event."""
+    await require_owned_thread(thread_id, current_user, chat_thread_store)
+    return ThreadContextResponse(context_usage=await thread_context_usage(chat_graph, thread_id))
 
 
 async def set_chat_thread_pinned(
@@ -378,15 +481,16 @@ async def stream_chat_events(
         for chunk in _CHUNK_RE.findall(content):
             yield {"event": SSEEventType.TOKEN, "data": chunk}
     logger.debug("stream_chat_events: emitting done event")
-    # `context_window` is only ever set once a model has actually answered on
-    # this thread (RagFlow._finalize_usage) — omitted (not zero) until then,
-    # so the client can tell "no data yet" apart from "0-token window".
+    # `total_tokens_used` is only set once a model has actually answered on this
+    # thread (RagFlow._finalize_usage) — omitted (not zero) until then, so the
+    # client can tell "no data yet" apart from "0 tokens used". The ring's
+    # denominator is the hard thread cap (MAX_THREAD_TOKENS) when on, else the
+    # model's context window (`_context_ring_total`) — same shape the
+    # `thread_context_usage` endpoint returns so a refresh matches the stream.
     done_payload: dict = {}
-    if context_window is not None:
-        done_payload["context_usage"] = {
-            "used": total_tokens_used or 0,
-            "total": context_window,
-        }
+    ring_total = _context_ring_total(context_window)
+    if total_tokens_used is not None and ring_total is not None:
+        done_payload["context_usage"] = {"used": total_tokens_used, "total": ring_total}
     yield {"event": SSEEventType.DONE, "data": json.dumps(done_payload)}
 
 

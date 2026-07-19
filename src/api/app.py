@@ -44,6 +44,7 @@ from api.schemas import (
     ChatThreadDetail,
     ChatThreadPage,
     RenameThreadRequest,
+    ThreadContextResponse,
 )
 from auth import get_current_user
 from auth.router import router as auth_router
@@ -218,6 +219,17 @@ async def get_chat_thread(
 ) -> ChatThreadDetail:
     return await service.get_chat_thread(
         get_chat_graph(), thread_id, current_user, chat_thread_store, limit=limit, before=before
+    )
+
+
+@app.get("/chat/threads/{thread_id}/context", response_model=ThreadContextResponse)
+async def get_chat_thread_context(
+    thread_id: str,
+    current_user: User = Depends(get_current_user),
+    chat_thread_store: ChatThreadStore = Depends(get_chat_thread_store),
+) -> ThreadContextResponse:
+    return await service.get_thread_context(
+        get_chat_graph(), thread_id, current_user, chat_thread_store
     )
 
 

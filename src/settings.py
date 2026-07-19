@@ -216,6 +216,21 @@ class RagSettings(BaseSettings):
     # Configurable via env: RECENT_HISTORY_TOKEN_BUDGET.
     recent_history_token_budget: int = 8000
 
+    # Hard per-thread length cap (conversation tokens — the same Human+AI
+    # estimate the UI's context ring shows, `RagState.total_tokens_used`).
+    # Once a thread's accumulated conversation crosses this, a new turn is
+    # refused with a `thread_full` SSE event (carrying a carry-over summary)
+    # instead of being answered, so a conversation stays a few focused
+    # follow-ups rather than an endless thread (by design — a fresh question
+    # belongs in a fresh chat, where retrieval isn't diluted by unrelated
+    # history). Complements recent_history_token_budget rather than replacing
+    # it: that one *summarizes* mid-thread to keep the prompt bounded, this one
+    # *ends* the thread. Keep it above recent_history_token_budget (8000) so a
+    # thread still folds a few times before it fills — set below it and the
+    # in-thread summarizer could never fire (dead config). 0 disables the cap
+    # (unbounded threads). Configurable via env: MAX_THREAD_TOKENS.
+    max_thread_tokens: int = 20000
+
     @property
     def checkpoint_database_url(self) -> str:
         """Plain psycopg DSN for the LangGraph checkpoint tables

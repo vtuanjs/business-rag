@@ -399,7 +399,10 @@ async def _create_owned_thread(
         thread_id = config["configurable"]["thread_id"]
 
         class FakeSnapshot:
-            values = {"messages": messages_by_thread[thread_id]}
+            # An unknown thread (e.g. the per-thread cap check during the very
+            # turn that creates it, before it's registered here) has no state
+            # yet — real aget_state returns empty values, not a KeyError.
+            values = {"messages": messages_by_thread.get(thread_id, [])}
 
         return FakeSnapshot()
 
@@ -442,6 +445,47 @@ async def test_pin_and_unpin_chat_thread_reorders_the_sidebar(client, auth_heade
 
     after_unpin = await client.get("/chat/threads", headers=auth_headers)
     assert [t["thread_id"] for t in after_unpin.json()["threads"]] == [newer, older]
+
+
+async def test_get_chat_thread_context_reports_usage_against_the_cap(
+    client, auth_headers, monkeypatch
+):
+    from settings import RagSettings
+
+    messages_by_thread: dict = {}
+    thread_id = await _create_owned_thread(
+        client, auth_headers, monkeypatch, messages_by_thread, reply="q"
+    )
+
+    monkeypatch.setattr(
+        service_module, "get_settings", lambda: RagSettings(_env_file=None, max_thread_tokens=20000)
+    )
+
+    async def fake_aget_state(config):
+        class FakeSnapshot:
+            values = {"total_tokens_used": 4391, "context_window": 131072}
+
+        return FakeSnapshot()
+
+    monkeypatch.setattr(runtime_module.get_chat_graph(), "aget_state", fake_aget_state)
+
+    response = await client.get(f"/chat/threads/{thread_id}/context", headers=auth_headers)
+    assert response.status_code == 200
+    usage = response.json()["context_usage"]
+    assert usage["used"] == 4391
+    # Denominator is MAX_THREAD_TOKENS, not the 131072 model context window.
+    assert usage["total"] == 20000
+
+
+async def test_get_chat_thread_context_404s_for_a_thread_the_caller_does_not_own(
+    client, monkeypatch
+):
+    owner_headers = await _register_and_login(client, "ctx-owner@example.com")
+    other_headers = await _register_and_login(client, "ctx-other@example.com")
+    thread_id = await _create_owned_thread(client, owner_headers, monkeypatch, {})
+
+    response = await client.get(f"/chat/threads/{thread_id}/context", headers=other_headers)
+    assert response.status_code == 404
 
 
 async def test_pin_chat_thread_requires_authentication(client):

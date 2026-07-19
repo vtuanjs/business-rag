@@ -197,6 +197,12 @@ async def stream_chat_via_orchestrator(thread_id: str, body: ChatRequest, user_i
     only — the reply is checkpointed regardless.
     """
     yield {"event": SSEEventType.THREAD, "data": thread_id}
+    # Enforce the per-thread length cap before spending a worker slot: a full
+    # thread is refused with a terminal `thread_full` event, never dispatched.
+    full = await service.thread_full_event(get_chat_graph(), thread_id)
+    if full is not None:
+        yield full
+        return
     try:
         ref = await chat_turn.aio_run_no_wait(
             ChatTaskInput(

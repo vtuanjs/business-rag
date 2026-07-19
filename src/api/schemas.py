@@ -64,6 +64,20 @@ class ChatThreadDetail(BaseModel):
     next_before: int | None = None
 
 
+class ContextUsage(BaseModel):
+    """The chat context-usage ring: conversation tokens used vs. the denominator
+    (`MAX_THREAD_TOKENS` when the hard cap is on, else the last model's context
+    window). Mirrors the live `done` SSE event's `context_usage` shape."""
+
+    used: int
+    total: int
+
+
+class ThreadContextResponse(BaseModel):
+    # None until a turn has actually completed on this thread (no data yet).
+    context_usage: ContextUsage | None = None
+
+
 class ChatMessageFeedbackRequest(BaseModel):
     rating: FeedbackRating
     comment: str | None = Field(default=None, max_length=MAX_FEEDBACK_COMMENT_LENGTH)
