@@ -243,6 +243,12 @@ class RagFlow:
         self.state.condensed_message_count = len(history) - len(recent)
 
         query = self._latest_user_text(history)
+        # A bare "yes" to last turn's ask notice must pin even though it has
+        # no reason to make this turn call search_documents again — done
+        # before tool resolution so a pin lands before this turn's own
+        # search (if any) is scoped by `search_document_ids_var` below.
+        self._confirm_pending_document_focus(query)
+        search_document_ids_var.set(self.state.document_ids or None)
         selection = await self._resolve_chat_tools(history)
         update_current_span(
             metadata={
@@ -662,6 +668,32 @@ class RagFlow:
             result = f"Error: tool {name!r} failed: {exc}"
             update_current_observation(input=args, output=result)
             return result
+
+    def _confirm_pending_document_focus(self, query: str) -> None:
+        """Stay-on-document: pin `self.state.pending_document_id` immediately
+        when this turn is a bare "yes" to the ask notice from a prior turn —
+        checked unconditionally, before tool resolution, because a plain
+        confirmation reply ("yes") gives the model no reason to call
+        `search_documents` again. `_handle_document_focus` below only ever
+        runs when a round actually requested tool calls, so relying on it
+        alone silently drops a confirmation that arrives on a tool-free
+        turn."""
+        settings = get_settings()
+        if not settings.document_pinning_enabled:
+            return
+        pending_id = self.state.pending_document_id
+        if pending_id is None or not is_affirmative_reply(query):
+            return
+        self.state.document_ids = [*self.state.document_ids, pending_id]
+        self.state.pending_document_id = None
+        self.state.pending_document_streak = 0
+        self._document_pin_note_pending = True
+        score_current_trace(
+            name=_DOCUMENT_PIN_SCORE,
+            value="pinned_confirmed",
+            data_type="CATEGORICAL",
+            comment=pending_id,
+        )
 
     def _handle_document_focus(self, messages: list, query: str) -> None:
         """Stay-on-document: react to whatever `search_documents` flagged

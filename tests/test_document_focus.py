@@ -142,6 +142,54 @@ class TestHandleDocumentFocus:
         )
 
 
+class TestConfirmPendingDocumentFocus:
+    """`_confirm_pending_document_focus` must pin a bare "yes" even when this
+    turn never calls `search_documents` — a plain confirmation reply gives
+    the model no reason to search again, so `_handle_document_focus` (which
+    only ever runs after a round requested tool calls) would otherwise never
+    see the confirmation at all."""
+
+    def test_bare_yes_pins_without_a_fresh_search_signal(self, monkeypatch):
+        _stub_settings(monkeypatch)
+        document_focus_var.set(None)  # no search_documents call this turn
+        flow = _flow(pending_document_id="doc-1", pending_document_streak=1)
+
+        flow._confirm_pending_document_focus("yes")
+
+        assert flow.state.document_ids == ["doc-1"]
+        assert flow.state.pending_document_id is None
+        assert flow.state.pending_document_streak == 0
+        assert flow._document_pin_note_pending is True
+
+    def test_no_pending_document_is_a_no_op(self, monkeypatch):
+        _stub_settings(monkeypatch)
+        flow = _flow()
+
+        flow._confirm_pending_document_focus("yes")
+
+        assert flow.state.document_ids == []
+        assert flow._document_pin_note_pending is False
+
+    def test_non_affirmative_reply_leaves_pending_untouched(self, monkeypatch):
+        _stub_settings(monkeypatch)
+        flow = _flow(pending_document_id="doc-1", pending_document_streak=1)
+
+        flow._confirm_pending_document_focus("what about doc two instead?")
+
+        assert flow.state.document_ids == []
+        assert flow.state.pending_document_id == "doc-1"
+        assert flow._document_pin_note_pending is False
+
+    def test_disabled_setting_is_a_no_op(self, monkeypatch):
+        _stub_settings(monkeypatch, document_pinning_enabled=False)
+        flow = _flow(pending_document_id="doc-1", pending_document_streak=1)
+
+        flow._confirm_pending_document_focus("yes")
+
+        assert flow.state.document_ids == []
+        assert flow.state.pending_document_id == "doc-1"
+
+
 def _chunk(chunk_id: str, document_id: str) -> Chunk:
     return Chunk(id=chunk_id, document_id=document_id, ordinal=0, text=f"text {chunk_id}")
 
