@@ -113,6 +113,25 @@ def format_number(value: float) -> str:
     return str(int(value)) if value.is_integer() else f"{value:.10g}"
 
 
+def message_content_text(content: object) -> str:
+    """Plain text of a chat message's `content`, whichever shape a provider
+    returned it in: a bare string, or the multimodal content-list of blocks
+    (`[{"type": "text", "text": ...}, {"type": "image_url", ...}]`) that
+    OpenAI-wire providers use. `str(content)` on the list shape leaks a raw
+    Python repr (`[{'type': 'text', 'text': '...\\n...'}]`, escaped newlines
+    and all) straight to the user — so both the SSE `done` payload and stored
+    history route through here instead."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return ""
+
+
 _HAS_DIGIT_RE = re.compile(r"\d")
 
 # Below this length, a number-less query is judged too low-content to key a

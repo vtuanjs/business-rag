@@ -33,7 +33,7 @@ from ai_gateway import (
     get_last_call_usage,
 )
 from ai_gateway.guardrails import GUARDRAIL_REGISTRY, GuardrailName, resolve_guardrails
-from pkg.utils import short_hash
+from pkg.utils import message_content_text, short_hash
 from settings import get_settings
 from tool_names import DomainToolName
 from tools import TOOL_REGISTRY, resolve_tools, search_principal_ids_var
@@ -401,15 +401,7 @@ class RagFlow:
     def _content_text(content: object) -> str:
         """Plain text of a message's content, dropping non-text parts of the
         multimodal content-list shape (text + image blocks)."""
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            return " ".join(
-                part.get("text", "")
-                for part in content
-                if isinstance(part, dict) and part.get("type") == "text"
-            )
-        return ""
+        return message_content_text(content)
 
     @classmethod
     def _latest_user_text(cls, messages: list) -> str:

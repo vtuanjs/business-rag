@@ -9,6 +9,7 @@ default:
 # only when a specific provider's model is first reached at runtime.
 init:
     mise install
+    just sync-extra
     cd web && npm install
 
 # Infrastructure only — the Hatchet worker that runs chat/background tasks is
@@ -238,7 +239,6 @@ db-makeseed name:
 dev:
     just db-migrate
     just seed
-    just sync-extra
     just sync-tools
     just sync-criteria
     just sync-evals

@@ -41,7 +41,12 @@ from api.schemas import (
 )
 from observability.otel import open_session, score_current_trace, trace_callbacks
 from middlewares import request_id_var, thread_id_var, user_id_var
-from pkg.utils import exponential_backoff_delay, object_key_from_file_path, uuid7
+from pkg.utils import (
+    exponential_backoff_delay,
+    message_content_text,
+    object_key_from_file_path,
+    uuid7,
+)
 from settings import get_settings
 from task_type import TaskType
 from storages import (
@@ -121,8 +126,7 @@ def object_key_from_path(path: str) -> str:
 
 
 def message_text(message: BaseMessage) -> str:
-    content = message.content
-    return content if isinstance(content, str) else str(content)
+    return message_content_text(message.content)
 
 
 async def require_owned_thread(

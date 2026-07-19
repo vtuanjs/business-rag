@@ -5,6 +5,7 @@ import pytest
 from pkg.utils import (
     cosine_similarity,
     is_transient,
+    message_content_text,
     wrap_untrusted_data,
 )
 
@@ -88,6 +89,33 @@ class TestIsTransient:
 
         assert is_transient(RateLimitError("token limit exceeded for this request")) is False
         assert is_transient(Exception("context_length_exceeded")) is False
+
+
+class TestMessageContentText:
+    def test_bare_string_passes_through(self):
+        assert message_content_text("hello\nworld") == "hello\nworld"
+
+    def test_extracts_text_from_content_block_list(self):
+        # The OpenAI-wire content-list shape some providers return; without
+        # extraction this leaks a Python repr (`[{'type': 'text', ...}]`,
+        # escaped newlines and all) to the user.
+        content = [{"type": "text", "text": "Tuyệt vời!\n\n### Chi tiết"}]
+        assert message_content_text(content) == "Tuyệt vời!\n\n### Chi tiết"
+
+    def test_drops_non_text_blocks(self):
+        content = [
+            {"type": "text", "text": "look:"},
+            {"type": "image_url", "image_url": {"url": "data:..."}},
+        ]
+        assert message_content_text(content) == "look:"
+
+    def test_joins_multiple_text_blocks(self):
+        content = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+        assert message_content_text(content) == "a b"
+
+    def test_unknown_shape_returns_empty(self):
+        assert message_content_text(None) == ""
+        assert message_content_text(42) == ""
 
 
 class TestWrapUntrustedData:

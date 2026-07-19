@@ -83,7 +83,11 @@ class RagContext(BaseModel):
     memory_temperature: float = 0.0
 
     # Output-length caps, per task. None -> provider default (uncapped).
-    chat_max_tokens: int | None = 2048
+    # 4096 gives a detailed grounded answer room to finish rather than
+    # truncating mid-sentence; every chain model's own completion ceiling is
+    # >= 8192, and `model_selection.clamp_max_tokens` clamps this down per
+    # attempt for any model that publishes a lower one, so it's a safe cap.
+    chat_max_tokens: int | None = 4096
     memory_max_tokens: int | None = 1024
 
     chat_system_prompt: str = _prompt_field(
