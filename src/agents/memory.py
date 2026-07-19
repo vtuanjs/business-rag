@@ -65,6 +65,66 @@ def _estimate_message_tokens(messages: list[Any]) -> int:
     return estimate_tokens(sum(len(_format_message(m)) for m in messages))
 
 
+# Stamped onto a turn's `HumanMessage.additional_kwargs` at build time
+# (`api.service.build_chat_state_and_context`) with the originating Hatchet
+# `workflow_run_id`. A replay re-runs the *same* run, so the replayed human
+# message carries the *same* key as the original — which is how
+# `dedupe_replayed_turns` tells a replay apart from a user who merely typed
+# the same text again (a distinct run, hence a distinct key). Not the message
+# `id`: that would make LangGraph's `add_messages` collapse the duplicate at
+# write time, and the point is to keep it stored (useful when testing a
+# replay) while hiding it from the prompt/UI.
+REPLAY_KEY = "replay_run_id"
+
+
+def _replay_key(message: BaseMessage) -> str | None:
+    return (getattr(message, "additional_kwargs", None) or {}).get(REPLAY_KEY)
+
+
+def dedupe_replayed_turns(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Collapse an adjacent replayed turn, keeping the last copy.
+
+    A Hatchet Replay (ADR 0020) re-runs a finished chat turn: it appends a
+    *second* `HumanMessage` (with a fresh id, so `add_messages` doesn't
+    collapse it) plus a fresh reply rather than overwriting the first. The
+    duplicate is left in the checkpointer on purpose — useful when testing a
+    replay — but feeding the model the same turn twice wastes context and can
+    confuse it, so this drops it for the *prompt/UI only*.
+
+    A "turn" is a `HumanMessage` plus every following message up to the next
+    `HumanMessage` (its reply and any tool-call/`ToolMessage` machinery). Two
+    turns collapse only when their human messages carry the **same
+    `REPLAY_KEY`** (the originating run id) **and** are adjacent — the exact
+    replay shape. Keying on the run id, not the text, is what makes this safe:
+    a user who legitimately re-asks the same question is a *different* run, so
+    its key differs and both turns are kept. A human message with no key (a
+    pre-feature message, or a non-task path that never stamped one) never
+    collapses. Being a pure function of an append-only log, the collapsed
+    prefix is stable across turns, so `condensed_message_count` stays aligned.
+    """
+    turns: list[list[BaseMessage]] = []
+    for message in messages:
+        if isinstance(message, HumanMessage) or not turns:
+            turns.append([message])
+        else:
+            turns[-1].append(message)
+
+    kept: list[list[BaseMessage]] = []
+    for turn in turns:
+        head = turn[0]
+        if (
+            isinstance(head, HumanMessage)
+            and kept
+            and isinstance(kept[-1][0], HumanMessage)
+            and (key := _replay_key(head)) is not None
+            and key == _replay_key(kept[-1][0])
+        ):
+            kept[-1] = turn  # keep the last (most recent) copy
+        else:
+            kept.append(turn)
+    return [message for turn in kept for message in turn]
+
+
 @observe(name="condense_history", kind=SpanKind.SUMMARY)
 async def condense_history(
     messages: list[Any],

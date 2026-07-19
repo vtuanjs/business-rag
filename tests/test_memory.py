@@ -177,3 +177,107 @@ async def test_summarize_for_handoff_no_conversation_is_a_passthrough():
 
     assert gateway.chat_calls == 0
     assert summary == "only the old summary"
+
+
+def _human(text, run_id=None):
+    from agents.memory import REPLAY_KEY
+
+    return HumanMessage(content=text, additional_kwargs={REPLAY_KEY: run_id} if run_id else {})
+
+
+def _texts(messages):
+    return [(type(m).__name__, m.content) for m in messages]
+
+
+def test_dedupe_replayed_turns_collapses_same_run_id():
+    """The Hatchet-Replay signature — the same run re-executed, so a second
+    human message carrying the *same* run id + a fresh reply is appended —
+    collapses to the last copy for the prompt."""
+    from agents.memory import dedupe_replayed_turns
+
+    messages = [
+        _human("hi", run_id="run-A"),
+        AIMessage(content="reply-1"),
+        _human("hi", run_id="run-A"),
+        AIMessage(content="reply-2"),
+    ]
+
+    assert _texts(dedupe_replayed_turns(messages)) == [
+        ("HumanMessage", "hi"),
+        ("AIMessage", "reply-2"),
+    ]
+
+
+def test_dedupe_replayed_turns_keeps_tool_machinery_of_last_copy():
+    """A turn is the human message plus its reply *and* any tool-call/
+    ToolMessage machinery up to the next human message — the whole last turn
+    survives, the whole earlier one is dropped."""
+    from agents.memory import dedupe_replayed_turns
+
+    messages = [
+        _human("q", run_id="run-A"),
+        AIMessage(content="", tool_calls=[{"name": "t", "args": {}, "id": "1"}]),
+        ToolMessage(content="old-chunks", tool_call_id="1", name="t"),
+        AIMessage(content="answer-1"),
+        _human("q", run_id="run-A"),
+        AIMessage(content="", tool_calls=[{"name": "t", "args": {}, "id": "2"}]),
+        ToolMessage(content="new-chunks", tool_call_id="2", name="t"),
+        AIMessage(content="answer-2"),
+    ]
+
+    result = dedupe_replayed_turns(messages)
+
+    assert [m.content for m in result if isinstance(m, ToolMessage)] == ["new-chunks"]
+    assert result[-1].content == "answer-2"
+    assert sum(isinstance(m, HumanMessage) for m in result) == 1
+
+
+def test_dedupe_replayed_turns_keeps_genuine_reask_with_same_text():
+    """A user who legitimately re-asks the identical question is a *different*
+    run, so its run id differs and both turns are kept — the safety property
+    keying on the run id (not the text) buys over content matching."""
+    from agents.memory import dedupe_replayed_turns
+
+    messages = [
+        _human("what's the status?", run_id="run-A"),
+        AIMessage(content="a1"),
+        _human("what's the status?", run_id="run-B"),
+        AIMessage(content="a2"),
+    ]
+
+    assert dedupe_replayed_turns(messages) == messages
+
+
+def test_dedupe_replayed_turns_ignores_untagged_messages():
+    """A human message with no run-id tag (a pre-feature message, or a
+    non-task path) never collapses, even against an identical neighbour."""
+    from agents.memory import dedupe_replayed_turns
+
+    messages = [
+        HumanMessage(content="hi"),
+        AIMessage(content="a1"),
+        HumanMessage(content="hi"),
+        AIMessage(content="a2"),
+    ]
+
+    assert dedupe_replayed_turns(messages) == messages
+
+
+def test_dedupe_replayed_turns_collapses_chain_of_replays():
+    """Replaying the same run twice still collapses to the single newest copy
+    (keep-last applied transitively)."""
+    from agents.memory import dedupe_replayed_turns
+
+    messages = [
+        _human("hi", run_id="run-A"),
+        AIMessage(content="r1"),
+        _human("hi", run_id="run-A"),
+        AIMessage(content="r2"),
+        _human("hi", run_id="run-A"),
+        AIMessage(content="r3"),
+    ]
+
+    assert _texts(dedupe_replayed_turns(messages)) == [
+        ("HumanMessage", "hi"),
+        ("AIMessage", "r3"),
+    ]

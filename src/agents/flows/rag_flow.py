@@ -14,7 +14,7 @@ from langchain_core.messages import (
 from langchain_core.tools import BaseTool
 
 from agents.context import RagContext, strip_attached_image_stub
-from agents.memory import condense_history
+from agents.memory import condense_history, dedupe_replayed_turns
 from observability.otel import (
     observe,
     score_current_trace,
@@ -163,7 +163,12 @@ class RagFlow:
         # docstring). Set for the lifetime of this async task; a concurrent
         # turn runs in its own task with its own contextvar copy.
         search_principal_ids_var.set(self.context.principal_ids)
-        history = list(self.state.messages)
+        # Drop an adjacent duplicate human turn (a Hatchet Replay re-runs a
+        # finished turn and appends a second copy rather than overwriting it,
+        # ADR 0020) for the prompt only — the checkpointer keeps the duplicate.
+        # A stable function of the append-only log, so the fold cursor
+        # (condensed_message_count) below still aligns with it turn to turn.
+        history = dedupe_replayed_turns(list(self.state.messages))
         emit_status(StatusStage.ORCHESTRATING)
         blocked = await self._apply_input_guardrails(history)
         if blocked is not None:

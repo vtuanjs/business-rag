@@ -93,7 +93,9 @@ class ChatTaskResult(BaseModel):
     error: str | None = None
 
 
-async def run_chat_turn(input: ChatTaskInput, put_stream: PutStream) -> ChatTaskResult:
+async def run_chat_turn(
+    input: ChatTaskInput, put_stream: PutStream, run_id: str | None = None
+) -> ChatTaskResult:
     """The turn itself, with the orchestrator's stream as an injected sink.
 
     Split from the `@hatchet.task` wrapper below so it can be driven without
@@ -115,6 +117,7 @@ async def run_chat_turn(input: ChatTaskInput, put_stream: PutStream) -> ChatTask
             input.user_id,
             experiment_store,
             input.thread_id,
+            run_id,
         )
 
     reply_parts: list[str] = []
@@ -176,7 +179,7 @@ async def chat_turn(input: ChatTaskInput, ctx: Context) -> ChatTaskResult:
     """Run one turn, forwarding each event onto Hatchet's stream for
     `api.app`'s route to re-frame as SSE. The returned `ChatTaskResult`
     becomes the run's Hatchet output (dashboard Overview)."""
-    return await run_chat_turn(input, ctx.aio_put_stream)
+    return await run_chat_turn(input, ctx.aio_put_stream, ctx.workflow_run_id)
 
 
 async def stream_chat_via_orchestrator(thread_id: str, body: ChatRequest, user_id: str):

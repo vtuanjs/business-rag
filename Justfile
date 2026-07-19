@@ -1,4 +1,8 @@
-set dotenv-load := true
+# Deliberately NOT `set dotenv-load := true`: just's dotenv-load (and `uv run
+# --env-file`) never override an already-exported shell var, so a stale
+# export permanently shadows `.env` no matter how many times the file is
+# fixed/rotated — see scripts/load_env.sh, which every recipe below that talks
+# to Postgres/Hatchet/RustFS/Redis or reads app Settings sources instead.
 
 default:
     @just --list
@@ -58,6 +62,7 @@ tei-down:
 worker:
     #!/usr/bin/env bash
     set -euo pipefail
+    source scripts/load_env.sh
     # Every worker process registers under one shared identity
     # (`orchestrator.worker._WORKER_NAME`), and the engine keeps a single active
     # stream per identity — so starting a second worker deactivates the first's
@@ -158,22 +163,17 @@ down-obs:
     docker compose -f local/docker-compose.yml stop jaeger jaeger-init prometheus loki alloy grafana
 
 # Apply pending Alembic migrations (user accounts, chat thread ownership).
-# Re-sources `.env` with auto-export so it wins over any stale DATABASE_URL
-# lingering in the shell — `just`'s dotenv-load does NOT override an
-# already-exported var, and pydantic-settings prefers a real env var over the
-# `.env` file, so without this a stale export silently points alembic at the
-# wrong database.
 db-migrate:
     #!/usr/bin/env bash
     set -euo pipefail
-    [ -f .env ] && { set -a; . ./.env; set +a; }
+    source scripts/load_env.sh
     uv run alembic upgrade head
 
 # Autogenerate a new Alembic migration from model changes in storages.postgres.models
 db-makemigration message:
     #!/usr/bin/env bash
     set -euo pipefail
-    [ -f .env ] && { set -a; . ./.env; set +a; }
+    source scripts/load_env.sh
     uv run alembic revision --autogenerate -m "{{message}}"
 
 # Two-phase trace_spans/trace_scores archival (ADR 0010): export partitions
@@ -185,6 +185,9 @@ db-makemigration message:
 # recipe is a manual one-off (forcing a run, or when running infra-only via
 # `just up` with no backend process at all). Needs Postgres (`just up`).
 daily-stats:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     uv run python -m observability.daily_stats_cli
 
 # Computes yesterday's drift report (recent-vs-baseline window comparison of
@@ -193,18 +196,27 @@ daily-stats:
 # mechanism as daily-stats; the app's embedded Hatchet worker runs it daily.
 # Manual one-off. Needs Postgres (`just up`).
 drift:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     uv run python -m observability.drift_cli
 
 # Harvests curated training examples from thumbs feedback + passed eval cases
 # into the training_examples review queue (ADR 0015). Idempotent. The app's
 # embedded Hatchet worker runs it daily; manual one-off here. Needs Postgres.
 harvest-feedback:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     uv run python -m feedback
 
 # Evaluates every RUNNING canary experiment once and promotes/rolls-back per
 # its guardrails (ADR 0014). The app's embedded Hatchet worker runs it every
 # 15 min; manual one-off here. Needs Postgres (`just up`).
 canary-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     uv run python -m experiments
 
 # Apply pending seed data (db/seed/*.sql) via goose, tracked in its own
@@ -213,7 +225,7 @@ canary-check:
 seed:
     #!/usr/bin/env bash
     set -euo pipefail
-    [ -f .env ] && { set -a; . ./.env; set +a; }
+    source scripts/load_env.sh
     url="${DATABASE_URL:-postgresql+asyncpg://rag:rag@localhost:5433/rag}"
     dsn="postgres://${url#*://}"
     [[ "$dsn" == *"?"* ]] || dsn="${dsn}?sslmode=disable"
@@ -223,7 +235,7 @@ seed:
 seed-down:
     #!/usr/bin/env bash
     set -euo pipefail
-    [ -f .env ] && { set -a; . ./.env; set +a; }
+    source scripts/load_env.sh
     url="${DATABASE_URL:-postgresql+asyncpg://rag:rag@localhost:5433/rag}"
     dsn="postgres://${url#*://}"
     [[ "$dsn" == *"?"* ]] || dsn="${dsn}?sslmode=disable"
@@ -237,6 +249,9 @@ db-makeseed name:
 # here, so the app alone answers nothing (ADR 0020).
 # Run the FastAPI app on :3000 (--reload)
 dev:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     just db-migrate
     just seed
     just sync-tools
@@ -280,6 +295,9 @@ test:
 # minutes per case before falling through — override either env var to get the
 # app's normal production-tuned retry/circuit behavior instead.
 eval model="" judge_model="" case="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
         LLM_MAX_RETRIES="${LLM_MAX_RETRIES:-0}" \
         CIRCUIT_FAILURE_THRESHOLD="${CIRCUIT_FAILURE_THRESHOLD:-1}" \
@@ -296,12 +314,11 @@ eval model="" judge_model="" case="":
 eval-retrieval dataset:
     #!/usr/bin/env bash
     set -euo pipefail
-    # Re-source .env with auto-export so it wins over a stale DATABASE_URL
-    # lingering in the shell (same trap db-migrate guards against). Without
-    # this, every retrieval channel fails to reach Postgres, the harness
-    # swallows the per-channel errors, and the run reports 0.000 across every
-    # metric — an infra failure that reads exactly like terrible retrieval.
-    [ -f .env ] && { set -a; . ./.env; set +a; }
+    # Without this, every retrieval channel fails to reach Postgres, the
+    # harness swallows the per-channel errors, and the run reports 0.000
+    # across every metric — an infra failure that reads exactly like
+    # terrible retrieval.
+    source scripts/load_env.sh
     HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
         uv run python -m evals.retrieval "{{dataset}}"
 
@@ -311,6 +328,9 @@ eval-retrieval dataset:
 # Pass expect="substring" to assert the answer, tries="N" to repeat (default 5).
 # e.g. just check-tool-domain chemistry "pH of hydrogen ion concentration 1e-3" expect="3"
 check-tool-domain domain question expect="" tries="5":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
         uv run python -m evals.tool_domain_check "{{domain}}" "{{question}}" \
         {{ if expect != "" { "--expect=" + expect } else { "" } }} --tries "{{tries}}"
@@ -330,6 +350,9 @@ sync-extra:
 # round-trips; on a fresh machine that hasn't downloaded the weights yet, force the
 # one-time download with `HF_HUB_OFFLINE=0 just sync-tools`.
 sync-tools force="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
         uv run python -m tools.catalog \
         {{ if force =~ "true" { "--force" } else { "" } }}
@@ -339,6 +362,9 @@ sync-tools force="false":
 # Needs Postgres (just up + db-migrate) + embeddings, same offline-model
 # rationale as sync-tools.
 ingest path title="" collection="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
         uv run python -m ingestion.cli "{{ path }}" \
         {{ if title != "" { "--title " + title } else { "" } }} \
@@ -351,6 +377,9 @@ ingest path title="" collection="":
 # not the embedding model. Skip is whole-suite (content hash of the full
 # set); force="true" always rewrites.
 sync-evals force="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     uv run python -m evals.catalog \
         {{ if force =~ "true" { "--force" } else { "" } }}
 
@@ -362,6 +391,9 @@ sync-evals force="false":
 # Skip is per-prompt (content hash of description+text); force="true"
 # always rewrites.
 sync-prompts force="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     uv run python -m prompts.catalog \
         {{ if force =~ "true" { "--force" } else { "" } }}
 
@@ -375,21 +407,33 @@ sync-prompts force="false":
 # needs Postgres. Skip is per-criterion (content hash of case_type+
 # description+threshold); force="true" always rewrites.
 sync-criteria force="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     uv run python -m evals.criteria_catalog \
         {{ if force =~ "true" { "--force" } else { "" } }}
 
 # List escalations with no tool covering them yet (tools.escalation.admin).
 list-escalations tool_domain="" limit="50":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     uv run python -m tools.escalation.admin list \
         {{ if tool_domain != "" { "--tool-domain=" + tool_domain } else { "" } }} --limit "{{limit}}"
 
 # Mark an escalation as covered by a real tool now — excludes it from the
 # semantic-reuse cache immediately; the row stays as history unless deleted.
 promote-escalation id:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     uv run python -m tools.escalation.admin promote "{{id}}"
 
 # Permanently delete an escalation row.
 delete-escalation id:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/load_env.sh
     uv run python -m tools.escalation.admin delete "{{id}}"
 
 # Live smoke check: one real gateway call (hits OpenRouter with your .env key —
@@ -397,6 +441,7 @@ delete-escalation id:
 llm-smoke message="Reply with exactly: pong":
     #!/usr/bin/env bash
     set -euo pipefail
+    source scripts/load_env.sh
     uv run python -c "
     import asyncio
     from ai_gateway.gateway import AIGateway

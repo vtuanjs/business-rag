@@ -25,6 +25,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from agents.graph import graph_builder
+from agents.memory import dedupe_replayed_turns
 from settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -95,7 +96,10 @@ async def thread_history(graph: CompiledStateGraph, thread_id: str) -> list[tupl
     has no state yet."""
     snapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}})
     history: list[tuple[str, str]] = []
-    for message in snapshot.values.get("messages", []):
+    # Dedup an adjacent replayed turn identically to `GET /chat/threads/{id}`
+    # (`api.service.get_thread_messages`) so a stored `message_index` resolves
+    # to the same message the client addressed. See `dedupe_replayed_turns`.
+    for message in dedupe_replayed_turns(snapshot.values.get("messages", [])):
         if isinstance(message, HumanMessage):
             role = "user"
         elif isinstance(message, AIMessage):

@@ -21,7 +21,7 @@ Business-knowledge RAG (retrieval-augmented generation) chatbot backend on **Lan
 
 ## Commands
 
-Tools (Python, Node, ollama, just) are managed with [mise](https://mise.jdx.dev/). Everything is in the `Justfile` — run `just` to list.
+Tools (Python, Node, ollama, just) are managed with [mise](https://mise.jdx.dev/). Everything is in the `Justfile` — run `just` to list. Any recipe touching Postgres/Hatchet/RustFS/Redis or reading app `Settings` sources `scripts/load_env.sh` (`set -a; . ./.env; . ./.env.local; set +a`) rather than relying on `set dotenv-load` — dotenv semantics (both `just`'s and `uv run --env-file`'s) let an already-exported shell var win over the file, so a stale export (e.g. a `HATCHET_CLIENT_TOKEN` pasted into a long-lived terminal before a token rotation) silently shadows every future `.env` fix in that session. `source scripts/load_env.sh` at the top of a new recipe if it needs the same guarantee.
 
 ```bash
 just init           # mise install + uv sync + npm install (web/)

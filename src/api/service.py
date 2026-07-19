@@ -19,7 +19,7 @@ from langgraph.graph.state import CompiledStateGraph
 from agents.checkpointer import RETRIABLE_CHECKPOINT_ERRORS
 from agents.context import RagContext, attach_image_stub
 from agents.graph import default_context
-from agents.memory import summarize_for_handoff
+from agents.memory import REPLAY_KEY, dedupe_replayed_turns, summarize_for_handoff
 from agents.state import RagState
 from ai_gateway import GatewayError, image_content_block
 from experiments import (
@@ -321,11 +321,18 @@ async def build_chat_state_and_context(
     user_id: str,
     experiment_store: ExperimentStore,
     thread_id: str,
+    run_id: str | None = None,
 ) -> tuple[RagState, RagContext, list[AppliedVariant]]:
     """Build this turn's graph input. Takes a bare `user_id` rather than a
     `User` because it only ever needed the id, and its caller is now the
     chat task (`api.chat_task`), whose input deliberately carries no more of
-    the caller than that."""
+    the caller than that.
+
+    `run_id` is the originating Hatchet `workflow_run_id`, stamped onto the
+    human message so a Hatchet Replay (which re-runs the same run) can be
+    told apart from a genuine re-ask and deduped at read time — see
+    `agents.memory.dedupe_replayed_turns`. Optional so non-task callers/tests
+    that don't have a run id just skip the tag (those turns never dedupe)."""
     message_content = body.message
     if body.image_path:
         # Persisted history only ever gets the path (a few dozen bytes) —
@@ -336,7 +343,11 @@ async def build_chat_state_and_context(
         # strips this stub back out of the model-facing text (see
         # `agents.context.strip_attached_image_stub`).
         message_content = attach_image_stub(body.message, body.image_path)
-    state = RagState(messages=[HumanMessage(content=message_content)])
+    human = HumanMessage(
+        content=message_content,
+        additional_kwargs={REPLAY_KEY: run_id} if run_id else {},
+    )
+    state = RagState(messages=[human])
     context = default_context(state)
     # search_documents's ACL scope for this turn: the caller themselves plus
     # the "every authenticated user" role every document is granted by
@@ -563,9 +574,15 @@ async def get_chat_thread(
     user_id_var.set(str(current_user.id))
     thread_id_var.set(thread_id)
     snapshot = await chat_graph.aget_state({"configurable": {"thread_id": thread_id}})
+    # Dedup an adjacent replayed turn (a Hatchet Replay appends a second copy
+    # rather than overwriting, ADR 0020) so the UI never shows it twice. Done
+    # on the raw list before the visible filter, identically to
+    # `agents.checkpointer.thread_history`, so `message_index` (the only
+    # per-message address this repo has) stays aligned between what the client
+    # sees here and what feedback harvest resolves from that resolver.
     messages = [
         ChatMessage(role="user" if isinstance(m, HumanMessage) else "assistant", content=text)
-        for m in snapshot.values.get("messages", [])
+        for m in dedupe_replayed_turns(snapshot.values.get("messages", []))
         if isinstance(m, (HumanMessage, AIMessage)) and (text := message_text(m))
     ]
     if not messages:
