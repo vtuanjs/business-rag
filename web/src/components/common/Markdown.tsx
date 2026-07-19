@@ -13,8 +13,17 @@ import { fetchBlobUrl } from "../../lib/api";
 //
 // Order matters: display delimiters ($$, \[) are tried before their inline
 // counterparts ($, \() so the greedy pair isn't split by the shorter one.
+//
+// The inline $...$ alternative follows Pandoc's tex_math_dollars heuristic to
+// avoid swallowing bare currency amounts as math: the opening $ must not be
+// followed by whitespace, the closing $ must not be preceded by whitespace,
+// and the closing $ must not be immediately followed by a digit. That last
+// rule is what stops "$10k (purchase) ... -> $2.8k/yr" from being read as one
+// math span running from the first $ to the second — without it, the second
+// $ (which actually opens its own currency figure) gets mistaken for the
+// closing delimiter of the first.
 const MATH_SPAN_RE =
-  /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$[^$\n]+?\$/g;
+  /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)[^$\n]+?(?<!\s)\$(?!\d)/g;
 
 // Private-use codepoints never appear in model output or markdown syntax, so a
 // placeholder framed by them survives marked untouched and can't collide with
