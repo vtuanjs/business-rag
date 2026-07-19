@@ -97,9 +97,11 @@ _DOCUMENT_PIN_SCORE = "document_pin_event"
 # after a confident single-document match is first detected — the model asks
 # the question in its own words rather than repeating this verbatim.
 _ASK_FOCUS_NOTICE_TEMPLATE = (
-    "The user's recent questions appear focused on the document '{title}'. Naturally ask "
-    "them whether they'd like you to focus answers on this document only for the rest of "
-    "the conversation (they can say to keep it broad, or add more documents later)."
+    "First, answer the user's question in full using the search results above, with "
+    "citations as usual — this notice does not replace that answer. Then, the user's recent "
+    "questions appear focused on the document '{title}'; after answering, naturally ask "
+    "whether they'd like you to focus answers on this document only for the rest of the "
+    "conversation (they can say to keep it broad, or add more documents later)."
 )
 
 # Appended verbatim to the final answer the turn a document is actually
