@@ -35,16 +35,17 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
     to fall to*, not just its primary. Each tier is tuned for its actual
     consumer (the task(s) that resolve to it — ROUTER has its own chain
     below, so it isn't sized against any tier's consumers):
-      LIGHT    — MEMORY, ROUTER, CONTEXTUALIZE, QUERY_EXPANSION,
-                 DOC_EXPANSION: cheap, high-frequency per-chunk/per-turn
-                 work, so it leads with the cheapest capable model (Gemini
-                 Flash Lite); no weak 8B models, keyless Ollama + free-vision
-                 tail like the others. SambaNova/Mistral/Cloudflare/GitHub
-                 Models sit between Hyperbolic and the keyless Ollama entry
-                 (same reused per-provider model as their STANDARD-tier slot)
-                 for the same provider-diversity reason as ROUTER — a cheap,
-                 high-frequency task shouldn't collapse to the free-tier tail
-                 just because one provider is rate-limited.
+      LIGHT    — ROUTER, CONTEXTUALIZE, QUERY_EXPANSION, DOC_EXPANSION:
+                 cheap, high-frequency per-chunk/per-turn work, so it leads
+                 with the cheapest capable model (Gemini Flash Lite); no weak
+                 8B models, keyless Ollama + free-vision tail like the
+                 others. SambaNova/Mistral/Cloudflare/GitHub Models sit
+                 between Hyperbolic and the keyless Ollama entry (same reused
+                 per-provider model as their STANDARD-tier slot) for the same
+                 provider-diversity reason as ROUTER — a cheap, high-frequency
+                 task shouldn't collapse to the free-tier tail just because
+                 one provider is rate-limited. (MEMORY used to share this
+                 tier; it has its own chain now — see below.)
       STANDARD — CHAT, JUDGE, CAPTION, ENTITY_EXTRACTION. The workhorse
                  quality tier: solid general reasoning, floor of Flash /
                  Haiku / 70B / DeepSeek.
@@ -91,6 +92,21 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
     last entry regardless of how many providers precede it — it's the one
     chain member guaranteed to work keyless-except-OLLAMA_API_KEY, which is
     what keeps routing alive in CI's OLLAMA-only eval job.
+
+    MEMORY folds already-generated conversation into a rolling summary
+    (agents.memory.condense_history) — still cheap/high-frequency like LIGHT's
+    consumers, but unlike them a bad output *compounds*: folding is batchy and
+    one-way, so a summary that drops a name/number/decision has no downstream
+    retrieval step to recover it from, unlike a weak ROUTER or CONTEXTUALIZE
+    call which only costs that one call's quality. That asymmetry is why it
+    gets its own chain instead of sharing LIGHT's: leads with gpt-4o-mini
+    (LIGHT's tail entry, STANDARD's lead) for materially better instruction-
+    following on "preserve every concrete fact, compress everything else"
+    than a Flash-Lite/8B-class model, while everything after the lead is
+    LIGHT's own cast (same cost floor, just reordered) — this is a quality
+    nudge on the primary model, not a jump to STANDARD's full cost profile,
+    since a fallback is already a degraded case and shouldn't also be
+    expensive. Alibaba tail is LIGHT's flash-class list, unchanged.
 
     qwen3-coder-480b (not 20b/gpt-oss) is the keyless Ollama-Cloud entry in
     STANDARD/HEAVY/ROUTER: RouterModule's reply is a structured RouterOutput,
@@ -199,6 +215,24 @@ def _default_model_chains() -> dict[ModelChainName, list[str]]:
             Provider.ALIBABA.model_id(Model.QWEN3_5_FLASH),
             Provider.ALIBABA.model_id(Model.QWEN3_6_FLASH),
             Provider.ALIBABA.model_id(Model.QWEN3_30B_A3B_INSTRUCT_2507),
+            Provider.ALIBABA.model_id(Model.QWEN_TURBO),
+        ],
+        ModelChainName.MEMORY: [
+            Provider.OPENROUTER.model_id(Model.GPT_4O_MINI),
+            Provider.GROQ.model_id(Model.GROQ_LLAMA_3_3_70B),
+            Provider.HYPERBOLIC.model_id(Model.HYPERBOLIC_LLAMA_3_3_70B),
+            Provider.SAMBANOVA.model_id(Model.SAMBANOVA_LLAMA_3_3_70B),
+            Provider.MISTRAL.model_id(Model.MISTRAL_SMALL),
+            Provider.CLOUDFLARE.model_id(Model.CLOUDFLARE_LLAMA_3_3_70B),
+            Provider.GITHUB.model_id(Model.GPT_4O_MINI),
+            Provider.OLLAMA.model_id(Model.OLLAMA_GPT_OSS_20B_CLOUD),
+            Provider.ANYAPI.model_id(Model.ANYAPI_GEMINI_2_5_FLASH),
+            Provider.OPENROUTER.model_id(Model.GEMINI_2_5_FLASH_LITE),
+            Provider.ALIBABA.model_id(Model.QWEN_FLASH),
+            Provider.ALIBABA.model_id(Model.QWEN3_5_FLASH),
+            Provider.ALIBABA.model_id(Model.QWEN3_6_FLASH),
+            Provider.ALIBABA.model_id(Model.QWEN3_30B_A3B_INSTRUCT_2507),
+            Provider.ALIBABA.model_id(Model.QWEN3_CODER_FLASH),
             Provider.ALIBABA.model_id(Model.QWEN_TURBO),
         ],
         # Left empty by default: the `_default_to_standard` validator below

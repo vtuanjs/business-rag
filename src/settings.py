@@ -110,16 +110,23 @@ class RagSettings(BaseSettings):
     # resolution above for a task that needs something bespoke. Configurable
     # via env, e.g. TASK_MODEL_CHAINS='{"chat": ["ollama:qwen3:4b"]}'.
     #
-    # ROUTER needs a bespoke chain rather than a shared tier, but the
-    # concrete "<provider>:<model>" ids it names live in the gateway
-    # (`Settings.model_chains`, keyed by `ModelChainName.ROUTER` alongside
-    # every other chain there) so no feature-layer file references a
-    # Model/Provider name — see the architecture rule "feature libraries must
-    # not know model names at all". This dict just maps the owning TaskType
-    # onto it; a TASK_MODEL_CHAINS env override still wins.
+    # ROUTER and MEMORY each need a bespoke chain rather than a shared tier,
+    # but the concrete "<provider>:<model>" ids they name live in the gateway
+    # (`Settings.model_chains`, keyed by `ModelChainName.ROUTER`/`.MEMORY`
+    # alongside every other chain there) so no feature-layer file references
+    # a Model/Provider name — see the architecture rule "feature libraries
+    # must not know model names at all". MEMORY was split out of the LIGHT
+    # tier it used to share with ROUTER/CONTEXTUALIZE/QUERY_EXPANSION/
+    # DOC_EXPANSION: a lossy summary fold has no downstream retrieval step to
+    # recover a dropped fact from (unlike a weak router or contextualize
+    # call), so its chain leads with a stronger model than LIGHT's own lead
+    # (see `_default_model_chains`'s MEMORY docstring) without paying
+    # STANDARD's full cost floor. This dict just maps each owning TaskType
+    # onto its chain; a TASK_MODEL_CHAINS env override still wins.
     task_model_chains: dict[TaskType, list[str]] = Field(
         default_factory=lambda: {
             TaskType.ROUTER: get_gateway_settings().model_chains[ModelChainName.ROUTER],
+            TaskType.MEMORY: get_gateway_settings().model_chains[ModelChainName.MEMORY],
         }
     )
 
@@ -200,9 +207,14 @@ class RagSettings(BaseSettings):
     # dynamic fold trigger: fold cadence tracks actual content size instead
     # of a fixed turn count, so a handful of unusually long messages (a big
     # pasted question, a huge tool result) folds sooner, and a run of
-    # short chat lines can stay verbatim longer. Configurable via
-    # env: RECENT_HISTORY_TOKEN_BUDGET.
-    recent_history_token_budget: int = 4000
+    # short chat lines can stay verbatim longer. Raised from 4000: at 4000,
+    # a thread with a few pasted documents/tool results folded within 1-2
+    # turns, forcing MEMORY to compress detail-dense content aggressively
+    # and often before there was much redundancy worth compressing. 8000
+    # keeps more of a thread verbatim (exact wording, not a lossy summary)
+    # before the first fold, trading a larger prompt for fewer/later folds.
+    # Configurable via env: RECENT_HISTORY_TOKEN_BUDGET.
+    recent_history_token_budget: int = 8000
 
     @property
     def checkpoint_database_url(self) -> str:

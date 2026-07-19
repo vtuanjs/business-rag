@@ -18,9 +18,9 @@ class ModelTier(str, Enum):
 class ModelChainName(str, Enum):
     """Keys of `Settings.model_chains` — the single place every fallback
     chain in the gateway is declared. The three `ModelTier` values (a task's
-    weight resolves to whichever chain shares that name) plus one task
-    bespoke enough to need its own chain rather than share a tier's
-    (ROUTER — see `model_chains`' docstring for why), plus the
+    weight resolves to whichever chain shares that name) plus two tasks
+    bespoke enough to need their own chain rather than share a tier's
+    (ROUTER, MEMORY — see `model_chains`' docstring for why), plus the
     chain any task/tier falls back to when unset (DEFAULT). A `ModelTier`
     member and the `ModelChainName` member of the same name compare and hash
     equal (both are plain `str` underneath), so `model_chains.get(some_tier)`
@@ -30,4 +30,5 @@ class ModelChainName(str, Enum):
     STANDARD = "standard"
     HEAVY = "heavy"
     ROUTER = "router"
+    MEMORY = "memory"
     DEFAULT = "default"
