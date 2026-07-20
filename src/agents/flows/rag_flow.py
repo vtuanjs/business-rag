@@ -37,7 +37,7 @@ from ai_gateway.guardrails import GUARDRAIL_REGISTRY, GuardrailName, resolve_gua
 from pkg.utils import message_content_text, short_hash
 from settings import get_settings
 from tool_names import DomainToolName
-from tools import TOOL_REGISTRY, resolve_tools, search_principal_ids_var
+from tools import TOOL_REGISTRY, resolve_tools, search_document_ids_var, search_principal_ids_var
 from tools.router import ToolRouter, ToolSelection
 from storages.postgres.models import SpanKind
 
@@ -163,6 +163,7 @@ class RagFlow:
         # docstring). Set for the lifetime of this async task; a concurrent
         # turn runs in its own task with its own contextvar copy.
         search_principal_ids_var.set(self.context.principal_ids)
+        search_document_ids_var.set(self.context.document_ids)
         # Drop an adjacent duplicate human turn (a Hatchet Replay re-runs a
         # finished turn and appends a second copy rather than overwriting it,
         # ADR 0020) for the prompt only — the checkpointer keeps the duplicate.

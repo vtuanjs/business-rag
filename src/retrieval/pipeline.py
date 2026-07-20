@@ -52,6 +52,7 @@ async def retrieve_chunks(
     entity_store_factory: Callable[[], AbstractAsyncContextManager[EntityStore]],
     extra_queries: Sequence[str] = (),
     principal_ids: list[tuple[str, str]] | None = None,
+    document_ids: list[str] | None = None,
 ) -> RetrievalOutcome:
     """Run dense + sparse + (graph, if enabled) + one dense search per
     `extra_queries` entry concurrently, RRF-fuse them, and cross-encoder rerank
@@ -89,13 +90,17 @@ async def retrieve_chunks(
                 chunk_store=store,
                 limit=settings.retrieval_dense_limit,
                 principal_ids=principal_ids,
+                document_ids=document_ids,
                 embedding=embedding,
             )
 
     async def _sparse_channel() -> list:
         async with chunk_store_factory() as store:
             return await store.sparse_search(
-                query=query, limit=settings.retrieval_sparse_limit, principal_ids=principal_ids
+                query=query,
+                limit=settings.retrieval_sparse_limit,
+                principal_ids=principal_ids,
+                document_ids=document_ids,
             )
 
     async def _graph_channel() -> list:
@@ -110,6 +115,7 @@ async def retrieve_chunks(
                 fuzzy=settings.graph_retrieval_fuzzy,
                 fuzzy_threshold=settings.graph_retrieval_fuzzy_threshold,
                 principal_ids=principal_ids,
+                document_ids=document_ids,
                 embedding=query_embedding,
             )
 

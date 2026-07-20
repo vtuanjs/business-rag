@@ -12,6 +12,7 @@ async def dense_search(
     limit: int = 20,
     collection_id: str | None = None,
     principal_ids: list[tuple[str, str]] | None = None,
+    document_ids: list[str] | None = None,
     embedding: list[float] | None = None,
 ) -> list[tuple[Chunk, float]]:
     """Ranks chunks by cosine distance to `query`'s embedding (lower = closer).
@@ -27,4 +28,5 @@ async def dense_search(
         limit=limit,
         collection_id=collection_id,
         principal_ids=principal_ids,
+        document_ids=document_ids,
     )

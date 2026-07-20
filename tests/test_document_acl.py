@@ -19,12 +19,12 @@ from storages.postgres.models import (
     DocumentAclPrincipalType,
 )
 from storages.postgres.store import PostgresDocumentStore
-from tools.documents.search import _search, principal_ids_var
+from tools.documents.search import _search, document_ids_var, principal_ids_var
 
 
 class ScriptedGateway:
     """Same shape as `tests/test_guardrails.py`'s stub, plus recording the
-    `search_documents` contextvar's value as seen at each `chat` call — the
+    `search_documents` contextvars' values as seen at each `chat` call — the
     2-layer router (stubbed to degrade to search_documents-only by the
     `_no_real_tool_routing_by_default` autouse fixture) always binds at
     least that one tool, so round 0 reaches this gateway."""
@@ -33,9 +33,11 @@ class ScriptedGateway:
         self.replies = list(replies)
         self.calls = []
         self.principal_ids_at_call = []
+        self.document_ids_at_call = []
 
     async def chat(self, messages, **kwargs):
         self.principal_ids_at_call.append(principal_ids_var.get())
+        self.document_ids_at_call.append(document_ids_var.get())
         self.calls.append({"messages": list(messages), **kwargs})
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
@@ -61,6 +63,19 @@ async def test_chat_reply_leaves_contextvar_unset_by_default():
     await flow.chat_reply()
 
     assert gateway.principal_ids_at_call == [None]
+    assert gateway.document_ids_at_call == [None]
+
+
+async def test_chat_reply_sets_search_document_ids_contextvar_from_context():
+    """The web "Document" header dropdown scopes retrieval to `context.
+    document_ids`, threaded the same way `principal_ids` is."""
+    gateway = ScriptedGateway([AIMessage(content="final answer")])
+    state = RagState(messages=[HumanMessage(content="hello")])
+    context = RagContext(document_ids=["doc-1", "doc-2"])
+    flow = RagFlow(state, context, gateway=gateway)
+    await flow.chat_reply()
+
+    assert gateway.document_ids_at_call == [["doc-1", "doc-2"]]
 
 
 async def test_ensure_document_container_grants_authenticated_role_only_by_default(
@@ -178,8 +193,11 @@ async def _stub_embed_query(query):
 
 
 def _dense_search_provider(captured):
-    async def _fake_dense_search(query, *, chunk_store, limit, principal_ids=None, embedding=None):
+    async def _fake_dense_search(
+        query, *, chunk_store, limit, principal_ids=None, document_ids=None, embedding=None
+    ):
         captured["dense_principal_ids"] = principal_ids
+        captured["dense_document_ids"] = document_ids
         return []
 
     return _fake_dense_search
@@ -189,8 +207,9 @@ def _chunk_store_provider(captured):
     @asynccontextmanager
     async def cm():
         class _Store:
-            async def sparse_search(self, *, query, limit, principal_ids=None):
+            async def sparse_search(self, *, query, limit, principal_ids=None, document_ids=None):
                 captured["sparse_principal_ids"] = principal_ids
+                captured["sparse_document_ids"] = document_ids
                 return []
 
         yield _Store()
@@ -219,8 +238,11 @@ def _entity_store_provider():
 
 
 def _graph_search_provider(captured):
-    async def _fake_graph_search(query, *, entity_store, principal_ids=None, **kwargs):
+    async def _fake_graph_search(
+        query, *, entity_store, principal_ids=None, document_ids=None, **kwargs
+    ):
         captured["graph_principal_ids"] = principal_ids
+        captured["graph_document_ids"] = document_ids
         return []
 
     return _fake_graph_search
@@ -269,6 +291,26 @@ async def test_search_documents_defaults_to_unscoped_when_contextvar_unset(monke
     assert captured["dense_principal_ids"] is None
     assert captured["sparse_principal_ids"] is None
     assert captured["graph_principal_ids"] is None
+    assert captured["dense_document_ids"] is None
+    assert captured["sparse_document_ids"] is None
+    assert captured["graph_document_ids"] is None
+
+
+async def test_search_documents_passes_contextvar_document_ids_to_retrieval(monkeypatch):
+    """The web "Document" header dropdown's selection reaches every
+    retrieval channel, the same way `principal_ids` does."""
+    captured = {}
+    _patch_search_providers(monkeypatch, captured)
+
+    token = document_ids_var.set(["doc-1", "doc-2"])
+    try:
+        await _search("q")
+    finally:
+        document_ids_var.reset(token)
+
+    assert captured["dense_document_ids"] == ["doc-1", "doc-2"]
+    assert captured["sparse_document_ids"] == ["doc-1", "doc-2"]
+    assert captured["graph_document_ids"] == ["doc-1", "doc-2"]
 
 
 async def test_search_documents_skips_graph_channel_when_disabled(monkeypatch):

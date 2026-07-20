@@ -75,6 +75,9 @@ class ChatTaskInput(BaseModel):
     message: str
     # A "/files/<key>" path returned by POST /files — never the image bytes.
     image_path: str | None = None
+    # Document ids to scope this turn's search_documents retrieval to (web's
+    # "Document" header dropdown). None/empty -> unscoped.
+    document_ids: list[str] | None = None
 
 
 class ChatTaskResult(BaseModel):
@@ -112,6 +115,7 @@ async def run_chat_turn(
                 message=input.message,
                 thread_id=input.thread_id,
                 image_path=input.image_path,
+                document_ids=input.document_ids,
             ),
             object_store,
             input.user_id,
@@ -213,6 +217,7 @@ async def stream_chat_via_orchestrator(thread_id: str, body: ChatRequest, user_i
                 thread_id=thread_id,
                 message=body.message,
                 image_path=body.image_path,
+                document_ids=body.document_ids,
             )
         )
         async for chunk in hatchet.runs.subscribe_to_stream(ref.workflow_run_id):

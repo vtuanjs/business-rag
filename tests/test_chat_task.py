@@ -112,6 +112,7 @@ class TestTaskInput:
             "thread_id": "t-1",
             "message": "hi",
             "image_path": None,
+            "document_ids": None,
         }
 
 

@@ -132,7 +132,7 @@ export function useChatStream({
     setCurrentStatus((prev) => (prev && prev.label === label ? prev : { label, startedAt: Date.now() }));
   }
 
-  async function send(text: string, imagePath: string | null) {
+  async function send(text: string, imagePath: string | null, documentIds: string[] | null = null) {
     if (!text || sending) return;
     setSending(true);
     setCurrentStatus(null);
@@ -164,6 +164,7 @@ export function useChatStream({
           message: text,
           thread_id: threadId,
           image_path: imagePath || null,
+          document_ids: documentIds && documentIds.length ? documentIds : null,
         },
         (event, data) => {
           if (event === "thread") {

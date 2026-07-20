@@ -1,11 +1,17 @@
 import { useEffect, useRef, useState, type ClipboardEvent } from "react";
-import { Button, Flex, message as messageApi, Progress, Tooltip, Typography } from "antd";
+import { Button, Flex, message as messageApi, Progress, Select, Tooltip, Typography } from "antd";
 import { ArrowUpOutlined, CopyOutlined, LikeOutlined, PaperClipOutlined } from "@ant-design/icons";
 import Markdown from "../../../components/common/Markdown";
 import { useChatThreads } from "../_logic/useChatThreads";
 import { useChatStream } from "../_logic/useChatStream";
+import { useDocumentFilter } from "../_logic/useDocumentFilter";
 import { useImageAttachment } from "../../../hooks/useImageAttachment";
 import { useImageDropZone } from "../../../hooks/useImageDropZone";
+
+// A document with no retrievable chunks yet — excluded from the dropdown's
+// selectable options (still shown, disabled, so a pending upload doesn't
+// just vanish from the list).
+const SEARCHABLE_DOCUMENT_STATUS = "READY";
 
 // Scrolling within this many px of the top triggers loading the next page of
 // older messages — close enough to feel instant, far enough to start the
@@ -44,6 +50,7 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
     setMessages,
     onSent: refreshThreads,
   });
+  const { documents, selectedDocumentIds, setSelectedDocumentIds } = useDocumentFilter(threadId);
   const contextPercent = contextUsage
     ? Math.min(100, Math.round((contextUsage.used / contextUsage.total) * 100))
     : 0;
@@ -76,7 +83,7 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
     const text = input.trim();
     if (!text) return;
     setInput("");
-    send(text, image.path);
+    send(text, image.path, selectedDocumentIds.length ? selectedDocumentIds : null);
     image.clear();
     const el = textareaRef.current;
     if (el) el.style.height = "auto";
@@ -128,6 +135,22 @@ export default function ChatPanel({ chatThreads }: ChatPanelProps) {
       className={`chat-main${isDragging ? " drag-active" : ""}`}
       {...dropHandlers}
     >
+      <div className="chat-header">
+        <Select
+          mode="multiple"
+          allowClear
+          className="chat-document-select"
+          placeholder="All documents"
+          maxTagCount={2}
+          value={selectedDocumentIds}
+          onChange={setSelectedDocumentIds}
+          options={documents.map((doc) => ({
+            value: doc.id,
+            label: doc.title || doc.source_uri || doc.id,
+            disabled: doc.status !== SEARCHABLE_DOCUMENT_STATUS,
+          }))}
+        />
+      </div>
       <div className="chat-log" ref={logRef} onScroll={handleLogScroll}>
         {loadingMoreMessages && (
           <Typography.Text type="secondary" className="chat-log-status">

@@ -49,6 +49,14 @@ principal_ids_var: ContextVar[list[tuple[str, str]] | None] = ContextVar(
     "search_documents_principal_ids", default=None
 )
 
+# Document ids to scope this turn's retrieval to (web's "Document" header
+# dropdown) — same contextvar-over-explicit-threading shape as
+# `principal_ids_var`, set alongside it by `RagFlow.chat_reply`. `None` (the
+# default) means unscoped: every document `principal_ids` allows.
+document_ids_var: ContextVar[list[str] | None] = ContextVar(
+    "search_documents_document_ids", default=None
+)
+
 _NAME = "search_documents"
 _DESCRIPTION = (
     "Search the ingested business knowledge base (documents, reports, policies) for "
@@ -216,6 +224,7 @@ def _trace_metadata(
 async def _search(query: str) -> str:
     update_current_observation(input=query)
     principal_ids = principal_ids_var.get()
+    document_ids = document_ids_var.get()
     settings = get_settings()
     try:
         # Query transformation runs first (its own LLM call) so its extra
@@ -232,6 +241,7 @@ async def _search(query: str) -> str:
             entity_store_factory=get_entity_store,
             extra_queries=extra_queries,
             principal_ids=principal_ids,
+            document_ids=document_ids,
         )
         counts = retrieval.counts
         fused = retrieval.fused

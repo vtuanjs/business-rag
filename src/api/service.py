@@ -359,7 +359,9 @@ async def build_chat_state_and_context(
             "principal_ids": [
                 (DocumentAclPrincipalType.USER, str(user_id)),
                 (DocumentAclPrincipalType.ROLE, AUTHENTICATED_ROLE_PRINCIPAL_ID),
-            ]
+            ],
+            # Empty list from the client means "no filter", same as None.
+            "document_ids": body.document_ids or None,
         }
     )
     if body.image_path:

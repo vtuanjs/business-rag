@@ -168,6 +168,18 @@ body {
   margin: 0 auto;
 }
 
+.chat-header {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 0.75rem 1.5rem 0;
+}
+
+.chat-document-select {
+  min-width: 200px;
+  max-width: 420px;
+}
+
 .chat-log {
   position: relative;
   display: flex;

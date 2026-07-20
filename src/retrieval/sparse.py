@@ -13,10 +13,12 @@ async def sparse_search(
     limit: int = 20,
     collection_id: str | None = None,
     principal_ids: list[tuple[str, str]] | None = None,
+    document_ids: list[str] | None = None,
 ) -> list[tuple[Chunk, float]]:
     return await chunk_store.sparse_search(
         query=query,
         limit=limit,
         collection_id=collection_id,
         principal_ids=principal_ids,
+        document_ids=document_ids,
     )

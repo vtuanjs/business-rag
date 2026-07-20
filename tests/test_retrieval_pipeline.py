@@ -33,7 +33,7 @@ class _FakeChunkStore:
     def __init__(self) -> None:
         self.sparse_limit: int | None = None
 
-    async def sparse_search(self, *, query, limit, principal_ids=None):
+    async def sparse_search(self, *, query, limit, principal_ids=None, document_ids=None):
         self.sparse_limit = limit
         return [(_chunk("sparse-1"), 0.5)]
 
@@ -55,7 +55,9 @@ async def _stub_embed_query(query):
 
 
 def _install(monkeypatch, *, dense_calls, graph_calls, reranker):
-    async def _dense(query, *, chunk_store, limit, principal_ids=None, embedding=None):
+    async def _dense(
+        query, *, chunk_store, limit, principal_ids=None, document_ids=None, embedding=None
+    ):
         dense_calls.append({"query": query, "limit": limit})
         return [(_chunk(f"dense-{query}"), 0.1)]
 
@@ -124,7 +126,9 @@ async def test_graph_skipped_when_disabled(monkeypatch):
 async def test_channel_failure_degrades_not_raises(monkeypatch):
     reranker = _StubReranker()
 
-    async def _boom_dense(query, *, chunk_store, limit, principal_ids=None, embedding=None):
+    async def _boom_dense(
+        query, *, chunk_store, limit, principal_ids=None, document_ids=None, embedding=None
+    ):
         raise RuntimeError("embedding down")
 
     async def _graph(query, **kwargs):
@@ -164,7 +168,9 @@ class _CountingReranker:
 
 
 def _install_many(monkeypatch, *, reranker, per_channel):
-    async def _dense(query, *, chunk_store, limit, principal_ids=None, embedding=None):
+    async def _dense(
+        query, *, chunk_store, limit, principal_ids=None, document_ids=None, embedding=None
+    ):
         return [(_chunk(f"dense-{query}-{i}"), 0.1) for i in range(per_channel)]
 
     async def _graph(query, **kwargs):
@@ -233,7 +239,9 @@ async def test_query_embedded_once_and_shared_across_channels(monkeypatch):
         embed_calls.append(query)
         return [0.5, 0.5]
 
-    async def _dense(query, *, chunk_store, limit, principal_ids=None, embedding=None):
+    async def _dense(
+        query, *, chunk_store, limit, principal_ids=None, document_ids=None, embedding=None
+    ):
         seen[f"dense-{query}"] = embedding
         return []
 

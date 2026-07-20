@@ -167,6 +167,7 @@ export interface ChatStreamBody {
   message: string;
   thread_id: string | null;
   image_path: string | null;
+  document_ids: string[] | null;
 }
 
 export type ChatStreamEventHandler = (event: string, data: string) => void;

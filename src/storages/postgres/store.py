@@ -1200,6 +1200,7 @@ class PostgresChunkStore:
         limit: int,
         collection_id: str | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
+        document_ids: Sequence[str] | None = None,
     ) -> list[tuple[Chunk, float]]:
         if embedding is None:
             return []
@@ -1210,12 +1211,14 @@ class PostgresChunkStore:
                 limit=limit,
                 collection_id=collection_id,
                 principal_ids=principal_ids,
+                document_ids=document_ids,
             )
         return await self._dense_search_in_python(
             embedding=embedding,
             limit=limit,
             collection_id=collection_id,
             principal_ids=principal_ids,
+            document_ids=document_ids,
         )
 
     async def _dense_search_pgvector(
@@ -1225,6 +1228,7 @@ class PostgresChunkStore:
         limit: int,
         collection_id: str | None,
         principal_ids: Sequence[tuple[str, str]] | None,
+        document_ids: Sequence[str] | None = None,
     ) -> list[tuple[Chunk, float]]:
         dist = Chunk.embedding.cosine_distance(embedding).label("dist")
         stmt = (
@@ -1234,6 +1238,8 @@ class PostgresChunkStore:
         )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
+        if document_ids is not None:
+            stmt = stmt.where(Chunk.document_id.in_(document_ids))
         acl_filter = _principal_filter(principal_ids)
         if acl_filter is not None:
             stmt = stmt.where(acl_filter)
@@ -1247,6 +1253,7 @@ class PostgresChunkStore:
         limit: int,
         collection_id: str | None,
         principal_ids: Sequence[tuple[str, str]] | None,
+        document_ids: Sequence[str] | None = None,
     ) -> list[tuple[Chunk, float]]:
         stmt = (
             sa.select(Chunk, Document)
@@ -1255,6 +1262,8 @@ class PostgresChunkStore:
         )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
+        if document_ids is not None:
+            stmt = stmt.where(Chunk.document_id.in_(document_ids))
         result = await self._session.exec(stmt)
         allowed_doc_ids: set[str] | None = None
         if principal_ids is not None:
@@ -1283,6 +1292,7 @@ class PostgresChunkStore:
         limit: int,
         collection_id: str | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
+        document_ids: Sequence[str] | None = None,
     ) -> list[tuple[Chunk, float]]:
         dialect = self._session.bind.dialect.name if self._session.bind is not None else ""
         if dialect != "postgresql":
@@ -1296,6 +1306,8 @@ class PostgresChunkStore:
         )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
+        if document_ids is not None:
+            stmt = stmt.where(Chunk.document_id.in_(document_ids))
         acl_filter = _principal_filter(principal_ids)
         if acl_filter is not None:
             stmt = stmt.where(acl_filter)
@@ -1430,6 +1442,7 @@ class PostgresEntityStore:
         fuzzy_threshold: float = 0.85,
         collection_id: str | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
+        document_ids: Sequence[str] | None = None,
     ) -> list[tuple[Chunk, float]]:
         if embedding is None:
             return []
@@ -1440,6 +1453,7 @@ class PostgresEntityStore:
                 entity_limit=entity_limit,
                 collection_id=collection_id,
                 principal_ids=principal_ids,
+                document_ids=document_ids,
             )
         else:
             seed_ids, seed_scores = await self._seed_entities_in_python(
@@ -1447,6 +1461,7 @@ class PostgresEntityStore:
                 entity_limit=entity_limit,
                 collection_id=collection_id,
                 principal_ids=principal_ids,
+                document_ids=document_ids,
             )
         if not seed_ids:
             return []
@@ -1462,6 +1477,7 @@ class PostgresEntityStore:
             seed_scores=seed_scores,
             chunk_limit=chunk_limit,
             principal_ids=principal_ids,
+            document_ids=document_ids,
         )
 
     async def _seed_entities_pgvector(
@@ -1471,6 +1487,7 @@ class PostgresEntityStore:
         entity_limit: int,
         collection_id: str | None,
         principal_ids: Sequence[tuple[str, str]] | None,
+        document_ids: Sequence[str] | None = None,
     ) -> tuple[list[str], dict[str, float]]:
         dist = Entity.embedding.cosine_distance(embedding).label("dist")
         stmt = (
@@ -1480,6 +1497,8 @@ class PostgresEntityStore:
         )
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
+        if document_ids is not None:
+            stmt = stmt.where(Entity.document_id.in_(document_ids))
         acl_filter = _principal_filter(principal_ids)
         if acl_filter is not None:
             stmt = stmt.where(acl_filter)
@@ -1495,10 +1514,13 @@ class PostgresEntityStore:
         entity_limit: int,
         collection_id: str | None,
         principal_ids: Sequence[tuple[str, str]] | None,
+        document_ids: Sequence[str] | None = None,
     ) -> tuple[list[str], dict[str, float]]:
         stmt = sa.select(Entity, Document).join(Document, Document.id == Entity.document_id)
         if collection_id is not None:
             stmt = stmt.where(Document.collection_id == collection_id)
+        if document_ids is not None:
+            stmt = stmt.where(Entity.document_id.in_(document_ids))
         result = await self._session.exec(stmt)
         allowed_doc_ids = await self._allowed_document_ids(principal_ids)
         scored: list[tuple[str, float]] = []
@@ -1680,6 +1702,7 @@ class PostgresEntityStore:
         seed_scores: dict[str, float],
         chunk_limit: int,
         principal_ids: Sequence[tuple[str, str]] | None = None,
+        document_ids: Sequence[str] | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Resolves the expanded entity set to its source chunks via
         `chunk_entities`. A chunk's score is the best score among the entities
@@ -1690,7 +1713,9 @@ class PostgresEntityStore:
         ACL is re-applied here on `ChunkEntity.document_id` (not just at the
         seed step): cross-document expansion can reach an entity in a document
         the caller can't see, and its chunks must not leak. `principal_ids`
-        `None` means an unscoped/internal call — no filter.
+        `None` means an unscoped/internal call — no filter. `document_ids` is
+        re-checked the same way, for the same reason — a cross-document hop
+        can otherwise reach a document outside the caller's filter.
 
         Superseded files are dropped here too, so the graph channel can't
         resurrect a stale chunk that `dense`/`sparse` already exclude — a hop
@@ -1700,6 +1725,7 @@ class PostgresEntityStore:
         if not entity_ids:
             return []
         allowed_doc_ids = await self._allowed_document_ids(principal_ids)
+        document_id_filter = set(document_ids) if document_ids is not None else None
         superseded_file_ids = await self._superseded_file_ids()
         result = await self._session.exec(
             select(ChunkEntity).where(ChunkEntity.entity_id.in_(entity_ids))
@@ -1707,6 +1733,8 @@ class PostgresEntityStore:
         best_by_chunk: dict[str, float] = {}
         for link in result.all():
             if allowed_doc_ids is not None and link.document_id not in allowed_doc_ids:
+                continue
+            if document_id_filter is not None and link.document_id not in document_id_filter:
                 continue
             if link.document_file_id is not None and link.document_file_id in superseded_file_ids:
                 continue

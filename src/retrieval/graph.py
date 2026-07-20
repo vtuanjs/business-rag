@@ -24,6 +24,7 @@ async def graph_search(
     fuzzy_threshold: float = 0.85,
     collection_id: str | None = None,
     principal_ids: list[tuple[str, str]] | None = None,
+    document_ids: list[str] | None = None,
     embedding: list[float] | None = None,
 ) -> list[tuple[Chunk, float]]:
     """Runs the graph traversal from `query`'s embedding. Degrades to `[]` if
@@ -44,4 +45,5 @@ async def graph_search(
         fuzzy_threshold=fuzzy_threshold,
         collection_id=collection_id,
         principal_ids=principal_ids,
+        document_ids=document_ids,
     )

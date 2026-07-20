@@ -32,6 +32,10 @@ class ChatRequest(BaseModel):
     thread_id: str | None = None
     # Path returned by POST /files, e.g. "/files/<key>".
     image_path: str | None = None
+    # Document ids to scope search_documents retrieval to (web's "Document"
+    # header dropdown). None/empty -> unscoped, search the whole knowledge
+    # base the caller can see.
+    document_ids: list[str] | None = None
 
 
 class RenameThreadRequest(BaseModel):
