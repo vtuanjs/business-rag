@@ -33,6 +33,13 @@ const PH_CLOSE = String.fromCharCode(0xe001);
 const PLACEHOLDER = (i: number) => `${PH_OPEN}${i}${PH_CLOSE}`;
 const PLACEHOLDER_RE = new RegExp(`${PH_OPEN}(\\d+)${PH_CLOSE}`, "g");
 
+// Model replies are chat prose, not authored documents: a single "\n" is
+// always an intentional line break (e.g. one citation per line in a Sources
+// list), never a soft-wrap to be joined into the next line the way CommonMark
+// assumes for prose. Without this, marked collapses every such newline into a
+// space and citation lists run together into one paragraph.
+marked.setOptions({ breaks: true });
+
 function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
