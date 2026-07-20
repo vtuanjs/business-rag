@@ -9,17 +9,18 @@ import type { DocumentPage, DocumentResponse } from "../../../lib/types";
 // has no retrievable chunks yet.
 const DOCUMENT_LIST_LIMIT = 100;
 
-// Selection is scoped per thread, sessionStorage-persisted the same way
-// useChatThreads persists its own threadId — otherwise the filter picked for
-// one conversation would silently leak into every other thread the user
-// switches to.
+// Selection is scoped per thread and localStorage-persisted — unlike
+// useChatThreads' sessionStorage-persisted threadId pointer, this should
+// survive closing the tab/browser entirely, not just a reload. Otherwise the
+// filter picked for one conversation would silently leak into every other
+// thread the user switches to.
 const SELECTION_STORAGE_KEY = "chatDocumentSelections";
 
 type SelectionMap = Record<string, string[]>;
 
 function readSelections(): SelectionMap {
   try {
-    const raw = sessionStorage.getItem(SELECTION_STORAGE_KEY);
+    const raw = localStorage.getItem(SELECTION_STORAGE_KEY);
     return raw ? JSON.parse(raw) : {};
   } catch {
     return {};
@@ -28,9 +29,9 @@ function readSelections(): SelectionMap {
 
 function writeSelections(map: SelectionMap) {
   try {
-    sessionStorage.setItem(SELECTION_STORAGE_KEY, JSON.stringify(map));
+    localStorage.setItem(SELECTION_STORAGE_KEY, JSON.stringify(map));
   } catch {
-    // sessionStorage unavailable (private mode, quota) — selection just won't survive a reload
+    // localStorage unavailable (private mode, quota) — selection just won't survive a reload
   }
 }
 
