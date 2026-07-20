@@ -683,12 +683,16 @@ class ChunkStore(Protocol):
         embedding: list[float] | None,
         limit: int,
         collection_id: str | None = None,
+        document_ids: Sequence[str] | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Cosine-distance-ranked chunks (lower distance = closer) —
         `[]` when `embedding` is `None`. `principal_ids`, when given
         (even `[]`), fails closed via `document_acl` — a document with no
-        matching ACL row is excluded; `None` skips the ACL join entirely."""
+        matching ACL row is excluded; `None` skips the ACL join entirely.
+        `document_ids`, when given, restricts results to those documents
+        (the "stay on document" pin, ANDed alongside the ACL filter, never
+        replacing it)."""
         ...
 
     async def sparse_search(
@@ -697,11 +701,13 @@ class ChunkStore(Protocol):
         query: str,
         limit: int,
         collection_id: str | None = None,
+        document_ids: Sequence[str] | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Postgres full-text search (`ts_rank`, higher = more relevant) —
         raises `NotImplementedError` on a non-Postgres dialect (no silent
-        fallback)."""
+        fallback). `document_ids` scopes to a pinned document set, same
+        contract as `dense_search`."""
         ...
 
 
@@ -766,6 +772,7 @@ class EntityStore(Protocol):
         fuzzy: bool = False,
         fuzzy_threshold: float = 0.85,
         collection_id: str | None = None,
+        document_ids: Sequence[str] | None = None,
         principal_ids: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Graph-expanded retrieval: rank entities by embedding similarity to
@@ -775,8 +782,10 @@ class EntityStore(Protocol):
         additionally bridges entities that share a normalized `(name, type)`
         across documents; `fuzzy` widens that bridge to embedding-similar
         entities (spelling/format variants) above `fuzzy_threshold` — so an
-        expansion chain can span uploads (ADR 0017). `None` embedding (or no
-        entity match) returns `[]` — never raises."""
+        expansion chain can span uploads (ADR 0017). `document_ids` restricts
+        the seed entities to a pinned document set, same contract as
+        `dense_search`. `None` embedding (or no entity match) returns `[]` —
+        never raises."""
         ...
 
 

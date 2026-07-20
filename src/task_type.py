@@ -47,3 +47,9 @@ class TaskType(str, Enum):
     # shown to the user or fed to the reranker), widening recall for colloquial
     # or keyword queries against academic/terse source text. LIGHT tier.
     DOC_EXPANSION = "doc_expansion"
+    # Chat-turn: confirms whether a reply to the "stay on document" ask
+    # notice means yes — either an explicit agreement or simply continuing
+    # to ask about the same document (modules.document_focus_confirm,
+    # agents.flows.rag_flow.RagFlow._confirm_pending_document_focus). A
+    # short binary classification — LIGHT tier.
+    DOCUMENT_FOCUS_CONFIRM = "document_focus_confirm"

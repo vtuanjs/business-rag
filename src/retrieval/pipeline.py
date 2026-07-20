@@ -51,6 +51,7 @@ async def retrieve_chunks(
     chunk_store_factory: Callable[[], AbstractAsyncContextManager[ChunkStore]],
     entity_store_factory: Callable[[], AbstractAsyncContextManager[EntityStore]],
     extra_queries: Sequence[str] = (),
+    document_ids: list[str] | None = None,
     principal_ids: list[tuple[str, str]] | None = None,
 ) -> RetrievalOutcome:
     """Run dense + sparse + (graph, if enabled) + one dense search per
@@ -58,6 +59,10 @@ async def retrieve_chunks(
     to the top `settings.retrieval_rerank_top_k`. Per-channel failures degrade to
     an empty list (`return_exceptions=True`) rather than sinking the whole
     search — same contract the live tool relied on.
+
+    `document_ids`, when given, scopes every channel to that document set —
+    the "stay on document" pin (`tools.documents.search`) — ANDed alongside
+    `principal_ids`' ACL filter, never replacing it.
 
     Takes store *factories* (each an async context manager), not already-open
     stores: the channels run concurrently, and an `AsyncSession` owns a single
@@ -88,6 +93,7 @@ async def retrieve_chunks(
                 q,
                 chunk_store=store,
                 limit=settings.retrieval_dense_limit,
+                document_ids=document_ids,
                 principal_ids=principal_ids,
                 embedding=embedding,
             )
@@ -95,7 +101,10 @@ async def retrieve_chunks(
     async def _sparse_channel() -> list:
         async with chunk_store_factory() as store:
             return await store.sparse_search(
-                query=query, limit=settings.retrieval_sparse_limit, principal_ids=principal_ids
+                query=query,
+                limit=settings.retrieval_sparse_limit,
+                document_ids=document_ids,
+                principal_ids=principal_ids,
             )
 
     async def _graph_channel() -> list:
@@ -109,6 +118,7 @@ async def retrieve_chunks(
                 cross_document=settings.graph_retrieval_cross_document,
                 fuzzy=settings.graph_retrieval_fuzzy,
                 fuzzy_threshold=settings.graph_retrieval_fuzzy_threshold,
+                document_ids=document_ids,
                 principal_ids=principal_ids,
                 embedding=query_embedding,
             )

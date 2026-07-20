@@ -39,6 +39,19 @@ class RagState(BaseModel):
     # (not recomputed from context) so a client reconnecting mid-thread still
     # gets a value without needing to know which model last answered.
     context_window: int | None = None
+    # "Stay on document": the document ids this thread is currently pinned
+    # to. Empty means unrestricted (search the whole visible corpus); once
+    # non-empty, `search_documents` scopes retrieval to just these documents
+    # (see agents.flows.rag_flow._handle_document_focus).
+    document_ids: list[str] = Field(default_factory=list)
+    # A document detected as a pin candidate (a confident single-document
+    # match not yet in `document_ids`) awaiting either an explicit user
+    # confirmation or enough consecutive turns on the same document to
+    # auto-pin without one. `None` when nothing is pending.
+    pending_document_id: str | None = None
+    # Consecutive turns `pending_document_id` has kept matching while
+    # unconfirmed — reset whenever the candidate changes or gets pinned.
+    pending_document_streak: int = 0
 
     @model_validator(mode="after")
     def validate_has_message(self) -> "RagState":

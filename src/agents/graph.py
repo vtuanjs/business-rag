@@ -53,6 +53,9 @@ async def chat(state: RagState, runtime: Runtime[RagContext]) -> dict:
         "condensed_message_count": flow.state.condensed_message_count,
         "total_tokens_used": flow.state.total_tokens_used,
         "context_window": flow.state.context_window,
+        "document_ids": flow.state.document_ids,
+        "pending_document_id": flow.state.pending_document_id,
+        "pending_document_streak": flow.state.pending_document_streak,
     }
 
 

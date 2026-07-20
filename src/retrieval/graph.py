@@ -23,6 +23,7 @@ async def graph_search(
     fuzzy: bool = False,
     fuzzy_threshold: float = 0.85,
     collection_id: str | None = None,
+    document_ids: list[str] | None = None,
     principal_ids: list[tuple[str, str]] | None = None,
     embedding: list[float] | None = None,
 ) -> list[tuple[Chunk, float]]:
@@ -31,7 +32,9 @@ async def graph_search(
     `retrieval.dense.dense_search`).
 
     `embedding` lets a caller that already embedded `query` hand the vector in
-    rather than pay a second forward pass; omitted, this embeds `query` itself."""
+    rather than pay a second forward pass; omitted, this embeds `query` itself.
+    `document_ids` scopes the seed entities to a pinned document set ("stay on
+    document")."""
     if embedding is None:
         embedding = await embed_query(query)
     return await entity_store.graph_search(
@@ -43,5 +46,6 @@ async def graph_search(
         fuzzy=fuzzy,
         fuzzy_threshold=fuzzy_threshold,
         collection_id=collection_id,
+        document_ids=document_ids,
         principal_ids=principal_ids,
     )

@@ -443,7 +443,7 @@ def _chunk_store_provider(sparse_results):
     @asynccontextmanager
     async def cm():
         class _Store:
-            async def sparse_search(self, *, query, limit, principal_ids=None):
+            async def sparse_search(self, *, query, limit, document_ids=None, principal_ids=None):
                 return sparse_results
 
         yield _Store()
@@ -609,7 +609,7 @@ class TestRetrievalLimitsAreConfig:
         sparse_limits: list[int] = []
 
         async def _recording_dense(
-            query, *, chunk_store, limit, principal_ids=None, embedding=None
+            query, *, chunk_store, limit, document_ids=None, principal_ids=None, embedding=None
         ):
             dense_limits.append(limit)
             return []
@@ -617,7 +617,9 @@ class TestRetrievalLimitsAreConfig:
         @asynccontextmanager
         async def _chunk_cm():
             class _Store:
-                async def sparse_search(self, *, query, limit, principal_ids=None):
+                async def sparse_search(
+                    self, *, query, limit, document_ids=None, principal_ids=None
+                ):
                     sparse_limits.append(limit)
                     return []
 
@@ -735,7 +737,9 @@ class TestQueryExpansion:
 
         searched: list[str] = []
 
-        async def _capture_dense(query, *, chunk_store, limit, principal_ids=None, embedding=None):
+        async def _capture_dense(
+            query, *, chunk_store, limit, document_ids=None, principal_ids=None, embedding=None
+        ):
             searched.append(query)
             return []
 
@@ -767,5 +771,7 @@ async def _stub_embed_query(query):
     return [0.1, 0.2, 0.3]
 
 
-async def _empty_dense_search(query, *, chunk_store, limit, principal_ids=None, embedding=None):
+async def _empty_dense_search(
+    query, *, chunk_store, limit, document_ids=None, principal_ids=None, embedding=None
+):
     return []

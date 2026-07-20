@@ -108,6 +108,7 @@ async def run_chat_turn(
     object_store = await get_object_store()
     async with get_experiment_store() as experiment_store:
         state, context, applied_variants = await service.build_chat_state_and_context(
+            get_chat_graph(),
             ChatRequest(
                 message=input.message,
                 thread_id=input.thread_id,

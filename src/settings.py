@@ -80,6 +80,9 @@ class RagSettings(BaseSettings):
             # LIGHT keeps the added per-search latency/cost small.
             TaskType.QUERY_EXPANSION: ModelTier.LIGHT,
             TaskType.DOC_EXPANSION: ModelTier.LIGHT,
+            # A short yes/no classification (does this reply confirm the
+            # "stay on document" pin?) — LIGHT is plenty.
+            TaskType.DOCUMENT_FOCUS_CONFIRM: ModelTier.LIGHT,
         }
     )
 
@@ -103,6 +106,8 @@ class RagSettings(BaseSettings):
             TaskType.QUERY_EXPANSION: 400,
             # Up to ~5 short questions + a handful of synonym terms.
             TaskType.DOC_EXPANSION: 400,
+            # Brief reasoning + a bool.
+            TaskType.DOCUMENT_FOCUS_CONFIRM: 150,
         }
     )
 
@@ -368,6 +373,20 @@ class RagSettings(BaseSettings):
     # *drops* passages, so a mis-set threshold degrades gracefully. Env:
     # RETRIEVAL_MIN_CONFIDENCE (e.g. 0.3).
     retrieval_min_confidence: float | None = None
+
+    # "Stay on document": once a thread's questions confidently and
+    # repeatedly match one document, search_documents scopes to just that
+    # document (agents.flows.rag_flow._handle_document_focus,
+    # tools.documents.search). `document_pin_confidence` is the min reranked
+    # top score to treat a hit as "about this document" (on the same scale as
+    # `retrieval_min_confidence`/`retrieval_confidence`); `document_pin_confirm_streak`
+    # is how many consecutive turns an unconfirmed candidate must keep
+    # matching before it's pinned without an explicit yes. Env:
+    # DOCUMENT_PINNING_ENABLED / DOCUMENT_PIN_CONFIDENCE /
+    # DOCUMENT_PIN_CONFIRM_STREAK.
+    document_pinning_enabled: bool = True
+    document_pin_confidence: float = 0.6
+    document_pin_confirm_streak: int = 2
 
     # Origins allowed to call this API cross-origin with credentials (the
     # refresh-token cookie, the Authorization header) — the web UI is always
