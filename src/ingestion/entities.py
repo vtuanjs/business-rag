@@ -1,13 +1,20 @@
 """Lightweight per-document knowledge graph: one LLM call per chunk extracts
 named entities and relations between them (GraphRAG-style). Entities are
 document-scoped (no cross-document resolution/merging); dedup only happens
-within one document's own extraction batch. Each entity is embedded and
-linked back to the chunks it was extracted from (`ChunkEntity`), so the graph
-is a retrieval channel — a query matches nearest entities, expands one hop
-over relations, and resolves to their source chunks (ADR 0017)."""
+within one document's own extraction batch. Because each chunk is extracted
+in isolation (no shared context across chunks), the model can't itself keep
+naming consistent across a document — the same entity often comes back as
+"Postgres" from one chunk and "PostgreSQL" from another. Exact-match dedup
+alone would keep both as separate entities, so a fuzzy-merge pass collapses
+same-type near-duplicate names before entities are persisted. Each surviving
+entity is embedded and linked back to the chunks it was extracted from
+(`ChunkEntity`), so the graph is a retrieval channel — a query matches
+nearest entities, expands one hop over relations, and resolves to their
+source chunks (ADR 0017)."""
 
 import asyncio
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 
 from pydantic import BaseModel, Field
 
@@ -25,6 +32,13 @@ from task_type import TaskType
 DEFAULT_ENTITY_EXTRACTION_PROMPT = load_prompt("entity_extraction").prompt
 
 _DEFAULT_CONCURRENCY = 8
+
+# Below this similarity ratio (over normalized, space-stripped names), two
+# same-type entities are treated as genuinely different rather than spelling
+# variants of one thing. Tuned to catch "Postgres"/"PostgresSQL"/"PostgreSQL"
+# (ratios ~0.84-0.95) while leaving unrelated same-type entities like
+# "America"/"Bank of America" apart (ratio ~0.7).
+_FUZZY_NAME_MATCH_THRESHOLD = 0.8
 
 
 @dataclass
@@ -46,6 +60,56 @@ class RelationRecord:
     target_type: str
     relation: str
     description: str | None = None
+
+
+def _normalize_name(name: str) -> str:
+    return "".join(ch for ch in name.strip().lower() if ch.isalnum())
+
+
+def _names_are_near_duplicates(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    return SequenceMatcher(None, a, b).ratio() >= _FUZZY_NAME_MATCH_THRESHOLD
+
+
+def _merge_near_duplicate_entities(
+    records_by_key: dict[tuple[str, str], EntityRecord],
+) -> tuple[list[EntityRecord], dict[tuple[str, str], EntityRecord]]:
+    """Collapses same-type entities whose extracted names are near-duplicates
+    into one record each, keeping the most frequently mentioned spelling as
+    canonical (tie-broken by longer name). Returns the merged records plus a
+    map from each original `(name, type)` key to the canonical record it was
+    folded into, so relations extracted under a pre-merge name can be
+    resolved afterwards."""
+    by_type: dict[str, list[tuple[tuple[str, str], EntityRecord]]] = {}
+    for key, record in records_by_key.items():
+        by_type.setdefault(key[1], []).append((key, record))
+
+    merged: list[EntityRecord] = []
+    alias_map: dict[tuple[str, str], EntityRecord] = {}
+    for group in by_type.values():
+        clusters: list[EntityRecord] = []
+        for key, record in group:
+            norm = _normalize_name(record.name)
+            canonical = next(
+                (c for c in clusters if _names_are_near_duplicates(norm, _normalize_name(c.name))),
+                None,
+            )
+            if canonical is None:
+                clusters.append(record)
+                alias_map[key] = record
+                continue
+            more_mentions = len(record.chunk_ordinals) > len(canonical.chunk_ordinals)
+            same_mentions = len(record.chunk_ordinals) == len(canonical.chunk_ordinals)
+            if more_mentions or (same_mentions and len(record.name) > len(canonical.name)):
+                canonical.name = record.name
+            canonical.chunk_ordinals |= record.chunk_ordinals
+            if not canonical.description and record.description:
+                canonical.description = record.description
+            alias_map[key] = canonical
+        merged.extend(clusters)
+
+    return merged, alias_map
 
 
 class _EntityExtractionInput(BaseModel):
@@ -149,7 +213,20 @@ async def extract_entities(
                 )
             )
 
-    return list(records_by_key.values()), relation_records
+    merged_records, alias_map = _merge_near_duplicate_entities(records_by_key)
+    for relation in relation_records:
+        source = alias_map.get(
+            (relation.source.strip().lower(), relation.source_type.strip().lower())
+        )
+        if source is not None:
+            relation.source, relation.source_type = source.name, source.type
+        target = alias_map.get(
+            (relation.target.strip().lower(), relation.target_type.strip().lower())
+        )
+        if target is not None:
+            relation.target, relation.target_type = target.name, target.type
+
+    return merged_records, relation_records
 
 
 @dataclass

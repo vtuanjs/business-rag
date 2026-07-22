@@ -90,6 +90,57 @@ async def test_extract_entities_dedupes_across_chunks_and_resolves_relations():
     assert graph.chunk_ordinals_by_entity_id[babbage_id] == {1}
 
 
+async def test_extract_entities_merges_near_duplicate_names_across_chunks():
+    # Same real-world entity extracted under three different spellings across
+    # chunks, since each chunk is extracted in isolation with no shared
+    # naming context — this must collapse to one entity, not three.
+    chunk_one = _EntityExtractionOutput(
+        entities=[_ExtractedEntity(name="Postgres", type="PRODUCT", description=None)],
+        relations=[],
+    )
+    chunk_two = _EntityExtractionOutput(
+        entities=[_ExtractedEntity(name="PostgreSQL", type="PRODUCT", description="A database")],
+        relations=[],
+    )
+    chunk_three = _EntityExtractionOutput(
+        entities=[_ExtractedEntity(name="PostgreSQL", type="PRODUCT", description=None)],
+        relations=[],
+    )
+    gateway = ScriptedGateway([chunk_one, chunk_two, chunk_three])
+    chunks = [
+        _chunk(0, "Uses Postgres for storage."),
+        _chunk(1, "PostgreSQL is a database."),
+        _chunk(2, "Backed by PostgreSQL."),
+    ]
+
+    entity_records, relation_records = await extract_entities(
+        chunks, document_title="Stack", gateway=gateway
+    )
+
+    assert relation_records == []
+    assert len(entity_records) == 1
+    merged = entity_records[0]
+    # "PostgreSQL" mentioned twice vs "Postgres" once — most-frequent spelling wins.
+    assert merged.name == "PostgreSQL"
+    assert merged.description == "A database"
+    assert merged.chunk_ordinals == {0, 1, 2}
+
+
+async def test_extract_entities_keeps_dissimilar_same_type_entities_apart():
+    chunk = _EntityExtractionOutput(
+        entities=[
+            _ExtractedEntity(name="America", type="LOCATION", description=None),
+            _ExtractedEntity(name="Bank of America", type="LOCATION", description=None),
+        ],
+        relations=[],
+    )
+    gateway = ScriptedGateway([chunk])
+    entity_records, _ = await extract_entities(
+        [_chunk(0, "America and Bank of America.")], document_title="Doc", gateway=gateway
+    )
+    assert {e.name for e in entity_records} == {"America", "Bank of America"}
+
+
 async def test_link_chunk_entities_maps_ordinals_to_chunk_ids():
     chunk_output = _EntityExtractionOutput(
         entities=[
