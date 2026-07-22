@@ -265,6 +265,10 @@ class EntityResponse(BaseModel):
     description: str | None
 
 
+class EntitySearchResponse(BaseModel):
+    items: list[EntityResponse]
+
+
 class UpdateEntityDescriptionRequest(BaseModel):
     """`PATCH /admin/entities/{id}` body. Immediate but not durable — a
     re-ingestion of the entity's document re-extracts and overwrites it

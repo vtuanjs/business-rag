@@ -6,6 +6,7 @@ already-persisted matching `Entity` row across every document and re-embeds
 it, so `PostgresEntityStore._alias_entity_ids`'s exact-match cross-document
 bridge connects them from the next query on."""
 
+import pytest
 from sqlmodel import select
 
 from storages.postgres.models import Chunk, ChunkEntity, Document, Entity, EntityRelation
@@ -200,3 +201,29 @@ async def test_admin_can_list_and_delete_entity_alias(client, admin_headers, db_
 async def test_delete_entity_alias_404s_for_unknown_id(client, admin_headers):
     response = await client.delete("/admin/entity-aliases/does-not-exist", headers=admin_headers)
     assert response.status_code == 404
+
+
+async def test_search_entities_requires_a_query(client, admin_headers):
+    # `q` is validated (`Query(min_length=1)`) before the handler runs, so
+    # this never reaches `EntityStore.search_entities` — safe to assert
+    # against the test suite's sqlite session, which can't run `to_tsquery`.
+    response = await client.get("/admin/entities/search", headers=admin_headers)
+    assert response.status_code == 422
+
+
+async def test_search_entities_requires_admin(client, auth_headers):
+    response = await client.get("/admin/entities/search?q=postgres", headers=auth_headers)
+    assert response.status_code == 403
+
+
+async def test_search_entities_raises_not_implemented_on_sqlite(db_session_factory):
+    """Full-text `entities.tsv @@ to_tsquery(...)` is Postgres-only — same
+    guard shape as `PostgresChunkStore.sparse_search` — so this documents the
+    failure mode rather than silently degrading to a slower/different scan
+    on a backend that doesn't have the generated column at all."""
+    from storages.postgres.store import PostgresEntityStore
+
+    async with db_session_factory() as session:
+        store = PostgresEntityStore(session)
+        with pytest.raises(NotImplementedError):
+            await store.search_entities("postgres")

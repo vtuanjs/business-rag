@@ -43,13 +43,13 @@ _LANGGRAPH_CHECKPOINT_TABLES = {
 _PARTMAN_CHILD_PATTERN = re.compile(r"^(llm_usage|trace_scores)_(p\d{8}|default)$")
 
 
-# `chunks.tsv` is a Postgres *generated* `tsvector` column (+ its GIN index),
-# created by raw DDL in the extensions/partitioning migration because a
-# GENERATED ALWAYS AS expression has no SQLModel equivalent. It is therefore
-# absent from `models.py`, and autogenerate would propose dropping it on
-# every run.
-_GENERATED_COLUMNS = {("chunks", "tsv")}
-_GENERATED_INDEXES = {"ix_chunks_tsv"}
+# `chunks.tsv`/`entities.tsv` are Postgres *generated* `tsvector` columns
+# (+ their GIN indexes), created by raw DDL in a hand-authored migration
+# because a GENERATED ALWAYS AS expression has no SQLModel equivalent. They
+# are therefore absent from `models.py`, and autogenerate would propose
+# dropping them on every run.
+_GENERATED_COLUMNS = {("chunks", "tsv"), ("entities", "tsv")}
+_GENERATED_INDEXES = {"ix_chunks_tsv", "ix_entities_tsv"}
 
 
 def include_object(object, name, type_, reflected, compare_to):

@@ -8,6 +8,7 @@ session to inject.
 """
 
 import logging
+import re
 from datetime import date, datetime, timedelta
 from typing import Any, Sequence
 
@@ -85,6 +86,14 @@ _GRAPH_EXPANSION_FLOOR = 0.0
 # threshold filters them. Small — a handful of variants of one entity, not a
 # broad neighbourhood.
 _FUZZY_ALIAS_PER_ENTITY = 5
+
+# `EntityStore.search_entities`: splits a raw search query into `tsquery`
+# tokens. Strips everything but letters/digits/underscore so user input can
+# never contain a tsquery operator (`&`, `|`, `:`, `(`...) — a malformed
+# tsquery raises a Postgres syntax error, not a security issue (bound
+# parameter, not raw SQL), but there's no reason to let free-form input hit
+# that error path at all.
+_TSQUERY_TOKEN_SPLIT = re.compile(r"[^\w]+", re.UNICODE)
 
 
 class PostgresUserStore:
@@ -1826,6 +1835,27 @@ class PostgresEntityStore:
         for entity in entities:
             self._session.add(entity)
         await self._session.commit()
+
+    async def search_entities(self, query: str, *, limit: int = 20) -> Sequence[Entity]:
+        dialect = self._session.bind.dialect.name if self._session.bind is not None else ""
+        if dialect != "postgresql":
+            raise NotImplementedError("search_entities requires Postgres full-text search")
+        tokens = [t for t in _TSQUERY_TOKEN_SPLIT.split(query.strip()) if t]
+        if not tokens:
+            return []
+        # Prefix-match (`:*`) each token — entity names are short, so "start
+        # typing a name" is the expected search shape, same reasoning as the
+        # migration's docstring.
+        tsquery = sa.func.to_tsquery("simple", " & ".join(f"{token}:*" for token in tokens))
+        rank = sa.func.ts_rank(sa.column("tsv"), tsquery)
+        stmt = (
+            select(Entity)
+            .where(sa.column("tsv").op("@@")(tsquery))
+            .order_by(rank.desc())
+            .limit(limit)
+        )
+        result = await self._session.exec(stmt)
+        return result.all()
 
     async def merge_duplicate_entities(self, name: str, type: str) -> int:
         stmt = select(Entity).where(

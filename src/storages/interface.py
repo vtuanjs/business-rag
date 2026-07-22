@@ -846,6 +846,20 @@ class EntityStore(Protocol):
         recomputed embedding after `rename_entities`)."""
         ...
 
+    async def search_entities(self, query: str, *, limit: int = 20) -> Sequence[Entity]:
+        """Corpus-wide, case-insensitive entity search (`GET
+        /admin/entities/search`) — full-text over `name || description`
+        (`entities.tsv`, a GIN-indexed generated column, same `simple`-config
+        convention as `Chunk.tsv`), prefix-matched per token so "postgre"
+        finds "PostgreSQL". Backs the admin "merge into" picker when the
+        target entity isn't in the document currently open in the knowledge-
+        graph view — the `EntityStore.rename_entities`/`alias_map` machinery
+        is already corpus-wide, this just lets the UI find a target outside
+        the loaded document. Postgres-only (raises `NotImplementedError`
+        otherwise, same as `ChunkStore.sparse_search` — no silent fallback to
+        a slower/different-semantics scan)."""
+        ...
+
     async def merge_duplicate_entities(self, name: str, type: str) -> int:
         """After `rename_entities`, two `Entity` rows in the *same* document
         can end up sharing `(name, type)` — the just-renamed row and one that

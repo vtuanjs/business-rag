@@ -163,6 +163,13 @@ export interface EntityResponse {
   description: string | null;
 }
 
+// GET /admin/entities/search — corpus-wide, case-insensitive (full-text,
+// prefix-per-token) entity search, for finding a merge target that isn't in
+// the document currently open in the knowledge-graph view.
+export interface EntitySearchResponse {
+  items: EntityResponse[];
+}
+
 export interface EntityAliasResponse {
   id: string;
   alias_name: string;

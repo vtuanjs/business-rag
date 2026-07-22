@@ -4,11 +4,28 @@ import { Alert, Button, Divider, Empty, Flex, Input, Select, Spin, Typography, m
 import ForceGraph2D, { type ForceGraphMethods, type NodeObject } from "react-force-graph-2d";
 import {
   mergeEntityInto,
+  searchEntities,
   updateEntityDescription,
   useKnowledgeGraph,
   useReadyDocuments,
 } from "../_logic/useKnowledgeGraph";
-import type { GraphEdge, GraphNode } from "../../../lib/types";
+import type { EntityResponse, GraphEdge, GraphNode } from "../../../lib/types";
+
+// How long to wait after the last keystroke in the merge-target search box
+// before hitting `GET /admin/entities/search` — avoids firing a request per
+// keystroke while still feeling responsive.
+const MERGE_SEARCH_DEBOUNCE_MS = 300;
+
+// A merge-target candidate, whichever source it came from — a node already
+// in the loaded document's graph (can be panned/highlighted on the canvas)
+// or a corpus-wide search result (may live in a different document).
+interface MergeCandidate {
+  id: string;
+  label: string;
+  type: string;
+  description: string | null;
+  documentId: string | null;
+}
 
 // Below this zoom level, node labels are hidden (unless the node is hovered
 // or search-selected) — a document-scoped graph can have hundreds of
@@ -105,6 +122,9 @@ export default function KnowledgeGraphTab() {
   const [mergeTargetId, setMergeTargetId] = useState<string | null>(null);
   const [savingDescription, setSavingDescription] = useState(false);
   const [merging, setMerging] = useState(false);
+  const [mergeSearchTerm, setMergeSearchTerm] = useState("");
+  const [remoteMergeResults, setRemoteMergeResults] = useState<EntityResponse[]>([]);
+  const [searchingRemote, setSearchingRemote] = useState(false);
 
   const typeCounts = useMemo(() => countByType(graph?.nodes ?? []), [graph]);
   const degrees = useMemo(
@@ -167,12 +187,75 @@ export default function KnowledgeGraphTab() {
   }
 
   const focusedNode = graph?.nodes.find((n) => n.id === focusedNodeId) ?? null;
-  const mergeTargetNode = graph?.nodes.find((n) => n.id === mergeTargetId) ?? null;
+
+  // Local graph nodes come first (so they win the id-dedupe against a
+  // remote search result for the same entity) and can be panned/highlighted
+  // on the canvas; remote results extend the picker to entities outside the
+  // document currently open.
+  const mergeCandidates = useMemo<MergeCandidate[]>(() => {
+    const seen = new Set<string>();
+    const candidates: MergeCandidate[] = [];
+    for (const n of graph?.nodes ?? []) {
+      if (n.id === focusedNodeId || seen.has(n.id)) continue;
+      seen.add(n.id);
+      candidates.push({
+        id: n.id,
+        label: n.label,
+        type: n.type,
+        description: n.description,
+        documentId: documentId,
+      });
+    }
+    for (const e of remoteMergeResults) {
+      if (e.id === focusedNodeId || seen.has(e.id)) continue;
+      seen.add(e.id);
+      candidates.push({
+        id: e.id,
+        label: e.name,
+        type: e.type,
+        description: e.description,
+        documentId: e.document_id,
+      });
+    }
+    return candidates;
+  }, [graph, remoteMergeResults, focusedNodeId, documentId]);
+
+  const mergeTargetNode = mergeCandidates.find((c) => c.id === mergeTargetId) ?? null;
 
   useEffect(() => {
     setDescriptionDraft(focusedNode?.description ?? "");
     setMergeTargetId(null);
+    setMergeSearchTerm("");
+    setRemoteMergeResults([]);
   }, [focusedNode]);
+
+  // Debounced corpus-wide search as the admin types — a short/empty term
+  // just shows the local graph's own nodes (already in `mergeCandidates`),
+  // so there's nothing to fetch until there's a real query to narrow by.
+  useEffect(() => {
+    if (mergeSearchTerm.trim().length < 2) {
+      setRemoteMergeResults([]);
+      return;
+    }
+    let cancelled = false;
+    setSearchingRemote(true);
+    const timer = setTimeout(() => {
+      searchEntities(mergeSearchTerm)
+        .then((results) => {
+          if (!cancelled) setRemoteMergeResults(results);
+        })
+        .catch(() => {
+          if (!cancelled) setRemoteMergeResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setSearchingRemote(false);
+        });
+    }, MERGE_SEARCH_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [mergeSearchTerm]);
 
   function handleMergeTargetChange(nodeId: string | null) {
     setMergeTargetId(nodeId);
@@ -194,9 +277,8 @@ export default function KnowledgeGraphTab() {
   }
 
   async function handleMerge() {
-    if (!focusedNode || !mergeTargetId) return;
-    const target = graph?.nodes.find((n) => n.id === mergeTargetId);
-    if (!target) return;
+    if (!focusedNode || !mergeTargetNode) return;
+    const target = mergeTargetNode;
     setMerging(true);
     try {
       const result = await mergeEntityInto(
@@ -431,17 +513,21 @@ export default function KnowledgeGraphTab() {
                     </Typography.Text>
                     <Select
                       style={{ width: "100%" }}
-                      placeholder="Choose the canonical entity"
+                      placeholder="Search entities (this document + the rest of the corpus)"
                       showSearch
                       allowClear
                       value={mergeTargetId ?? undefined}
                       onChange={(value) => handleMergeTargetChange(value ?? null)}
-                      filterOption={(input, option) =>
-                        (option?.label as string).toLowerCase().includes(input.toLowerCase())
-                      }
-                      options={(graph?.nodes ?? [])
-                        .filter((n) => n.id !== focusedNode.id)
-                        .map((n) => ({ value: n.id, label: `${n.label} (${n.type})` }))}
+                      onSearch={setMergeSearchTerm}
+                      filterOption={false}
+                      notFoundContent={searchingRemote ? <Spin size="small" /> : "No matches"}
+                      options={mergeCandidates.map((c) => ({
+                        value: c.id,
+                        label:
+                          c.documentId !== null && c.documentId !== documentId
+                            ? `${c.label} (${c.type}) — other document`
+                            : `${c.label} (${c.type})`,
+                      }))}
                     />
                     {mergeTargetNode && (
                       <Flex
@@ -460,6 +546,10 @@ export default function KnowledgeGraphTab() {
                         <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                           {mergeTargetNode.type}
                           {mergeTargetNode.description ? ` — ${mergeTargetNode.description}` : ""}
+                          {mergeTargetNode.documentId !== null &&
+                          mergeTargetNode.documentId !== documentId
+                            ? " (from another document)"
+                            : ""}
                         </Typography.Text>
                       </Flex>
                     )}

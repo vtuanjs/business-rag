@@ -43,6 +43,7 @@ from api.schemas import (
     EntityAliasListResponse,
     EntityAliasResponse,
     EntityResponse,
+    EntitySearchResponse,
     DriftReportPage,
     DriftReportSummary,
     EvalCaseHistoryEntry,
@@ -937,6 +938,31 @@ async def revoke_document_acl(
     await document_store.revoke_acl(acl_id)
 
 
+def _entity_response(entity) -> EntityResponse:
+    return EntityResponse(
+        id=entity.id,
+        document_id=entity.document_id,
+        name=entity.name,
+        type=entity.type,
+        description=entity.description,
+    )
+
+
+@router.get("/entities/search", response_model=EntitySearchResponse)
+async def search_entities(
+    q: str = Query(min_length=1),
+    limit: int = Query(default=20, ge=1, le=100),
+    entity_store: EntityStore = Depends(get_entity_store_dep),
+) -> EntitySearchResponse:
+    """Corpus-wide, case-insensitive entity search (full-text over `name ||
+    description`, prefix-matched per token — see `entities.tsv`), for
+    finding a merge target that isn't in the document currently open in the
+    admin knowledge-graph view. `EntityStore.rename_entities`/`alias_map`
+    already act corpus-wide; this just lets the UI locate the other end."""
+    entities = await entity_store.search_entities(q, limit=limit)
+    return EntitySearchResponse(items=[_entity_response(e) for e in entities])
+
+
 @router.patch("/entities/{entity_id}", response_model=EntityResponse)
 async def update_entity_description(
     entity_id: str,
@@ -951,13 +977,7 @@ async def update_entity_description(
     entity = await entity_store.update_entity_description(entity_id, body.description)
     if entity is None:
         raise _ENTITY_NOT_FOUND
-    return EntityResponse(
-        id=entity.id,
-        document_id=entity.document_id,
-        name=entity.name,
-        type=entity.type,
-        description=entity.description,
-    )
+    return _entity_response(entity)
 
 
 def _entity_alias_response(alias) -> EntityAliasResponse:

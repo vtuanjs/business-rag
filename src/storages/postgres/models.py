@@ -562,7 +562,13 @@ class Entity(SQLModel, table=True):
     are then expanded one hop over `entity_relations` and resolved to their
     source chunks via `chunk_entities`. Same 1024-dim RAG space as `Chunk`/
     `Figure`; best-effort like the extraction itself — a null embedding just
-    means this entity is unreachable by graph search, never a hard failure."""
+    means this entity is unreachable by graph search, never a hard failure.
+
+    `tsv` (not declared here — see `Chunk.tsv`'s docstring for why) is a
+    generated `tsvector` column over `name || description`, GIN-indexed,
+    backing `PostgresEntityStore.search_entities` — a corpus-wide, case-
+    insensitive lookup admins use to find a merge target that isn't in the
+    document currently open (`GET /admin/entities/search`)."""
 
     __tablename__ = "entities"
     __table_args__ = (

@@ -5,6 +5,7 @@ import type {
   DocumentPage,
   DocumentResponse,
   EntityResponse,
+  EntitySearchResponse,
   KnowledgeGraphResponse,
 } from "../../../lib/types";
 
@@ -77,6 +78,15 @@ export async function updateEntityDescription(
   return patchJSON<EntityResponse>(`/admin/entities/${entityId}`, {
     description: description || null,
   });
+}
+
+// `GET /admin/entities/search` — corpus-wide, case-insensitive lookup, for
+// picking a merge target that isn't in the document currently open.
+export async function searchEntities(query: string): Promise<EntityResponse[]> {
+  const result = await getJSON<EntitySearchResponse>(
+    `/admin/entities/search?q=${encodeURIComponent(query)}&limit=20`
+  );
+  return result.items;
 }
 
 // `POST /admin/entity-aliases` — records `from` as the same real-world
