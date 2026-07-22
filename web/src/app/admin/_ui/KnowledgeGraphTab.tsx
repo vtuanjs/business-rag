@@ -1,6 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { MenuFoldOutlined, MenuUnfoldOutlined } from "@ant-design/icons";
-import { Alert, Button, Divider, Empty, Flex, Input, Select, Spin, Typography, message } from "antd";
+import {
+  Alert,
+  Button,
+  Divider,
+  Empty,
+  Flex,
+  Input,
+  Radio,
+  Select,
+  Spin,
+  Typography,
+  message,
+} from "antd";
 import ForceGraph2D, { type ForceGraphMethods, type NodeObject } from "react-force-graph-2d";
 import {
   mergeEntityInto,
@@ -122,6 +134,10 @@ export default function KnowledgeGraphTab() {
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const [descriptionDraft, setDescriptionDraft] = useState("");
   const [mergeSourceId, setMergeSourceId] = useState<string | null>(null);
+  // Which way the merge runs: "from" renames the picked entity onto the
+  // focused one (focused stays canonical); "into" renames the focused entity
+  // onto the picked one (picked becomes canonical).
+  const [mergeDirection, setMergeDirection] = useState<"from" | "into">("from");
   const [savingDescription, setSavingDescription] = useState(false);
   const [merging, setMerging] = useState(false);
   const [mergeSearchTerm, setMergeSearchTerm] = useState("");
@@ -233,6 +249,7 @@ export default function KnowledgeGraphTab() {
   useEffect(() => {
     setDescriptionDraft(focusedNode?.description ?? "");
     setMergeSourceId(null);
+    setMergeDirection("from");
     setMergeSearchTerm("");
     setRemoteMergeResults([]);
   }, [focusedNode]);
@@ -286,15 +303,20 @@ export default function KnowledgeGraphTab() {
 
   async function handleMerge() {
     if (!focusedNode || !mergeSourceNode) return;
-    const source = mergeSourceNode;
+    const picked = mergeSourceNode;
+    // "from": the picked entity is the alias, the focused one stays
+    // canonical. "into": the focused entity is the alias, the picked one
+    // becomes canonical instead.
+    const [alias, canonical] =
+      mergeDirection === "from" ? [picked, focusedNode] : [focusedNode, picked];
     setMerging(true);
     try {
       const result = await mergeEntityInto(
-        { name: source.label, type: source.type },
-        { name: focusedNode.label, type: focusedNode.type }
+        { name: alias.label, type: alias.type },
+        { name: canonical.label, type: canonical.type }
       );
       message.success(
-        `Merged "${source.label}" into "${focusedNode.label}" (${result.entities_renamed} renamed ` +
+        `Merged "${alias.label}" into "${canonical.label}" (${result.entities_renamed} renamed ` +
           `across the corpus, ${result.entities_merged} duplicate node(s) removed)`
       );
       setFocusedNodeId(null);
@@ -517,7 +539,22 @@ export default function KnowledgeGraphTab() {
                     </Typography.Text>
                     <Divider style={{ margin: "4px 0" }} />
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      Merge from another entity (same real-world thing, different spelling):
+                      Merge with another entity (same real-world thing, different spelling):
+                    </Typography.Text>
+                    <Radio.Group
+                      size="small"
+                      optionType="button"
+                      value={mergeDirection}
+                      onChange={(e) => setMergeDirection(e.target.value)}
+                      options={[
+                        { label: "Merge from", value: "from" },
+                        { label: "Merge into", value: "into" },
+                      ]}
+                    />
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      {mergeDirection === "from"
+                        ? `The entity you pick below is renamed into "${focusedNode.label}" (stays canonical).`
+                        : `"${focusedNode.label}" is renamed into the entity you pick below (it becomes canonical).`}
                     </Typography.Text>
                     <Select
                       style={{ width: "100%" }}
