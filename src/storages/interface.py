@@ -846,6 +846,21 @@ class EntityStore(Protocol):
         recomputed embedding after `rename_entities`)."""
         ...
 
+    async def merge_duplicate_entities(self, name: str, type: str) -> int:
+        """After `rename_entities`, two `Entity` rows in the *same* document
+        can end up sharing `(name, type)` — the just-renamed row and one that
+        was already canonical there. Unlike ingestion (which dedupes before
+        insert), a retroactive rename only touches the row, not the document
+        it lives in, so this is a separate consolidation pass: per document
+        with more than one matching row, keeps the oldest, repoints its
+        `chunk_entities`/`entity_relations` from the others onto it (skipping
+        a `ChunkEntity` link the survivor already has, so a chunk isn't
+        double-linked), and deletes the rest. Without this, a merge just
+        renames rather than actually hiding the duplicate node from
+        `GET /documents/{id}/knowledge-graph`. Returns how many rows were
+        removed."""
+        ...
+
 
 class IngestionJobStore(Protocol):
     """Contract for `ingestion_jobs` — one row per (re)ingestion run,

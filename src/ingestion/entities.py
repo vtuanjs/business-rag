@@ -15,6 +15,7 @@ source chunks (ADR 0017)."""
 import asyncio
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from typing import Sequence
 
 from pydantic import BaseModel, Field
 
@@ -283,8 +284,16 @@ class BuiltGraph:
 
     entities: list[Entity]
     relations: list[EntityRelation]
-    # entity id -> the chunk ordinals it was extracted from.
+    # entity id -> the chunk ordinals it was extracted from. Keys include
+    # ids of entities reused from another file in the same document (see
+    # `existing_entities` below), not just this file's freshly created ones —
+    # `link_chunk_entities` needs every id, not just `entities`.
     chunk_ordinals_by_entity_id: dict[str, set[int]]
+    # Already-persisted entities (from another file in this document) whose
+    # description this file's extraction filled in — the caller persists
+    # these via `EntityStore.save_entities`; they're not in `entities`
+    # because they must not be re-inserted.
+    updated_existing_entities: list[Entity]
 
 
 def build_entity_rows(
@@ -293,6 +302,7 @@ def build_entity_rows(
     relation_records: list[RelationRecord],
     *,
     document_file_id: str | None = None,
+    existing_entities: Sequence[Entity] = (),
 ) -> BuiltGraph:
     """Dedupes extracted entities by `(name, type)` (case-insensitive) within
     this document, assigns ids, and resolves each relation's source/target
@@ -300,10 +310,27 @@ def build_entity_rows(
     dedup (shouldn't happen since both come from the same extraction pass,
     but extraction output isn't guaranteed internally consistent).
 
-    `document_file_id` stamps the originating sub-document onto each row (for
-    per-file removal); `document_id` stays the shared container scope the
-    knowledge-graph view reads."""
+    `existing_entities` — entities already persisted under this
+    `document_id` from a *different* file (a document ingested in parts,
+    e.g. "part 1"/"part 2") — is checked first, same-type near-duplicate
+    match (`_names_are_near_duplicates`, the same heuristic
+    `_merge_near_duplicate_entities` uses within one file's own batch): a
+    record matching one is resolved to that entity's existing id instead of
+    minting a new row, so ingesting a later part of a multi-file document
+    doesn't reintroduce a duplicate this document already has. The caller
+    must exclude this file's own (about-to-be-replaced) entities from
+    `existing_entities` — matching against a row `replace_for_document_file`
+    is about to delete would leave a dangling reference.
+
+    `document_file_id` stamps the originating sub-document onto each newly
+    created row (for per-file removal); `document_id` stays the shared
+    container scope the knowledge-graph view reads."""
+    existing_by_type: dict[str, list[Entity]] = {}
+    for existing in existing_entities:
+        existing_by_type.setdefault(existing.type.strip().lower(), []).append(existing)
+
     entities: list[Entity] = []
+    updated_existing_entities: list[Entity] = []
     entity_id_by_key: dict[tuple[str, str], str] = {}
     chunk_ordinals_by_entity_id: dict[str, set[int]] = {}
     for record in entity_records:
@@ -311,6 +338,26 @@ def build_entity_rows(
         if key in entity_id_by_key:
             chunk_ordinals_by_entity_id[entity_id_by_key[key]] |= record.chunk_ordinals
             continue
+
+        norm = _normalize_name(record.name)
+        matched_existing = next(
+            (
+                e
+                for e in existing_by_type.get(record.type.strip().lower(), [])
+                if _names_are_near_duplicates(norm, _normalize_name(e.name))
+            ),
+            None,
+        )
+        if matched_existing is not None:
+            entity_id_by_key[key] = matched_existing.id
+            chunk_ordinals_by_entity_id.setdefault(matched_existing.id, set()).update(
+                record.chunk_ordinals
+            )
+            if matched_existing.description is None and record.description is not None:
+                matched_existing.description = record.description
+                updated_existing_entities.append(matched_existing)
+            continue
+
         entity = Entity(
             id=uuid7(),
             document_id=document_id,
@@ -349,27 +396,39 @@ def build_entity_rows(
         entities=entities,
         relations=relations,
         chunk_ordinals_by_entity_id=chunk_ordinals_by_entity_id,
+        updated_existing_entities=updated_existing_entities,
     )
 
 
 def link_chunk_entities(
-    graph: BuiltGraph, chunk_id_by_ordinal: dict[int, str]
+    graph: BuiltGraph,
+    chunk_id_by_ordinal: dict[int, str],
+    *,
+    document_id: str,
+    document_file_id: str | None,
 ) -> list[ChunkEntity]:
     """Turns the entity→ordinal map into `ChunkEntity` rows, now that the
-    chunks have persisted ids. An ordinal with no surviving chunk (shouldn't
-    happen — same records produced both) is skipped."""
+    chunks have persisted ids. Iterates every id in
+    `chunk_ordinals_by_entity_id`, not just `graph.entities` — a chunk can
+    link to an entity reused from another file (`build_entity_rows`'s
+    `existing_entities`), which isn't a freshly created row. `document_id`/
+    `document_file_id` are the file actually being synced (the chunk's
+    scope), not necessarily the linked entity's own origin — a reused
+    entity's link must be cleaned up when *this* file is resynced/removed,
+    not when the entity's original file is. An ordinal with no surviving
+    chunk (shouldn't happen — same records produced both) is skipped."""
     links: list[ChunkEntity] = []
-    for entity in graph.entities:
-        for ordinal in graph.chunk_ordinals_by_entity_id.get(entity.id, set()):
+    for entity_id, ordinals in graph.chunk_ordinals_by_entity_id.items():
+        for ordinal in ordinals:
             chunk_id = chunk_id_by_ordinal.get(ordinal)
             if chunk_id is None:
                 continue
             links.append(
                 ChunkEntity(
                     chunk_id=chunk_id,
-                    entity_id=entity.id,
-                    document_id=entity.document_id,
-                    document_file_id=entity.document_file_id,
+                    entity_id=entity_id,
+                    document_id=document_id,
+                    document_file_id=document_file_id,
                 )
             )
     return links

@@ -6,7 +6,9 @@ already-persisted matching `Entity` row across every document and re-embeds
 it, so `PostgresEntityStore._alias_entity_ids`'s exact-match cross-document
 bridge connects them from the next query on."""
 
-from storages.postgres.models import Document, Entity
+from sqlmodel import select
+
+from storages.postgres.models import Chunk, ChunkEntity, Document, Entity, EntityRelation
 
 
 async def _seed_document(db_session_factory, *, doc_id: str) -> str:
@@ -99,6 +101,7 @@ async def test_admin_can_create_alias_and_it_renames_and_reembeds_matching_entit
     assert response.status_code == 201
     body = response.json()
     assert body["entities_renamed"] == 1
+    assert body["entities_merged"] == 0  # doc_a and doc_b are different documents
     assert body["alias"]["canonical_name"] == "PostgreSQL"
 
     async with db_session_factory() as session:
@@ -110,6 +113,63 @@ async def test_admin_can_create_alias_and_it_renames_and_reembeds_matching_entit
     assert renamed.embedding == [0.1, 0.2, 0.3]
     assert untouched_b.name == "PostgreSQL"  # already canonical, not touched
     assert untouched_c.name == "Postgres"  # different type, not touched
+
+
+async def test_merging_within_the_same_document_hides_the_duplicate_node(
+    client, admin_headers, db_session_factory, monkeypatch
+):
+    """The bug report this guards: renaming alone leaves two rows with the
+    same name in one document's graph — the duplicate must actually
+    disappear, not just get relabeled."""
+    monkeypatch.setattr("ingestion.entities.embed_text", _fake_embed_text)
+
+    doc_a = await _seed_document(db_session_factory, doc_id="doc-a")
+    await _seed_entity(db_session_factory, entity_id="e-old", document_id=doc_a, name="PostgreSQL")
+    await _seed_entity(db_session_factory, entity_id="e-new", document_id=doc_a, name="Postgres")
+
+    async with db_session_factory() as session:
+        chunk = Chunk(id="chunk-1", document_id=doc_a, ordinal=0, text="uses postgres")
+        session.add(chunk)
+        session.add(ChunkEntity(chunk_id="chunk-1", entity_id="e-new", document_id=doc_a))
+        session.add(ChunkEntity(chunk_id="chunk-1", entity_id="e-old", document_id=doc_a))
+        session.add(
+            EntityRelation(
+                document_id=doc_a,
+                source_entity_id="e-new",
+                target_entity_id="e-old",
+                relation="self",
+            )
+        )
+        await session.commit()
+
+    response = await client.post(
+        "/admin/entity-aliases",
+        json={
+            "alias_name": "Postgres",
+            "alias_type": "PRODUCT",
+            "canonical_name": "PostgreSQL",
+            "canonical_type": "PRODUCT",
+        },
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["entities_merged"] == 1
+
+    graph_response = await client.get(f"/documents/{doc_a}/knowledge-graph", headers=admin_headers)
+    nodes = graph_response.json()["nodes"]
+    assert len(nodes) == 1  # the duplicate is gone, not just renamed
+    assert nodes[0]["id"] == "e-old"  # oldest row survives as canonical
+
+    async with db_session_factory() as session:
+        links = (
+            await session.exec(select(ChunkEntity).where(ChunkEntity.chunk_id == "chunk-1"))
+        ).all()
+        # Both links pointed at the same chunk — the duplicate link was
+        # dropped rather than doubling up on the survivor.
+        assert len(links) == 1
+        assert links[0].entity_id == "e-old"
 
 
 async def test_admin_can_list_and_delete_entity_alias(client, admin_headers, db_session_factory):

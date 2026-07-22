@@ -991,9 +991,13 @@ async def create_entity_alias(
     already-persisted `Entity` row matching the alias (across every
     document) is renamed to the canonical spelling and re-embedded, so the
     existing exact-match cross-document bridge (`PostgresEntityStore.
-    _alias_entity_ids`) connects them at the next query. Every future
-    ingestion run also consults this table (`ingestion.sync`), so re-syncing
-    a document never reintroduces the duplicate."""
+    _alias_entity_ids`) connects them at the next query. If a rename lands
+    two rows in the *same* document (the just-renamed one and one that was
+    already canonical there), `merge_duplicate_entities` consolidates them
+    into one row — otherwise the merge would only rename, not actually hide
+    the now-duplicate node from that document's knowledge-graph view. Every
+    future ingestion run also consults this table (`ingestion.sync`), so
+    re-syncing a document never reintroduces the duplicate."""
     alias = await entity_store.create_alias(
         alias_name=body.alias_name,
         alias_type=body.alias_type,
@@ -1009,8 +1013,13 @@ async def create_entity_alias(
     if renamed:
         await embed_entities(list(renamed), settings=get_settings())
         await entity_store.save_entities(renamed)
+    entities_merged = await entity_store.merge_duplicate_entities(
+        body.canonical_name, body.canonical_type
+    )
     return CreateEntityAliasResponse(
-        alias=_entity_alias_response(alias), entities_renamed=len(renamed)
+        alias=_entity_alias_response(alias),
+        entities_renamed=len(renamed),
+        entities_merged=entities_merged,
     )
 
 

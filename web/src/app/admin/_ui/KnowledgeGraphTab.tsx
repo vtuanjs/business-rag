@@ -49,6 +49,10 @@ const MAX_COLORED_TYPES = TYPE_COLORS.length;
 
 const TEXT_PRIMARY = "#ffffff";
 const LINK_COLOR = "rgba(195, 194, 183, 0.35)";
+// Ring/label color for the currently chosen merge destination — distinct
+// from the plain white hover/focus ring so "this is what I'm about to merge
+// into" reads as a different kind of highlight, not just "selected".
+const MERGE_TARGET_COLOR = "#ffc53d";
 
 function useElementSize<T extends HTMLElement>() {
   const ref = useRef<T | null>(null);
@@ -149,8 +153,7 @@ export default function KnowledgeGraphTab() {
     fgRef.current?.zoomToFit(600, 60, filterFn);
   }
 
-  function handleSearchSelect(nodeId: string) {
-    setFocusedNodeId(nodeId);
+  function centerOnNode(nodeId: string) {
     const node = graphData.nodes.find((n) => n.id === nodeId) as (GraphNode & NodeObject) | undefined;
     if (node && node.x !== undefined && node.y !== undefined) {
       fgRef.current?.centerAt(node.x, node.y, 600);
@@ -158,12 +161,23 @@ export default function KnowledgeGraphTab() {
     }
   }
 
+  function handleSearchSelect(nodeId: string) {
+    setFocusedNodeId(nodeId);
+    centerOnNode(nodeId);
+  }
+
   const focusedNode = graph?.nodes.find((n) => n.id === focusedNodeId) ?? null;
+  const mergeTargetNode = graph?.nodes.find((n) => n.id === mergeTargetId) ?? null;
 
   useEffect(() => {
     setDescriptionDraft(focusedNode?.description ?? "");
     setMergeTargetId(null);
   }, [focusedNode]);
+
+  function handleMergeTargetChange(nodeId: string | null) {
+    setMergeTargetId(nodeId);
+    if (nodeId) centerOnNode(nodeId);
+  }
 
   async function handleSaveDescription() {
     if (!focusedNode) return;
@@ -190,10 +204,10 @@ export default function KnowledgeGraphTab() {
         { name: target.label, type: target.type }
       );
       message.success(
-        `Merged "${focusedNode.label}" into "${target.label}" (${result.entities_renamed} entit${
-          result.entities_renamed === 1 ? "y" : "ies"
-        } renamed across the corpus)`
+        `Merged "${focusedNode.label}" into "${target.label}" (${result.entities_renamed} renamed ` +
+          `across the corpus, ${result.entities_merged} duplicate node(s) removed)`
       );
+      setFocusedNodeId(null);
       reload();
     } catch (err) {
       message.error(String((err as Error).message || err));
@@ -262,8 +276,12 @@ export default function KnowledgeGraphTab() {
                 const n = node as unknown as GraphNode & NodeObject;
                 const typeMatch = selectedType === null || n.type === selectedType;
                 const isNeighbor = neighborIds === null || neighborIds.has(n.id);
-                const isActive = n.id === hoverNodeId || n.id === focusedNodeId;
-                const dimmed = !typeMatch || !isNeighbor;
+                const isMergeTarget = n.id === mergeTargetId;
+                const isActive = n.id === hoverNodeId || n.id === focusedNodeId || isMergeTarget;
+                // The merge target is never dimmed — it needs to stay legible
+                // even when it isn't a neighbor of the focused (source) node,
+                // so the user can compare source vs. destination at a glance.
+                const dimmed = (!typeMatch || !isNeighbor) && !isMergeTarget;
 
                 const degree = degrees.get(n.id) ?? 0;
                 const radius =
@@ -274,7 +292,11 @@ export default function KnowledgeGraphTab() {
                 ctx.arc(n.x ?? 0, n.y ?? 0, radius, 0, 2 * Math.PI);
                 ctx.fillStyle = colorScale.get(n.type) ?? OTHER_COLOR;
                 ctx.fill();
-                if (isActive) {
+                if (isMergeTarget) {
+                  ctx.lineWidth = 2.5 / globalScale;
+                  ctx.strokeStyle = MERGE_TARGET_COLOR;
+                  ctx.stroke();
+                } else if (isActive) {
                   ctx.lineWidth = 1.5 / globalScale;
                   ctx.strokeStyle = TEXT_PRIMARY;
                   ctx.stroke();
@@ -293,7 +315,7 @@ export default function KnowledgeGraphTab() {
                 ctx.font = `${isActive ? "600 " : ""}${fontSize}px sans-serif`;
                 ctx.textAlign = "center";
                 ctx.textBaseline = "top";
-                ctx.fillStyle = TEXT_PRIMARY;
+                ctx.fillStyle = isMergeTarget ? MERGE_TARGET_COLOR : TEXT_PRIMARY;
                 ctx.fillText(n.label, n.x ?? 0, (n.y ?? 0) + radius + 2);
                 ctx.globalAlpha = 1;
               }}
@@ -413,7 +435,7 @@ export default function KnowledgeGraphTab() {
                       showSearch
                       allowClear
                       value={mergeTargetId ?? undefined}
-                      onChange={(value) => setMergeTargetId(value ?? null)}
+                      onChange={(value) => handleMergeTargetChange(value ?? null)}
                       filterOption={(input, option) =>
                         (option?.label as string).toLowerCase().includes(input.toLowerCase())
                       }
@@ -421,6 +443,26 @@ export default function KnowledgeGraphTab() {
                         .filter((n) => n.id !== focusedNode.id)
                         .map((n) => ({ value: n.id, label: `${n.label} (${n.type})` }))}
                     />
+                    {mergeTargetNode && (
+                      <Flex
+                        vertical
+                        gap={2}
+                        style={{
+                          padding: 8,
+                          borderRadius: 6,
+                          border: `1px solid ${MERGE_TARGET_COLOR}`,
+                          background: "rgba(255, 197, 61, 0.08)",
+                        }}
+                      >
+                        <Typography.Text style={{ fontSize: 12 }} ellipsis>
+                          <span style={{ color: MERGE_TARGET_COLOR }}>●</span> {mergeTargetNode.label}
+                        </Typography.Text>
+                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                          {mergeTargetNode.type}
+                          {mergeTargetNode.description ? ` — ${mergeTargetNode.description}` : ""}
+                        </Typography.Text>
+                      </Flex>
+                    )}
                     <Button
                       size="small"
                       type="primary"

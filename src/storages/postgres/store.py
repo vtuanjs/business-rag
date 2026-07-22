@@ -1827,6 +1827,69 @@ class PostgresEntityStore:
             self._session.add(entity)
         await self._session.commit()
 
+    async def merge_duplicate_entities(self, name: str, type: str) -> int:
+        stmt = select(Entity).where(
+            sa.func.lower(Entity.name) == name.strip().lower(),
+            sa.func.lower(Entity.type) == type.strip().lower(),
+        )
+        rows = (await self._session.exec(stmt)).all()
+        by_document: dict[str, list[Entity]] = {}
+        for row in rows:
+            by_document.setdefault(row.document_id, []).append(row)
+
+        removed = 0
+        for group in by_document.values():
+            if len(group) < 2:
+                continue
+            group.sort(key=lambda e: e.created_at)
+            canonical, duplicates = group[0], group[1:]
+            duplicate_ids = [d.id for d in duplicates]
+
+            if canonical.description is None:
+                for dup in duplicates:
+                    if dup.description is not None:
+                        canonical.description = dup.description
+                        self._session.add(canonical)
+                        break
+
+            existing_chunk_ids = {
+                link.chunk_id
+                for link in (
+                    await self._session.exec(
+                        select(ChunkEntity).where(ChunkEntity.entity_id == canonical.id)
+                    )
+                ).all()
+            }
+            dup_links = (
+                await self._session.exec(
+                    select(ChunkEntity).where(ChunkEntity.entity_id.in_(duplicate_ids))
+                )
+            ).all()
+            for link in dup_links:
+                if link.chunk_id in existing_chunk_ids:
+                    await self._session.delete(link)
+                else:
+                    link.entity_id = canonical.id
+                    self._session.add(link)
+                    existing_chunk_ids.add(link.chunk_id)
+
+            await self._session.exec(
+                sa.update(EntityRelation)
+                .where(EntityRelation.source_entity_id.in_(duplicate_ids))
+                .values(source_entity_id=canonical.id)
+            )
+            await self._session.exec(
+                sa.update(EntityRelation)
+                .where(EntityRelation.target_entity_id.in_(duplicate_ids))
+                .values(target_entity_id=canonical.id)
+            )
+            for dup in duplicates:
+                await self._session.delete(dup)
+            removed += len(duplicates)
+
+        await self._session.commit()
+        return removed
+
 
 class PostgresIngestionJobStore:
     """`storages.interface.IngestionJobStore` over the `ingestion_jobs`

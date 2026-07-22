@@ -175,6 +175,10 @@ export interface EntityAliasResponse {
 export interface CreateEntityAliasResponse {
   alias: EntityAliasResponse;
   entities_renamed: number;
+  // Rows removed because a rename landed two entities in the same document
+  // under the same name/type — the actual node-hiding step, distinct from
+  // entities_renamed (which can rename a row without removing any node).
+  entities_merged: number;
 }
 
 

@@ -192,12 +192,15 @@ async def test_link_chunk_entities_maps_ordinals_to_chunk_ids():
     )
     graph = build_entity_rows("doc-1", entity_records, relation_records)
 
-    links = link_chunk_entities(graph, {0: "chunk-abc"})
+    links = link_chunk_entities(
+        graph, {0: "chunk-abc"}, document_id="doc-1", document_file_id="file-1"
+    )
     assert {(link.chunk_id, link.entity_id) for link in links} == {
         ("chunk-abc", entity.id) for entity in graph.entities
     }
+    assert all(link.document_file_id == "file-1" for link in links)
     # An ordinal with no surviving chunk contributes no link.
-    assert link_chunk_entities(graph, {}) == []
+    assert link_chunk_entities(graph, {}, document_id="doc-1", document_file_id="file-1") == []
 
 
 async def test_embed_entities_is_best_effort_on_embed_failure(monkeypatch):

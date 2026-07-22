@@ -228,12 +228,26 @@ async def sync_document_file(
         entity_records, relation_records = apply_admin_aliases(
             entity_records, relation_records, alias_map
         )
+        # A document ingested in parts (e.g. "part 1"/"part 2") already has
+        # entities persisted under other files in this document — match
+        # against those too, so this file's extraction reuses "PostgreSQL"
+        # from part 1 instead of minting a second entity for it. Excludes
+        # this file's own (about-to-be-replaced) rows — matching a row
+        # `replace_for_document_file` is about to delete would dangle.
+        other_file_entities, _ = await entity_store.get_graph_for_document(document_id)
+        other_file_entities = [
+            e for e in other_file_entities if e.document_file_id != document_file.id
+        ]
         graph = build_entity_rows(
-            document_id, entity_records, relation_records, document_file_id=document_file.id
+            document_id,
+            entity_records,
+            relation_records,
+            document_file_id=document_file.id,
+            existing_entities=other_file_entities,
         )
         # Best-effort — a failed entity embedding leaves that node unsearchable
         # but never aborts the file (unlike chunk embedding below).
-        await embed_entities(graph.entities, settings=settings)
+        await embed_entities(graph.entities + graph.updated_existing_entities, settings=settings)
 
         chunks = await _embed_chunks(
             records,
@@ -241,13 +255,20 @@ async def sync_document_file(
             document_file_id=document_file.id,
             settings=settings,
         )
-        chunk_entities = link_chunk_entities(graph, {c.ordinal: c.id for c in chunks})
+        chunk_entities = link_chunk_entities(
+            graph,
+            {c.ordinal: c.id for c in chunks},
+            document_id=document_id,
+            document_file_id=document_file.id,
+        )
 
         await chunk_store.replace_for_document_file(document_file.id, chunks)
         await figure_store.replace_for_document_file(document_file.id, figures)
         await entity_store.replace_for_document_file(
             document_file.id, graph.entities, graph.relations, chunk_entities
         )
+        if graph.updated_existing_entities:
+            await entity_store.save_entities(graph.updated_existing_entities)
         document_file = await document_file_store.set_status(
             document_file.id,
             status=DocumentStatus.READY,

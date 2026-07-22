@@ -301,6 +301,9 @@ class CreateEntityAliasRequest(BaseModel):
 class CreateEntityAliasResponse(BaseModel):
     alias: EntityAliasResponse
     entities_renamed: int
+    # Rows deleted because a rename put two `Entity` rows in the same
+    # document under the same `(name, type)` — see `merge_duplicate_entities`.
+    entities_merged: int
 
 
 class GrantDocumentAclRequest(BaseModel):
