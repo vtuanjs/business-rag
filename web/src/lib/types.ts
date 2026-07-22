@@ -150,6 +150,33 @@ export interface KnowledgeGraphResponse {
   edges: GraphEdge[];
 }
 
+// Entity maintenance — mirror api.schemas' EntityResponse/EntityAliasResponse/
+// CreateEntityAliasResponse. A description edit (PATCH /admin/entities/{id})
+// is immediate but wiped by the next re-ingestion of its document; an alias
+// (POST /admin/entity-aliases) is durable — it renames every matching entity
+// across every document now and is consulted by every future ingestion run.
+export interface EntityResponse {
+  id: string;
+  document_id: string;
+  name: string;
+  type: string;
+  description: string | null;
+}
+
+export interface EntityAliasResponse {
+  id: string;
+  alias_name: string;
+  alias_type: string;
+  canonical_name: string;
+  canonical_type: string;
+  created_at: string;
+}
+
+export interface CreateEntityAliasResponse {
+  alias: EntityAliasResponse;
+  entities_renamed: number;
+}
+
 
 // Admin dashboard types — mirror api.schemas'
 // DailyStatPoint/DashboardModelStat/DashboardStatsResponse.

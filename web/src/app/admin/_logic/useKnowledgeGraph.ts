@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
-import { getJSON } from "../../../lib/api";
-import type { DocumentPage, DocumentResponse, KnowledgeGraphResponse } from "../../../lib/types";
+import { getJSON, patchJSON, postJSON } from "../../../lib/api";
+import type {
+  CreateEntityAliasResponse,
+  DocumentPage,
+  DocumentResponse,
+  EntityResponse,
+  KnowledgeGraphResponse,
+} from "../../../lib/types";
 
 const DOCUMENT_LIST_LIMIT = 100;
 
@@ -34,6 +40,7 @@ export function useKnowledgeGraph(documentId: string | null) {
   const [graph, setGraph] = useState<KnowledgeGraphResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
 
   useEffect(() => {
     if (documentId === null) {
@@ -56,7 +63,34 @@ export function useKnowledgeGraph(documentId: string | null) {
     return () => {
       cancelled = true;
     };
-  }, [documentId]);
+  }, [documentId, reloadToken]);
 
-  return { graph, loading, error };
+  return { graph, loading, error, reload: () => setReloadToken((t) => t + 1) };
+}
+
+// `PATCH /admin/entities/{id}` — immediate, but wiped by the next
+// re-ingestion of the entity's document (same caveat as editing a chunk).
+export async function updateEntityDescription(
+  entityId: string,
+  description: string
+): Promise<EntityResponse> {
+  return patchJSON<EntityResponse>(`/admin/entities/${entityId}`, {
+    description: description || null,
+  });
+}
+
+// `POST /admin/entity-aliases` — records `from` as the same real-world
+// entity as `into`, immediately renaming/re-embedding every already-
+// persisted match across every document, and consulted by every future
+// ingestion run so a re-sync never reintroduces the duplicate.
+export async function mergeEntityInto(
+  from: { name: string; type: string },
+  into: { name: string; type: string }
+): Promise<CreateEntityAliasResponse> {
+  return postJSON<CreateEntityAliasResponse>("/admin/entity-aliases", {
+    alias_name: from.name,
+    alias_type: from.type,
+    canonical_name: into.name,
+    canonical_type: into.type,
+  });
 }

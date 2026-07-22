@@ -229,6 +229,51 @@ async def extract_entities(
     return merged_records, relation_records
 
 
+def apply_admin_aliases(
+    entity_records: list[EntityRecord],
+    relation_records: list[RelationRecord],
+    alias_map: dict[tuple[str, str], tuple[str, str]],
+) -> tuple[list[EntityRecord], list[RelationRecord]]:
+    """Rewrites extracted entities/relations through an admin-curated naming
+    correction (`storages.postgres.EntityAlias`, looked up by
+    `ingestion.sync` before persisting) — an authoritative override on top of
+    the algorithmic fuzzy-merge above, so a spelling variant an admin has
+    already resolved (e.g. via `/admin/entity-aliases`) converges on the
+    canonical name from the moment it's extracted, rather than relying on
+    `_merge_near_duplicate_entities`'s similarity heuristic to catch it again.
+    Two records whose keys resolve to the same canonical `(name, type)` (e.g.
+    "Postgres" and "pg" both aliased to "PostgreSQL") are merged the same way
+    `_merge_near_duplicate_entities` merges algorithmic near-duplicates."""
+    if not alias_map:
+        return entity_records, relation_records
+
+    merged: dict[tuple[str, str], EntityRecord] = {}
+    remap: dict[tuple[str, str], EntityRecord] = {}
+    for record in entity_records:
+        key = (record.name.strip().lower(), record.type.strip().lower())
+        canonical_name, canonical_type = alias_map.get(key, (record.name, record.type))
+        canonical_key = (canonical_name.strip().lower(), canonical_type.strip().lower())
+        existing = merged.get(canonical_key)
+        if existing is None:
+            record.name, record.type = canonical_name, canonical_type
+            merged[canonical_key] = record
+        else:
+            existing.chunk_ordinals |= record.chunk_ordinals
+            if not existing.description and record.description:
+                existing.description = record.description
+        remap[key] = merged[canonical_key]
+
+    for relation in relation_records:
+        source = remap.get((relation.source.strip().lower(), relation.source_type.strip().lower()))
+        if source is not None:
+            relation.source, relation.source_type = source.name, source.type
+        target = remap.get((relation.target.strip().lower(), relation.target_type.strip().lower()))
+        if target is not None:
+            relation.target, relation.target_type = target.name, target.type
+
+    return list(merged.values()), relation_records
+
+
 @dataclass
 class BuiltGraph:
     """The persistable knowledge graph for one file: entity/relation rows plus

@@ -32,12 +32,17 @@ from api.schemas import (
     DailyStatPoint,
     DashboardModelStat,
     DashboardStatsResponse,
+    CreateEntityAliasRequest,
+    CreateEntityAliasResponse,
     CreateExperimentRequest,
     CreateFineTuneJobRequest,
     DatasetImportResponse,
     DocumentAclListResponse,
     DocumentAclResponse,
     DriftReportDetail,
+    EntityAliasListResponse,
+    EntityAliasResponse,
+    EntityResponse,
     DriftReportPage,
     DriftReportSummary,
     EvalCaseHistoryEntry,
@@ -86,6 +91,7 @@ from api.schemas import (
     TrainingExampleSummary,
     TriggerEvalRunRequest,
     TriggerRetrievalEvalRunRequest,
+    UpdateEntityDescriptionRequest,
     UpdateExperimentStatusRequest,
     UpdateToolDomainRequest,
     UpdateToolRequest,
@@ -109,8 +115,10 @@ from feedback.tasks import harvest_all
 from finetune.jobs import create_finetune_job
 from finetune.tasks import FineTuneJobInput, run_finetune_job_task
 from auth import get_current_admin
+from ingestion.entities import embed_entities
 from observability.alerts import send_alert
 from pkg.utils import naive_utcnow, uuid7
+from settings import get_settings
 from storages import (
     ChatThreadStore,
     ChunkStore,
@@ -119,6 +127,7 @@ from storages import (
     DocumentStore,
     DriftReportStore,
     EmbeddingCacheStore,
+    EntityStore,
     EvalCatalogStore,
     EvalRun,
     EvalRunStore,
@@ -149,6 +158,7 @@ from storages import (
     get_document_store_dep,
     get_drift_report_store_dep,
     get_embedding_cache_store_dep,
+    get_entity_store_dep,
     get_eval_catalog_store_dep,
     get_eval_run_store_dep,
     get_experiment_store_dep,
@@ -188,6 +198,8 @@ _SEMANTIC_ENTRY_NOT_FOUND = HTTPException(
 )
 _DOCUMENT_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Document not found")
 _ACL_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="ACL grant not found")
+_ENTITY_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Entity not found")
+_ENTITY_ALIAS_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Entity alias not found")
 _EXPERIMENT_NOT_FOUND = HTTPException(status.HTTP_404_NOT_FOUND, detail="Experiment not found")
 _TRAINING_EXAMPLE_NOT_FOUND = HTTPException(
     status.HTTP_404_NOT_FOUND, detail="Training example not found"
@@ -923,6 +935,97 @@ async def revoke_document_acl(
     if not any(row.id == acl_id for row in rows):
         raise _ACL_NOT_FOUND
     await document_store.revoke_acl(acl_id)
+
+
+@router.patch("/entities/{entity_id}", response_model=EntityResponse)
+async def update_entity_description(
+    entity_id: str,
+    body: UpdateEntityDescriptionRequest,
+    entity_store: EntityStore = Depends(get_entity_store_dep),
+) -> EntityResponse:
+    """Corrects one entity's description. Immediate, but not durable across a
+    re-ingestion of its document — the next sync re-extracts and overwrites
+    it, same caveat as editing a chunk (ADR 0019). For a naming correction
+    (e.g. "Postgres" vs "PostgreSQL") use `/admin/entity-aliases` instead,
+    which *does* survive re-ingestion."""
+    entity = await entity_store.update_entity_description(entity_id, body.description)
+    if entity is None:
+        raise _ENTITY_NOT_FOUND
+    return EntityResponse(
+        id=entity.id,
+        document_id=entity.document_id,
+        name=entity.name,
+        type=entity.type,
+        description=entity.description,
+    )
+
+
+def _entity_alias_response(alias) -> EntityAliasResponse:
+    return EntityAliasResponse(
+        id=alias.id,
+        alias_name=alias.alias_name,
+        alias_type=alias.alias_type,
+        canonical_name=alias.canonical_name,
+        canonical_type=alias.canonical_type,
+        created_at=alias.created_at,
+    )
+
+
+@router.get("/entity-aliases", response_model=EntityAliasListResponse)
+async def list_entity_aliases(
+    entity_store: EntityStore = Depends(get_entity_store_dep),
+) -> EntityAliasListResponse:
+    aliases = await entity_store.list_aliases()
+    return EntityAliasListResponse(items=[_entity_alias_response(a) for a in aliases])
+
+
+@router.post(
+    "/entity-aliases", response_model=CreateEntityAliasResponse, status_code=status.HTTP_201_CREATED
+)
+async def create_entity_alias(
+    body: CreateEntityAliasRequest,
+    entity_store: EntityStore = Depends(get_entity_store_dep),
+) -> CreateEntityAliasResponse:
+    """Records `alias_name`/`alias_type` as the same real-world entity as
+    `canonical_name`/`canonical_type`, then applies it immediately: every
+    already-persisted `Entity` row matching the alias (across every
+    document) is renamed to the canonical spelling and re-embedded, so the
+    existing exact-match cross-document bridge (`PostgresEntityStore.
+    _alias_entity_ids`) connects them at the next query. Every future
+    ingestion run also consults this table (`ingestion.sync`), so re-syncing
+    a document never reintroduces the duplicate."""
+    alias = await entity_store.create_alias(
+        alias_name=body.alias_name,
+        alias_type=body.alias_type,
+        canonical_name=body.canonical_name,
+        canonical_type=body.canonical_type,
+    )
+    renamed = await entity_store.rename_entities(
+        alias_name=body.alias_name,
+        alias_type=body.alias_type,
+        canonical_name=body.canonical_name,
+        canonical_type=body.canonical_type,
+    )
+    if renamed:
+        await embed_entities(list(renamed), settings=get_settings())
+        await entity_store.save_entities(renamed)
+    return CreateEntityAliasResponse(
+        alias=_entity_alias_response(alias), entities_renamed=len(renamed)
+    )
+
+
+@router.delete("/entity-aliases/{alias_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_entity_alias(
+    alias_id: str,
+    entity_store: EntityStore = Depends(get_entity_store_dep),
+) -> None:
+    """Removes a naming correction. Does not un-rename entities already
+    merged under it — same no-destructive-undo shape as the rest of
+    `/admin`."""
+    aliases = await entity_store.list_aliases()
+    if not any(a.id == alias_id for a in aliases):
+        raise _ENTITY_ALIAS_NOT_FOUND
+    await entity_store.delete_alias(alias_id)
 
 
 CIRCUIT_BREAKER_ALERT_STATE = "open"

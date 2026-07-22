@@ -33,6 +33,7 @@ from storages.postgres.models import (
     DocumentFile,
     DriftReport,
     Entity,
+    EntityAlias,
     EntityRelation,
     Experiment,
     ExperimentAssignment,
@@ -1748,6 +1749,83 @@ class PostgresEntityStore:
         chunk_rows = (await self._session.exec(select(Chunk).where(Chunk.id.in_(chunk_ids)))).all()
         by_id = {chunk.id: chunk for chunk in chunk_rows}
         return [(by_id[cid], score) for cid, score in ranked if cid in by_id]
+
+    async def update_entity_description(
+        self, entity_id: str, description: str | None
+    ) -> Entity | None:
+        entity = await self._session.get(Entity, entity_id)
+        if entity is None:
+            return None
+        entity.description = description
+        self._session.add(entity)
+        await self._session.commit()
+        await self._session.refresh(entity)
+        return entity
+
+    async def list_aliases(self) -> Sequence[EntityAlias]:
+        result = await self._session.exec(
+            select(EntityAlias).order_by(EntityAlias.created_at.desc())
+        )
+        return result.all()
+
+    async def create_alias(
+        self, *, alias_name: str, alias_type: str, canonical_name: str, canonical_type: str
+    ) -> EntityAlias:
+        alias = EntityAlias(
+            alias_name=alias_name,
+            alias_type=alias_type,
+            canonical_name=canonical_name,
+            canonical_type=canonical_type,
+        )
+        self._session.add(alias)
+        await self._session.commit()
+        await self._session.refresh(alias)
+        return alias
+
+    async def delete_alias(self, alias_id: str) -> None:
+        await self._session.exec(sa.delete(EntityAlias).where(EntityAlias.id == alias_id))
+        await self._session.commit()
+
+    async def alias_map(
+        self, pairs: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], tuple[str, str]]:
+        keys = {(name.strip().lower(), etype.strip().lower()) for name, etype in pairs}
+        if not keys:
+            return {}
+        names = {name for name, _etype in keys}
+        rows = (
+            await self._session.exec(
+                select(EntityAlias).where(sa.func.lower(EntityAlias.alias_name).in_(names))
+            )
+        ).all()
+        result: dict[tuple[str, str], tuple[str, str]] = {}
+        for row in rows:
+            key = (row.alias_name.strip().lower(), row.alias_type.strip().lower())
+            if key in keys:
+                result[key] = (row.canonical_name, row.canonical_type)
+        return result
+
+    async def rename_entities(
+        self, *, alias_name: str, alias_type: str, canonical_name: str, canonical_type: str
+    ) -> Sequence[Entity]:
+        stmt = select(Entity).where(
+            sa.func.lower(Entity.name) == alias_name.strip().lower(),
+            sa.func.lower(Entity.type) == alias_type.strip().lower(),
+        )
+        rows = (await self._session.exec(stmt)).all()
+        for row in rows:
+            row.name = canonical_name
+            row.type = canonical_type
+            self._session.add(row)
+        await self._session.commit()
+        for row in rows:
+            await self._session.refresh(row)
+        return rows
+
+    async def save_entities(self, entities: Sequence[Entity]) -> None:
+        for entity in entities:
+            self._session.add(entity)
+        await self._session.commit()
 
 
 class PostgresIngestionJobStore:

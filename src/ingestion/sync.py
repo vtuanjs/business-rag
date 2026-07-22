@@ -20,6 +20,7 @@ from ai_gateway import AIGateway
 from ai_gateway.embeddings import embed_text
 from ingestion.chunk import ChunkRecord, chunk_document
 from ingestion.entities import (
+    apply_admin_aliases,
     build_entity_rows,
     embed_entities,
     extract_entities,
@@ -217,6 +218,15 @@ async def sync_document_file(
         )
         entity_records, relation_records = await process_entities(
             records, document_title=title or source_uri, gateway=gateway
+        )
+        # Admin-curated naming corrections (`/admin/entity-aliases`) take
+        # priority over the algorithmic fuzzy-merge inside `process_entities`
+        # — applied here, not baked into extraction, so a correction made
+        # after this document was first ingested still takes effect on the
+        # next re-sync.
+        alias_map = await entity_store.alias_map([(r.name, r.type) for r in entity_records])
+        entity_records, relation_records = apply_admin_aliases(
+            entity_records, relation_records, alias_map
         )
         graph = build_entity_rows(
             document_id, entity_records, relation_records, document_file_id=document_file.id

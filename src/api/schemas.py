@@ -254,6 +254,55 @@ class KnowledgeGraphResponse(BaseModel):
     edges: list[GraphEdge]
 
 
+class EntityResponse(BaseModel):
+    """`PATCH /admin/entities/{id}` response — mirrors `storages.postgres.
+    models.Entity`."""
+
+    id: str
+    document_id: str
+    name: str
+    type: str
+    description: str | None
+
+
+class UpdateEntityDescriptionRequest(BaseModel):
+    """`PATCH /admin/entities/{id}` body. Immediate but not durable — a
+    re-ingestion of the entity's document re-extracts and overwrites it
+    (same caveat as editing a chunk, ADR 0019)."""
+
+    description: str | None = None
+
+
+class EntityAliasResponse(BaseModel):
+    id: str
+    alias_name: str
+    alias_type: str
+    canonical_name: str
+    canonical_type: str
+    created_at: datetime
+
+
+class EntityAliasListResponse(BaseModel):
+    items: list[EntityAliasResponse]
+
+
+class CreateEntityAliasRequest(BaseModel):
+    """`POST /admin/entity-aliases` body — records `alias_name`/`alias_type`
+    as the same real-world entity as `canonical_name`/`canonical_type`.
+    Applied immediately (every matching already-persisted `Entity` row is
+    renamed + re-embedded) and consulted by every future ingestion run."""
+
+    alias_name: str = Field(min_length=1)
+    alias_type: str = Field(min_length=1)
+    canonical_name: str = Field(min_length=1)
+    canonical_type: str = Field(min_length=1)
+
+
+class CreateEntityAliasResponse(BaseModel):
+    alias: EntityAliasResponse
+    entities_renamed: int
+
+
 class GrantDocumentAclRequest(BaseModel):
     """`POST /admin/documents/{id}/acl` body — grants one principal access
     to a document. To restrict a document that's currently open to every

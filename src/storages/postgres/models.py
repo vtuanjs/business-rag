@@ -586,6 +586,30 @@ class Entity(SQLModel, table=True):
     created_at: datetime = Field(default_factory=naive_utcnow)
 
 
+class EntityAlias(SQLModel, table=True):
+    """Admin-curated naming correction for the knowledge graph: entities named
+    `alias_name`/`alias_type` are treated as the same real-world thing as
+    `canonical_name`/`canonical_type`. Global (no `document_id`) — a corpus-
+    wide vocabulary decision, not a per-document one, mirroring the existing
+    exact-match cross-document bridge (`PostgresEntityStore._alias_entity_ids`)
+    it makes actually connect for spelling variants that bridge misses (e.g.
+    "Postgres" vs "PostgreSQL"). Applied two ways: retroactively, an admin
+    action renames every already-persisted `Entity` row matching `alias_name`/
+    `alias_type` to the canonical spelling and re-embeds it; going forward,
+    `ingestion.sync` consults this table before persisting freshly extracted
+    entities, so a future upload never reintroduces the duplicate."""
+
+    __tablename__ = "entity_aliases"
+    __table_args__ = (Index("ix_entity_aliases_alias", "alias_name", "alias_type"),)
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    alias_name: str
+    alias_type: str
+    canonical_name: str
+    canonical_type: str
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
 class ChunkEntity(SQLModel, table=True):
     """Association between a `Chunk` and an `Entity` extracted from it
     (`ingestion.entities`) — the bridge that lets graph retrieval (ADR 0017)

@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { MenuFoldOutlined, MenuUnfoldOutlined } from "@ant-design/icons";
-import { Alert, Button, Empty, Flex, Select, Spin, Typography } from "antd";
+import { Alert, Button, Divider, Empty, Flex, Input, Select, Spin, Typography, message } from "antd";
 import ForceGraph2D, { type ForceGraphMethods, type NodeObject } from "react-force-graph-2d";
-import { useKnowledgeGraph, useReadyDocuments } from "../_logic/useKnowledgeGraph";
+import {
+  mergeEntityInto,
+  updateEntityDescription,
+  useKnowledgeGraph,
+  useReadyDocuments,
+} from "../_logic/useKnowledgeGraph";
 import type { GraphEdge, GraphNode } from "../../../lib/types";
 
 // Below this zoom level, node labels are hidden (unless the node is hovered
@@ -85,13 +90,17 @@ function buildColorScale(typeCounts: Map<string, number>): Map<string, string> {
 export default function KnowledgeGraphTab() {
   const { documents, loading: documentsLoading } = useReadyDocuments();
   const [documentId, setDocumentId] = useState<string | null>(null);
-  const { graph, loading: graphLoading, error } = useKnowledgeGraph(documentId);
+  const { graph, loading: graphLoading, error, reload } = useKnowledgeGraph(documentId);
   const { ref: containerRef, size } = useElementSize<HTMLDivElement>();
   const fgRef = useRef<ForceGraphMethods | undefined>(undefined);
   const [selectedType, setSelectedType] = useState<string | null>(null);
   const [legendCollapsed, setLegendCollapsed] = useState(false);
   const [hoverNodeId, setHoverNodeId] = useState<string | null>(null);
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
+  const [descriptionDraft, setDescriptionDraft] = useState("");
+  const [mergeTargetId, setMergeTargetId] = useState<string | null>(null);
+  const [savingDescription, setSavingDescription] = useState(false);
+  const [merging, setMerging] = useState(false);
 
   const typeCounts = useMemo(() => countByType(graph?.nodes ?? []), [graph]);
   const degrees = useMemo(
@@ -146,6 +155,50 @@ export default function KnowledgeGraphTab() {
     if (node && node.x !== undefined && node.y !== undefined) {
       fgRef.current?.centerAt(node.x, node.y, 600);
       fgRef.current?.zoom(4, 600);
+    }
+  }
+
+  const focusedNode = graph?.nodes.find((n) => n.id === focusedNodeId) ?? null;
+
+  useEffect(() => {
+    setDescriptionDraft(focusedNode?.description ?? "");
+    setMergeTargetId(null);
+  }, [focusedNode]);
+
+  async function handleSaveDescription() {
+    if (!focusedNode) return;
+    setSavingDescription(true);
+    try {
+      await updateEntityDescription(focusedNode.id, descriptionDraft);
+      message.success("Description updated");
+      reload();
+    } catch (err) {
+      message.error(String((err as Error).message || err));
+    } finally {
+      setSavingDescription(false);
+    }
+  }
+
+  async function handleMerge() {
+    if (!focusedNode || !mergeTargetId) return;
+    const target = graph?.nodes.find((n) => n.id === mergeTargetId);
+    if (!target) return;
+    setMerging(true);
+    try {
+      const result = await mergeEntityInto(
+        { name: focusedNode.label, type: focusedNode.type },
+        { name: target.label, type: target.type }
+      );
+      message.success(
+        `Merged "${focusedNode.label}" into "${target.label}" (${result.entities_renamed} entit${
+          result.entities_renamed === 1 ? "y" : "ies"
+        } renamed across the corpus)`
+      );
+      reload();
+    } catch (err) {
+      message.error(String((err as Error).message || err));
+    } finally {
+      setMerging(false);
     }
   }
 
@@ -322,6 +375,67 @@ export default function KnowledgeGraphTab() {
                     label: `${n.label} (${n.type})`,
                   }))}
                 />
+              )}
+              {focusedNode && (
+                <>
+                  <Divider style={{ margin: "4px 0" }} />
+                  <Flex vertical gap={8}>
+                    <Typography.Text strong ellipsis>
+                      {focusedNode.label}
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {focusedNode.type}
+                    </Typography.Text>
+                    <Input.TextArea
+                      placeholder="Description"
+                      autoSize={{ minRows: 2, maxRows: 4 }}
+                      value={descriptionDraft}
+                      onChange={(e) => setDescriptionDraft(e.target.value)}
+                    />
+                    <Button
+                      size="small"
+                      loading={savingDescription}
+                      onClick={handleSaveDescription}
+                      disabled={descriptionDraft === (focusedNode.description ?? "")}
+                    >
+                      Save description
+                    </Button>
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      Immediate, but re-ingesting this document overwrites it again.
+                    </Typography.Text>
+                    <Divider style={{ margin: "4px 0" }} />
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      Merge into another entity (same real-world thing, different spelling):
+                    </Typography.Text>
+                    <Select
+                      style={{ width: "100%" }}
+                      placeholder="Choose the canonical entity"
+                      showSearch
+                      allowClear
+                      value={mergeTargetId ?? undefined}
+                      onChange={(value) => setMergeTargetId(value ?? null)}
+                      filterOption={(input, option) =>
+                        (option?.label as string).toLowerCase().includes(input.toLowerCase())
+                      }
+                      options={(graph?.nodes ?? [])
+                        .filter((n) => n.id !== focusedNode.id)
+                        .map((n) => ({ value: n.id, label: `${n.label} (${n.type})` }))}
+                    />
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={merging}
+                      disabled={!mergeTargetId}
+                      onClick={handleMerge}
+                    >
+                      Merge
+                    </Button>
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      Renames every matching entity across every document now, and every future
+                      ingestion converges on the canonical spelling.
+                    </Typography.Text>
+                  </Flex>
+                </>
               )}
               {legendTypes.map(([type, color]) => (
                 <Flex

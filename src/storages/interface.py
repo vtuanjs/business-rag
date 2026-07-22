@@ -28,6 +28,7 @@ from storages.postgres.models import (
     DocumentFile,
     DriftReport,
     Entity,
+    EntityAlias,
     EntityRelation,
     EvalCaseResult,
     EvalCaseRow,
@@ -787,6 +788,62 @@ class EntityStore(Protocol):
         can otherwise reach a document outside the filter, same reasoning as
         the ACL re-check. `None` embedding (or no entity match) returns `[]`
         — never raises."""
+        ...
+
+    async def update_entity_description(
+        self, entity_id: str, description: str | None
+    ) -> Entity | None:
+        """Admin-driven correction to one entity's description (`PATCH
+        /admin/entities/{id}`). Immediate, but not durable across a
+        re-ingestion of the entity's document — the next sync re-extracts and
+        overwrites it, same caveat as editing a chunk (ADR 0019). Returns the
+        updated row, or `None` if `entity_id` doesn't exist."""
+        ...
+
+    async def list_aliases(self) -> Sequence[EntityAlias]:
+        """Every admin-curated naming correction (`/admin` entity-aliases
+        list), newest first."""
+        ...
+
+    async def create_alias(
+        self, *, alias_name: str, alias_type: str, canonical_name: str, canonical_type: str
+    ) -> EntityAlias:
+        """Records a naming correction (`POST /admin/entity-aliases`). Does
+        not itself touch any already-persisted `Entity` row — pair with
+        `rename_entities` to apply it retroactively."""
+        ...
+
+    async def delete_alias(self, alias_id: str) -> None:
+        """Removes a naming correction. Does not un-rename entities already
+        merged under it — same no-destructive-undo shape as the rest of
+        `/admin`."""
+        ...
+
+    async def alias_map(
+        self, pairs: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], tuple[str, str]]:
+        """For each `(name, type)` pair (case-insensitive) that has a matching
+        alias row, the canonical `(name, type)` it resolves to; pairs with no
+        alias are simply absent from the result. Consulted by
+        `ingestion.sync` before a freshly extracted entity is persisted, so a
+        future upload converges on the admin-corrected spelling instead of
+        reintroducing the duplicate."""
+        ...
+
+    async def rename_entities(
+        self, *, alias_name: str, alias_type: str, canonical_name: str, canonical_type: str
+    ) -> Sequence[Entity]:
+        """Bulk-renames every already-persisted `Entity` row matching
+        `alias_name`/`alias_type` (case-insensitive) to the canonical
+        name/type, across every document — safe because relations/
+        `ChunkEntity` reference entities by id, never by name. Returns the
+        renamed rows (with stale embeddings — the caller re-embeds and saves
+        them via `save_entities`)."""
+        ...
+
+    async def save_entities(self, entities: Sequence[Entity]) -> None:
+        """Persists in-place edits to already-loaded `Entity` rows (e.g. a
+        recomputed embedding after `rename_entities`)."""
         ...
 
 

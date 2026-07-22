@@ -7,9 +7,12 @@ for graph retrieval (ADR 0017)."""
 
 from ingestion.chunk import ChunkRecord
 from ingestion.entities import (
+    EntityRecord,
+    RelationRecord,
     _ExtractedEntity,
     _ExtractedRelation,
     _EntityExtractionOutput,
+    apply_admin_aliases,
     build_entity_rows,
     embed_entities,
     extract_entities,
@@ -139,6 +142,40 @@ async def test_extract_entities_keeps_dissimilar_same_type_entities_apart():
         [_chunk(0, "America and Bank of America.")], document_title="Doc", gateway=gateway
     )
     assert {e.name for e in entity_records} == {"America", "Bank of America"}
+
+
+def test_apply_admin_aliases_renames_and_merges_via_admin_correction():
+    # "pg" wasn't algorithmically fuzzy-merged with "PostgreSQL" (too short a
+    # name for the similarity heuristic to trust), but an admin has recorded
+    # both as aliases of the same canonical entity.
+    pg = EntityRecord(name="pg", type="PRODUCT", chunk_ordinals={0})
+    postgresql = EntityRecord(
+        name="PostgreSQL", type="PRODUCT", description="A database", chunk_ordinals={1}
+    )
+    unrelated = EntityRecord(name="Redis", type="PRODUCT", chunk_ordinals={2})
+    relation = RelationRecord(
+        source="pg",
+        source_type="PRODUCT",
+        target="Redis",
+        target_type="PRODUCT",
+        relation="alternative to",
+    )
+
+    alias_map = {("pg", "product"): ("PostgreSQL", "PRODUCT")}
+    merged, relations = apply_admin_aliases([pg, postgresql, unrelated], [relation], alias_map)
+
+    assert {r.name for r in merged} == {"PostgreSQL", "Redis"}
+    canonical = next(r for r in merged if r.name == "PostgreSQL")
+    assert canonical.chunk_ordinals == {0, 1}
+    assert canonical.description == "A database"
+    assert relations[0].source == "PostgreSQL"
+
+
+def test_apply_admin_aliases_is_a_noop_with_no_matching_alias():
+    record = EntityRecord(name="Ada Lovelace", type="PERSON", chunk_ordinals={0})
+    merged, relations = apply_admin_aliases([record], [], {})
+    assert merged == [record]
+    assert relations == []
 
 
 async def test_link_chunk_entities_maps_ordinals_to_chunk_ids():
