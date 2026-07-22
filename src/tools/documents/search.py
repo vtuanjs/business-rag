@@ -57,6 +57,19 @@ document_ids_var: ContextVar[list[str] | None] = ContextVar(
     "search_documents_document_ids", default=None
 )
 
+# Recent conversation turns, rendered as plain text — same contextvar-over-
+# explicit-threading shape as `principal_ids_var`/`document_ids_var`, set
+# alongside them by `RagFlow.chat_reply`. Threaded into query expansion/HyDE
+# (`_expand_query`) so an ambiguous tool-call query (the calling model's own
+# rewrite, imperfect on a multi-hop follow-up) can still be disambiguated
+# against what was actually said, rather than expanded/HyDE'd as-is. `None`
+# (the default, e.g. `just ingest`'s CLI path or a direct module call) means
+# no history available — `_expand_query` degrades to query-only, its
+# pre-existing behavior.
+history_context_var: ContextVar[str | None] = ContextVar(
+    "search_documents_history_context", default=None
+)
+
 _NAME = "search_documents"
 _DESCRIPTION = (
     "Search the ingested business knowledge base (documents, reports, policies) for "
@@ -168,7 +181,9 @@ async def _expand_query(query: str, settings: RagSettings) -> list[str]:
                 max_tokens=settings.task_max_tokens.get(TaskType.QUERY_EXPANSION),
             )
         )
-        output = await module.run(QueryExpansionInput(query=query))
+        output = await module.run(
+            QueryExpansionInput(query=query, history=history_context_var.get() or "")
+        )
     except Exception:  # noqa: BLE001 — best-effort, fall back to the original query alone
         return []
     original = query.strip()

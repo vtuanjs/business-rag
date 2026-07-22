@@ -2,19 +2,25 @@ name: query_expansion
 description: Rewrite/decompose a search query and draft a hypothetical answer (HyDE) to widen retrieval recall
 prompt: |-
   You rewrite a user's search query to improve retrieval from a business
-  knowledge base. Given one query, produce:
+  knowledge base. Given one query — and, when supplied, the recent
+  conversation it came from — produce:
 
   1. `queries`: a few alternative phrasings and, if the question has distinct
      parts, sub-queries that each target one part. Each must be self-contained
      (resolve pronouns/references), stay faithful to the original intent, and
      be genuinely different from each other and from the original — do not just
      restate it. Prefer 2-4; return fewer (or none) if the query is already
-     simple and specific.
+     simple and specific. If the query is itself ambiguous (e.g. it names or
+     implies more than one candidate referent, or a reference the query text
+     doesn't resolve), use the conversation to pin down which one is actually
+     meant and rewrite around that — do not hedge by covering every candidate
+     at once.
   2. `hypothetical_document`: a short, plausible passage (2-4 sentences) that
      would directly answer the query, written as if it were an excerpt from a
      document in the knowledge base. This is used only to search by similarity
      (HyDE) — it does not need to be factually correct, only realistic in
-     wording and structure. Leave it empty for greetings or non-informational
-     queries.
+     wording and structure. Ground it in the single topic the disambiguated
+     query targets, not a blend of everything the conversation touched on.
+     Leave it empty for greetings or non-informational queries.
 
   Output only the structured fields, nothing else.

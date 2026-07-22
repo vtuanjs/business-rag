@@ -906,6 +906,52 @@ class TestQueryExpansion:
         extras = await search_module._expand_query("q", RagSettings(_env_file=None))
         assert extras == []
 
+    async def test_threads_history_context_var_into_module_input(self, monkeypatch):
+        """`history_context_var` (set by `RagFlow.chat_reply` before the tool
+        loop, see its docstring) must reach `QueryExpansionInput.history` so
+        an ambiguous follow-up can still be disambiguated inside expansion,
+        not just via the calling model's own rewrite."""
+        from settings import RagSettings
+        from modules.query_expansion import QueryExpansionInput, QueryExpansionOutput
+        from tools.documents import search as search_module
+
+        captured: list[QueryExpansionInput] = []
+
+        class _Fake:
+            def __init__(self, *a, **k):
+                pass
+
+            async def run(self, data):
+                captured.append(data)
+                return QueryExpansionOutput()
+
+        monkeypatch.setattr(search_module, "QueryExpansionModule", _Fake)
+        token = search_module.history_context_var.set("Human: backup logs?\nAssistant: 6 months.")
+        try:
+            await search_module._expand_query("q", RagSettings(_env_file=None))
+        finally:
+            search_module.history_context_var.reset(token)
+        assert captured[0].history == "Human: backup logs?\nAssistant: 6 months."
+
+    async def test_no_history_context_defaults_to_empty(self, monkeypatch):
+        from settings import RagSettings
+        from modules.query_expansion import QueryExpansionInput, QueryExpansionOutput
+        from tools.documents import search as search_module
+
+        captured: list[QueryExpansionInput] = []
+
+        class _Fake:
+            def __init__(self, *a, **k):
+                pass
+
+            async def run(self, data):
+                captured.append(data)
+                return QueryExpansionOutput()
+
+        monkeypatch.setattr(search_module, "QueryExpansionModule", _Fake)
+        await search_module._expand_query("q", RagSettings(_env_file=None))
+        assert captured[0].history == ""
+
     async def test_search_dense_searches_each_extra_query(self, monkeypatch):
         from tools.documents import search as search_module
 

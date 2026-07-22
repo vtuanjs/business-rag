@@ -43,6 +43,7 @@ from tools import calendar as calendar_domain
 from tools import math as math_domain
 from tools.documents import DOMAIN_TOOL as search_documents_tool
 from tools.documents import document_ids_var as search_document_ids_var
+from tools.documents import history_context_var as search_history_context_var
 from tools.documents import principal_ids_var as search_principal_ids_var
 from tools.exemplars import ToolDomainExemplarSpec, all_domain_exemplars
 
@@ -127,5 +128,6 @@ __all__ = [
     "TOOL_REGISTRY",
     "resolve_tools",
     "search_document_ids_var",
+    "search_history_context_var",
     "search_principal_ids_var",
 ]

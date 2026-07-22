@@ -37,7 +37,13 @@ from ai_gateway.guardrails import GUARDRAIL_REGISTRY, GuardrailName, resolve_gua
 from pkg.utils import message_content_text, short_hash
 from settings import get_settings
 from tool_names import DomainToolName
-from tools import TOOL_REGISTRY, resolve_tools, search_document_ids_var, search_principal_ids_var
+from tools import (
+    TOOL_REGISTRY,
+    resolve_tools,
+    search_document_ids_var,
+    search_history_context_var,
+    search_principal_ids_var,
+)
 from tools.router import ToolRouter, ToolSelection, VerifyRouteResult
 from storages.postgres.models import SpanKind
 
@@ -97,6 +103,14 @@ _TOOL_LOOP_DETECTED_SCORE = "tool_loop_detected"
 # per-round re-route call — keeps a chatty tool (e.g. a large query_data
 # result) from ballooning the router's prompt every round.
 _TOOL_PROGRESS_RESULT_CHARS = 300
+
+# How much conversation to hand `search_history_context_var` (query
+# expansion/HyDE's disambiguation context, see its docstring): the last few
+# turns before the current one, each capped in length — enough to name a
+# referent from a couple of turns back without ballooning the (cheap,
+# LIGHT-tier) query-expansion prompt.
+_QUERY_EXPANSION_HISTORY_TURNS = 4
+_QUERY_EXPANSION_HISTORY_TURN_CHARS = 240
 
 
 def _tool_call_signature(call: dict) -> tuple[str, str]:
@@ -188,6 +202,12 @@ class RagFlow:
         # A stable function of the append-only log, so the fold cursor
         # (condensed_message_count) below still aligns with it turn to turn.
         history = dedupe_replayed_turns(list(self.state.messages))
+        # See `search_history_context_var`'s docstring: gives query
+        # expansion/HyDE a chance to disambiguate a follow-up whose upstream
+        # tool-call rewrite is still ambiguous. Set from the raw history
+        # (not the post-fold `recent` computed below) so it doesn't depend on
+        # where this turn happens to land relative to a memory fold.
+        search_history_context_var.set(self._recent_turns_context(history))
         emit_status(StatusStage.ORCHESTRATING)
         blocked = await self._apply_input_guardrails(history)
         if blocked is not None:
@@ -650,6 +670,23 @@ class RagFlow:
         if not lines:
             return None
         return "Tool results so far this turn:\n" + "\n".join(lines)
+
+    @classmethod
+    def _recent_turns_context(cls, history: list[BaseMessage]) -> str | None:
+        """The last few turns before the current one, rendered as plain text
+        for `search_history_context_var` — query expansion/HyDE's
+        disambiguation context (see its docstring). Excludes the newest
+        human turn (already passed as `query` itself); `None` if there's no
+        prior turn to show."""
+        prior = history[:-1] if history and isinstance(history[-1], HumanMessage) else history
+        turns = [message for message in prior if isinstance(message, (HumanMessage, AIMessage))]
+        lines = [
+            f"{'Human' if isinstance(message, HumanMessage) else 'Assistant'}: "
+            f"{cls._content_text(message.content)[:_QUERY_EXPANSION_HISTORY_TURN_CHARS]}"
+            for message in turns[-_QUERY_EXPANSION_HISTORY_TURNS:]
+            if cls._content_text(message.content)
+        ]
+        return "\n".join(lines) if lines else None
 
     @staticmethod
     def _content_text(content: object) -> str:
