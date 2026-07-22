@@ -153,11 +153,12 @@ async def _register_files(
     stale as soon as the first of several replacement files lands."""
     registered: list[tuple[DocumentFile, IngestionJob]] = []
     for source_uri in source_uris:
+        filename = Path(object_key_from_path(source_uri)).name
         document_file = await ensure_document_file(
             document_id=document.id,
             source_uri=source_uri,
-            title=document.title,
-            filename=Path(object_key_from_path(source_uri)).name,
+            title=filename,
+            filename=filename,
             valid_from=valid_from,
             document_file_store=document_file_store,
         )
