@@ -5,6 +5,7 @@ imported concretely, so a caller (or a test) can swap the backend without
 touching call sites. `storages.postgres` is the only implementation today.
 """
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Protocol, Sequence
@@ -860,7 +861,13 @@ class EntityStore(Protocol):
         a slower/different-semantics scan)."""
         ...
 
-    async def merge_duplicate_entities(self, name: str, type: str) -> int:
+    async def merge_duplicate_entities(
+        self,
+        name: str,
+        type: str,
+        *,
+        combine_description: Callable[[str, str], Awaitable[str]] | None = None,
+    ) -> int:
         """After `rename_entities`, two `Entity` rows in the *same* document
         can end up sharing `(name, type)` — the just-renamed row and one that
         was already canonical there. Unlike ingestion (which dedupes before
@@ -872,7 +879,16 @@ class EntityStore(Protocol):
         double-linked), and deletes the rest. Without this, a merge just
         renames rather than actually hiding the duplicate node from
         `GET /documents/{id}/knowledge-graph`. Returns how many rows were
-        removed."""
+        removed.
+
+        If the surviving row has no description, a duplicate's description
+        (if any) is simply adopted. If both have a *different* description,
+        `combine_description` (when given — the caller's
+        `modules.entity_merge.EntityMergeModule` call, since this package
+        must not import `ai_gateway`/`modules` itself) is awaited to produce
+        one combined description; a failure, or no callback given, falls
+        back to keeping the surviving row's own description rather than
+        silently discarding the duplicate's."""
         ...
 
 

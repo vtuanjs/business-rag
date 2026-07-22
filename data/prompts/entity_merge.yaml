@@ -1,0 +1,10 @@
+name: entity_merge
+description: Combines two knowledge-graph entities' descriptions during an admin merge
+prompt: |-
+  You are given the name of one entity in a knowledge graph and two
+  descriptions of it, written independently (from different documents or
+  different mentions of the same real-world thing). Write ONE combined
+  description that keeps every distinct fact from both, removes redundancy,
+  and reads as a single coherent description. Do not invent facts that
+  appear in neither description. Keep it to 1-3 sentences. Output only the
+  combined description text, nothing else.

@@ -47,3 +47,10 @@ class TaskType(str, Enum):
     # shown to the user or fed to the reranker), widening recall for colloquial
     # or keyword queries against academic/terse source text. LIGHT tier.
     DOC_EXPANSION = "doc_expansion"
+    # Admin-time: one cheap LLM call that combines two entities' descriptions
+    # into one when an admin merge (`POST /admin/entity-aliases`) collapses
+    # two rows sharing a document (modules.entity_merge, storages.postgres.
+    # PostgresEntityStore.merge_duplicate_entities) — keeps both descriptions'
+    # facts instead of the duplicate's silently being discarded. A short
+    # rewrite of two already-short texts — LIGHT tier.
+    ENTITY_MERGE = "entity_merge"

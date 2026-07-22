@@ -117,6 +117,7 @@ from finetune.jobs import create_finetune_job
 from finetune.tasks import FineTuneJobInput, run_finetune_job_task
 from auth import get_current_admin
 from ingestion.entities import embed_entities
+from modules.entity_merge import EntityMergeInput, EntityMergeModule, default_entity_merge_config
 from observability.alerts import send_alert
 from pkg.utils import naive_utcnow, uuid7
 from settings import get_settings
@@ -1015,7 +1016,12 @@ async def create_entity_alias(
     two rows in the *same* document (the just-renamed one and one that was
     already canonical there), `merge_duplicate_entities` consolidates them
     into one row — otherwise the merge would only rename, not actually hide
-    the now-duplicate node from that document's knowledge-graph view. Every
+    the now-duplicate node from that document's knowledge-graph view. When
+    both rows have a (different) description, `modules.entity_merge.
+    EntityMergeModule` (`TaskType.ENTITY_MERGE`, LIGHT) combines them into
+    one rather than the survivor's description silently winning and the
+    duplicate's being discarded; a failed call just keeps the survivor's own
+    description (best-effort, same shape as `ingestion.enrich`). Every
     future ingestion run also consults this table (`ingestion.sync`), so
     re-syncing a document never reintroduces the duplicate."""
     alias = await entity_store.create_alias(
@@ -1033,8 +1039,21 @@ async def create_entity_alias(
     if renamed:
         await embed_entities(list(renamed), settings=get_settings())
         await entity_store.save_entities(renamed)
+
+    merge_module = EntityMergeModule(default_entity_merge_config())
+
+    async def _combine_description(description_a: str, description_b: str) -> str:
+        result = await merge_module.run(
+            EntityMergeInput(
+                name=body.canonical_name,
+                description_a=description_a,
+                description_b=description_b,
+            )
+        )
+        return result.description
+
     entities_merged = await entity_store.merge_duplicate_entities(
-        body.canonical_name, body.canonical_type
+        body.canonical_name, body.canonical_type, combine_description=_combine_description
     )
     return CreateEntityAliasResponse(
         alias=_entity_alias_response(alias),

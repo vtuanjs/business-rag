@@ -9,6 +9,7 @@ bridge connects them from the next query on."""
 import pytest
 from sqlmodel import select
 
+from modules.entity_merge import EntityMergeOutput
 from storages.postgres.models import Chunk, ChunkEntity, Document, Entity, EntityRelation
 
 
@@ -171,6 +172,91 @@ async def test_merging_within_the_same_document_hides_the_duplicate_node(
         # dropped rather than doubling up on the survivor.
         assert len(links) == 1
         assert links[0].entity_id == "e-old"
+
+
+async def test_merging_within_the_same_document_combines_both_descriptions(
+    client, admin_headers, db_session_factory, monkeypatch
+):
+    """The bug report this guards: a duplicate's description used to be
+    silently discarded whenever the survivor already had one — it must be
+    combined instead, not dropped."""
+    monkeypatch.setattr("ingestion.entities.embed_text", _fake_embed_text)
+
+    async def _fake_run(self, data):
+        return EntityMergeOutput(
+            description=f"combined: {data.description_a} | {data.description_b}"
+        )
+
+    monkeypatch.setattr("api.admin.EntityMergeModule.run", _fake_run)
+
+    doc_a = await _seed_document(db_session_factory, doc_id="doc-a")
+    await _seed_entity(db_session_factory, entity_id="e-old", document_id=doc_a, name="PostgreSQL")
+    await _seed_entity(db_session_factory, entity_id="e-new", document_id=doc_a, name="Postgres")
+    async with db_session_factory() as session:
+        old = await session.get(Entity, "e-old")
+        old.description = "A relational database."
+        new = await session.get(Entity, "e-new")
+        new.description = "Also supports JSON documents."
+        session.add_all([old, new])
+        await session.commit()
+
+    response = await client.post(
+        "/admin/entity-aliases",
+        json={
+            "alias_name": "Postgres",
+            "alias_type": "PRODUCT",
+            "canonical_name": "PostgreSQL",
+            "canonical_type": "PRODUCT",
+        },
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["entities_merged"] == 1
+
+    async with db_session_factory() as session:
+        survivor = await session.get(Entity, "e-old")
+    assert survivor.description == (
+        "combined: A relational database. | Also supports JSON documents."
+    )
+
+
+async def test_merging_keeps_survivor_description_if_combine_call_fails(
+    client, admin_headers, db_session_factory, monkeypatch
+):
+    monkeypatch.setattr("ingestion.entities.embed_text", _fake_embed_text)
+
+    async def _failing_run(self, data):
+        raise RuntimeError("all providers failed")
+
+    monkeypatch.setattr("api.admin.EntityMergeModule.run", _failing_run)
+
+    doc_a = await _seed_document(db_session_factory, doc_id="doc-a")
+    await _seed_entity(db_session_factory, entity_id="e-old", document_id=doc_a, name="PostgreSQL")
+    await _seed_entity(db_session_factory, entity_id="e-new", document_id=doc_a, name="Postgres")
+    async with db_session_factory() as session:
+        old = await session.get(Entity, "e-old")
+        old.description = "A relational database."
+        new = await session.get(Entity, "e-new")
+        new.description = "Also supports JSON documents."
+        session.add_all([old, new])
+        await session.commit()
+
+    response = await client.post(
+        "/admin/entity-aliases",
+        json={
+            "alias_name": "Postgres",
+            "alias_type": "PRODUCT",
+            "canonical_name": "PostgreSQL",
+            "canonical_type": "PRODUCT",
+        },
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 201
+    async with db_session_factory() as session:
+        survivor = await session.get(Entity, "e-old")
+    assert survivor.description == "A relational database."  # best-effort: kept, not blanked
 
 
 async def test_admin_can_list_and_delete_entity_alias(client, admin_headers, db_session_factory):

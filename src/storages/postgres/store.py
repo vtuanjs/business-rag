@@ -9,6 +9,7 @@ session to inject.
 
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
 from typing import Any, Sequence
 
@@ -1857,7 +1858,13 @@ class PostgresEntityStore:
         result = await self._session.exec(stmt)
         return result.all()
 
-    async def merge_duplicate_entities(self, name: str, type: str) -> int:
+    async def merge_duplicate_entities(
+        self,
+        name: str,
+        type: str,
+        *,
+        combine_description: Callable[[str, str], Awaitable[str]] | None = None,
+    ) -> int:
         stmt = select(Entity).where(
             sa.func.lower(Entity.name) == name.strip().lower(),
             sa.func.lower(Entity.type) == type.strip().lower(),
@@ -1879,6 +1886,17 @@ class PostgresEntityStore:
                 for dup in duplicates:
                     if dup.description is not None:
                         canonical.description = dup.description
+                        self._session.add(canonical)
+                        break
+            elif combine_description is not None:
+                for dup in duplicates:
+                    if dup.description and dup.description != canonical.description:
+                        try:
+                            canonical.description = await combine_description(
+                                canonical.description, dup.description
+                            )
+                        except Exception:  # noqa: BLE001 — best-effort, keep the survivor's own description
+                            pass
                         self._session.add(canonical)
                         break
 

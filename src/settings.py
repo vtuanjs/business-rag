@@ -80,6 +80,9 @@ class RagSettings(BaseSettings):
             # LIGHT keeps the added per-search latency/cost small.
             TaskType.QUERY_EXPANSION: ModelTier.LIGHT,
             TaskType.DOC_EXPANSION: ModelTier.LIGHT,
+            # Rewriting two already-short descriptions into one — LIGHT is
+            # plenty, same reasoning as CONTEXTUALIZE/DOC_EXPANSION.
+            TaskType.ENTITY_MERGE: ModelTier.LIGHT,
         }
     )
 
@@ -103,6 +106,8 @@ class RagSettings(BaseSettings):
             TaskType.QUERY_EXPANSION: 400,
             # Up to ~5 short questions + a handful of synonym terms.
             TaskType.DOC_EXPANSION: 400,
+            # A combined 1-3 sentence description.
+            TaskType.ENTITY_MERGE: 300,
         }
     )
 

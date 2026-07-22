@@ -11,14 +11,16 @@ import {
 } from "../_logic/useKnowledgeGraph";
 import type { EntityResponse, GraphEdge, GraphNode } from "../../../lib/types";
 
-// How long to wait after the last keystroke in the merge-target search box
+// How long to wait after the last keystroke in the merge-source search box
 // before hitting `GET /admin/entities/search` — avoids firing a request per
 // keystroke while still feeling responsive.
 const MERGE_SEARCH_DEBOUNCE_MS = 300;
 
-// A merge-target candidate, whichever source it came from — a node already
+// A merge-source candidate, whichever source it came from — a node already
 // in the loaded document's graph (can be panned/highlighted on the canvas)
-// or a corpus-wide search result (may live in a different document).
+// or a corpus-wide search result (may live in a different document). Picking
+// one renames *it* onto the currently focused entity (the canonical spelling
+// stays the node the admin has open).
 interface MergeCandidate {
   id: string;
   label: string;
@@ -66,10 +68,10 @@ const MAX_COLORED_TYPES = TYPE_COLORS.length;
 
 const TEXT_PRIMARY = "#ffffff";
 const LINK_COLOR = "rgba(195, 194, 183, 0.35)";
-// Ring/label color for the currently chosen merge destination — distinct
-// from the plain white hover/focus ring so "this is what I'm about to merge
-// into" reads as a different kind of highlight, not just "selected".
-const MERGE_TARGET_COLOR = "#ffc53d";
+// Ring/label color for the currently chosen merge source — distinct from
+// the plain white hover/focus ring so "this is what's about to be merged
+// away" reads as a different kind of highlight, not just "selected".
+const MERGE_SOURCE_COLOR = "#ffc53d";
 
 function useElementSize<T extends HTMLElement>() {
   const ref = useRef<T | null>(null);
@@ -119,7 +121,7 @@ export default function KnowledgeGraphTab() {
   const [hoverNodeId, setHoverNodeId] = useState<string | null>(null);
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const [descriptionDraft, setDescriptionDraft] = useState("");
-  const [mergeTargetId, setMergeTargetId] = useState<string | null>(null);
+  const [mergeSourceId, setMergeSourceId] = useState<string | null>(null);
   const [savingDescription, setSavingDescription] = useState(false);
   const [merging, setMerging] = useState(false);
   const [mergeSearchTerm, setMergeSearchTerm] = useState("");
@@ -191,12 +193,18 @@ export default function KnowledgeGraphTab() {
   // Local graph nodes come first (so they win the id-dedupe against a
   // remote search result for the same entity) and can be panned/highlighted
   // on the canvas; remote results extend the picker to entities outside the
-  // document currently open.
+  // document currently open. `filterOption={false}` on the Select hands us
+  // all filtering responsibility, so the local nodes must be narrowed by
+  // the search term too — otherwise every document's full node list (which
+  // can run into the hundreds) shows unfiltered on every keystroke and the
+  // remote matches just get buried after it, reading as "search is broken".
   const mergeCandidates = useMemo<MergeCandidate[]>(() => {
+    const term = mergeSearchTerm.trim().toLowerCase();
     const seen = new Set<string>();
     const candidates: MergeCandidate[] = [];
     for (const n of graph?.nodes ?? []) {
       if (n.id === focusedNodeId || seen.has(n.id)) continue;
+      if (term && !n.label.toLowerCase().includes(term)) continue;
       seen.add(n.id);
       candidates.push({
         id: n.id,
@@ -218,13 +226,13 @@ export default function KnowledgeGraphTab() {
       });
     }
     return candidates;
-  }, [graph, remoteMergeResults, focusedNodeId, documentId]);
+  }, [graph, remoteMergeResults, focusedNodeId, documentId, mergeSearchTerm]);
 
-  const mergeTargetNode = mergeCandidates.find((c) => c.id === mergeTargetId) ?? null;
+  const mergeSourceNode = mergeCandidates.find((c) => c.id === mergeSourceId) ?? null;
 
   useEffect(() => {
     setDescriptionDraft(focusedNode?.description ?? "");
-    setMergeTargetId(null);
+    setMergeSourceId(null);
     setMergeSearchTerm("");
     setRemoteMergeResults([]);
   }, [focusedNode]);
@@ -257,8 +265,8 @@ export default function KnowledgeGraphTab() {
     };
   }, [mergeSearchTerm]);
 
-  function handleMergeTargetChange(nodeId: string | null) {
-    setMergeTargetId(nodeId);
+  function handleMergeSourceChange(nodeId: string | null) {
+    setMergeSourceId(nodeId);
     if (nodeId) centerOnNode(nodeId);
   }
 
@@ -277,16 +285,16 @@ export default function KnowledgeGraphTab() {
   }
 
   async function handleMerge() {
-    if (!focusedNode || !mergeTargetNode) return;
-    const target = mergeTargetNode;
+    if (!focusedNode || !mergeSourceNode) return;
+    const source = mergeSourceNode;
     setMerging(true);
     try {
       const result = await mergeEntityInto(
-        { name: focusedNode.label, type: focusedNode.type },
-        { name: target.label, type: target.type }
+        { name: source.label, type: source.type },
+        { name: focusedNode.label, type: focusedNode.type }
       );
       message.success(
-        `Merged "${focusedNode.label}" into "${target.label}" (${result.entities_renamed} renamed ` +
+        `Merged "${source.label}" into "${focusedNode.label}" (${result.entities_renamed} renamed ` +
           `across the corpus, ${result.entities_merged} duplicate node(s) removed)`
       );
       setFocusedNodeId(null);
@@ -358,12 +366,12 @@ export default function KnowledgeGraphTab() {
                 const n = node as unknown as GraphNode & NodeObject;
                 const typeMatch = selectedType === null || n.type === selectedType;
                 const isNeighbor = neighborIds === null || neighborIds.has(n.id);
-                const isMergeTarget = n.id === mergeTargetId;
-                const isActive = n.id === hoverNodeId || n.id === focusedNodeId || isMergeTarget;
+                const isMergeSource = n.id === mergeSourceId;
+                const isActive = n.id === hoverNodeId || n.id === focusedNodeId || isMergeSource;
                 // The merge target is never dimmed — it needs to stay legible
                 // even when it isn't a neighbor of the focused (source) node,
                 // so the user can compare source vs. destination at a glance.
-                const dimmed = (!typeMatch || !isNeighbor) && !isMergeTarget;
+                const dimmed = (!typeMatch || !isNeighbor) && !isMergeSource;
 
                 const degree = degrees.get(n.id) ?? 0;
                 const radius =
@@ -374,9 +382,9 @@ export default function KnowledgeGraphTab() {
                 ctx.arc(n.x ?? 0, n.y ?? 0, radius, 0, 2 * Math.PI);
                 ctx.fillStyle = colorScale.get(n.type) ?? OTHER_COLOR;
                 ctx.fill();
-                if (isMergeTarget) {
+                if (isMergeSource) {
                   ctx.lineWidth = 2.5 / globalScale;
-                  ctx.strokeStyle = MERGE_TARGET_COLOR;
+                  ctx.strokeStyle = MERGE_SOURCE_COLOR;
                   ctx.stroke();
                 } else if (isActive) {
                   ctx.lineWidth = 1.5 / globalScale;
@@ -397,7 +405,7 @@ export default function KnowledgeGraphTab() {
                 ctx.font = `${isActive ? "600 " : ""}${fontSize}px sans-serif`;
                 ctx.textAlign = "center";
                 ctx.textBaseline = "top";
-                ctx.fillStyle = isMergeTarget ? MERGE_TARGET_COLOR : TEXT_PRIMARY;
+                ctx.fillStyle = isMergeSource ? MERGE_SOURCE_COLOR : TEXT_PRIMARY;
                 ctx.fillText(n.label, n.x ?? 0, (n.y ?? 0) + radius + 2);
                 ctx.globalAlpha = 1;
               }}
@@ -509,15 +517,15 @@ export default function KnowledgeGraphTab() {
                     </Typography.Text>
                     <Divider style={{ margin: "4px 0" }} />
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      Merge into another entity (same real-world thing, different spelling):
+                      Merge from another entity (same real-world thing, different spelling):
                     </Typography.Text>
                     <Select
                       style={{ width: "100%" }}
                       placeholder="Search entities (this document + the rest of the corpus)"
                       showSearch
                       allowClear
-                      value={mergeTargetId ?? undefined}
-                      onChange={(value) => handleMergeTargetChange(value ?? null)}
+                      value={mergeSourceId ?? undefined}
+                      onChange={(value) => handleMergeSourceChange(value ?? null)}
                       onSearch={setMergeSearchTerm}
                       filterOption={false}
                       notFoundContent={searchingRemote ? <Spin size="small" /> : "No matches"}
@@ -529,25 +537,25 @@ export default function KnowledgeGraphTab() {
                             : `${c.label} (${c.type})`,
                       }))}
                     />
-                    {mergeTargetNode && (
+                    {mergeSourceNode && (
                       <Flex
                         vertical
                         gap={2}
                         style={{
                           padding: 8,
                           borderRadius: 6,
-                          border: `1px solid ${MERGE_TARGET_COLOR}`,
+                          border: `1px solid ${MERGE_SOURCE_COLOR}`,
                           background: "rgba(255, 197, 61, 0.08)",
                         }}
                       >
                         <Typography.Text style={{ fontSize: 12 }} ellipsis>
-                          <span style={{ color: MERGE_TARGET_COLOR }}>●</span> {mergeTargetNode.label}
+                          <span style={{ color: MERGE_SOURCE_COLOR }}>●</span> {mergeSourceNode.label}
                         </Typography.Text>
                         <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                          {mergeTargetNode.type}
-                          {mergeTargetNode.description ? ` — ${mergeTargetNode.description}` : ""}
-                          {mergeTargetNode.documentId !== null &&
-                          mergeTargetNode.documentId !== documentId
+                          {mergeSourceNode.type}
+                          {mergeSourceNode.description ? ` — ${mergeSourceNode.description}` : ""}
+                          {mergeSourceNode.documentId !== null &&
+                          mergeSourceNode.documentId !== documentId
                             ? " (from another document)"
                             : ""}
                         </Typography.Text>
@@ -557,7 +565,7 @@ export default function KnowledgeGraphTab() {
                       size="small"
                       type="primary"
                       loading={merging}
-                      disabled={!mergeTargetId}
+                      disabled={!mergeSourceId}
                       onClick={handleMerge}
                     >
                       Merge
