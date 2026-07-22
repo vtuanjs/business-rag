@@ -47,3 +47,10 @@ class TaskType(str, Enum):
     # shown to the user or fed to the reranker), widening recall for colloquial
     # or keyword queries against academic/terse source text. LIGHT tier.
     DOC_EXPANSION = "doc_expansion"
+    # Not a user-facing capability of its own: the tool loop's verify-before-
+    # final-answer gate (modules.verify / agents.flows.rag_flow.RagFlow.
+    # chat_reply) — judges whether a round's tool-call-free reply actually
+    # satisfies the request, or whether the loop stopped one round early
+    # (e.g. a query needing two domains' tools where only the first ran). A
+    # short yes/no-with-reasoning judgment — LIGHT tier by default.
+    VERIFY_ANSWER = "verify_answer"

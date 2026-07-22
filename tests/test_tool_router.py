@@ -9,7 +9,7 @@ or network."""
 from contextlib import asynccontextmanager
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from ai_gateway import GatewayError
 from agents.context import RagContext
@@ -22,6 +22,7 @@ from modules.router import (
     ToolDomainChoice,
     default_router_config,
 )
+from modules.verify import VerifyAnswerOutput
 from retrieval.fuse import FusedResult
 from retrieval.rerank import RerankOutcome
 from settings import RagSettings
@@ -38,6 +39,13 @@ from tools.router import (
 _DATA = ToolDomain.DATA.value
 
 
+class _StreamChunk:
+    def __init__(self, text=None, tool_calls=None, truncated=False):
+        self.text = text
+        self.tool_calls = tool_calls
+        self.truncated = truncated
+
+
 class ScriptedGateway:
     """Returns scripted replies in order; records each call's kwargs."""
 
@@ -51,6 +59,17 @@ class ScriptedGateway:
         if isinstance(reply, Exception):
             raise reply
         return reply
+
+    async def stream(self, messages, **kwargs):
+        # Round > 0 of the tool loop streams (`RagFlow._stream_round`) —
+        # only exercised by the multi-round tests below.
+        self.calls.append({"messages": list(messages), **kwargs})
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        if reply.content:
+            yield _StreamChunk(text=reply.content)
+        yield _StreamChunk(tool_calls=getattr(reply, "tool_calls", None) or [])
 
 
 async def _embed(_text: str):
@@ -75,6 +94,18 @@ def _boom_domain_catalog_provider():
         class _Store:
             async def enabled_domain_ids(self, allowed_domain_ids):
                 raise RuntimeError("db down")
+
+        yield _Store()
+
+    return cm
+
+
+def _domain_aware_tool_catalog_provider(names_by_domain: dict[str, list[str]]):
+    @asynccontextmanager
+    async def cm():
+        class _Store:
+            async def retrieve(self, *, domain_id, embedding, limit):
+                return list(names_by_domain.get(domain_id, []))[:limit]
 
         yield _Store()
 
@@ -377,16 +408,21 @@ class TestFlowIntegration:
             [
                 RouterOutput(reasoning="r", domain_id=_DATA),
                 AIMessage(content="done"),
+                # Round 0's routing matched a domain, so the no-tool-calls
+                # reply above goes through verify before being accepted.
+                VerifyAnswerOutput(reasoning="fine", complete=True),
             ]
         )
         state = RagState(messages=[HumanMessage(content="how many orders were placed?")])
         # No raw_tool_names override — always full-catalog routing.
         await RagFlow(state, RagContext(), gateway=gw).chat_reply()
 
-        # calls[0] = router confirmation (no tools bound); calls[1] = tool-loop round 0.
+        # calls[0] = router confirmation (no tools bound); calls[1] = tool-loop round 0;
+        # calls[2] = verify (no tools bound).
         assert "tools" not in gw.calls[0]
         bound = [t.name for t in gw.calls[1]["tools"]]
         assert bound == ["query_data", DomainToolName.SEARCH_DOCUMENTS.value]
+        assert "tools" not in gw.calls[2]
         # No "not supported" notice injected on the happy path.
         assert not any(
             isinstance(m, SystemMessage) and m.content == CATEGORY_NOT_SUPPORTED_NOTICE
@@ -433,6 +469,129 @@ class TestFlowIntegration:
             isinstance(m, SystemMessage) and m.content == CATEGORY_NOT_SUPPORTED_NOTICE
             for m in gw.calls[0]["messages"]
         )
+
+    async def test_multi_round_agent_loop_routes_different_domains_then_verifies(
+        self, known_settings, monkeypatch
+    ):
+        # A query needing two different domains' tools in sequence: round 0
+        # routes to MATH and calls calculate; round 1 re-routes (seeing
+        # round 0's result) to CALENDAR and calls current_datetime; round 2
+        # finds nothing left to route, and the final answer passes verify
+        # before chat_reply returns it. This is the fix for "only one
+        # domain's tools ever get bound for the whole turn."
+        monkeypatch.setattr("tools.router.embed_text", _embed)
+        monkeypatch.setattr(
+            "tools.router.get_tool_domain_catalog_store",
+            _domain_catalog_provider([ToolDomain.MATH.value, ToolDomain.CALENDAR.value]),
+        )
+        monkeypatch.setattr(
+            "tools.router.get_tool_catalog_store",
+            _domain_aware_tool_catalog_provider(
+                {
+                    ToolDomain.MATH.value: ["calculate"],
+                    ToolDomain.CALENDAR.value: ["current_datetime"],
+                }
+            ),
+        )
+        gw = ScriptedGateway(
+            [
+                RouterOutput(reasoning="needs math", domain_id=ToolDomain.MATH.value),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "calculate", "args": {"expression": "12 * 7"}, "id": "c1"}
+                    ],
+                ),
+                RouterOutput(reasoning="needs today's date", domain_id=ToolDomain.CALENDAR.value),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "current_datetime", "args": {}, "id": "c2"}],
+                ),
+                RouterOutput(reasoning="nothing left to look up", domain_id=None),
+                AIMessage(content="12 * 7 is 84, and I've got today's date too."),
+                VerifyAnswerOutput(reasoning="both parts answered", complete=True),
+            ]
+        )
+        state = RagState(messages=[HumanMessage(content="What's 12 * 7, and what's today's date?")])
+        produced = await RagFlow(state, RagContext(), gateway=gw).chat_reply()
+
+        # calls: 0=classify r0, 1=r0 model, 2=classify r1, 3=r1 model,
+        # 4=classify r2, 5=r2 model, 6=verify.
+        assert len(gw.calls) == 7
+        round0_tools = [t.name for t in gw.calls[1]["tools"]]
+        round1_tools = [t.name for t in gw.calls[3]["tools"]]
+        # Each round bound only the domain it routed to that round, plus
+        # search_documents — never both domains at once, and never stuck
+        # on round 0's domain once round 0's tool had run.
+        assert round0_tools == ["calculate", DomainToolName.SEARCH_DOCUMENTS.value]
+        assert round1_tools == ["current_datetime", DomainToolName.SEARCH_DOCUMENTS.value]
+        tool_messages = [m for m in produced if isinstance(m, ToolMessage)]
+        assert [m.name for m in tool_messages] == ["calculate", "current_datetime"]
+        assert "84" in tool_messages[0].content
+        # Verify saw both rounds' results, not just the latest one.
+        assert "calculate" in gw.calls[6]["messages"][-1].content
+        assert "current_datetime" in gw.calls[6]["messages"][-1].content
+
+    async def test_verify_rejects_incomplete_draft_and_loop_continues(
+        self, known_settings, monkeypatch
+    ):
+        # Round 0 forces a tool call (domain matched, confident), the model
+        # answers with only half the request done, and the model itself
+        # produces no more tool calls at round 0 — wait, force_tool means it
+        # must call *a* tool at round 0, so this exercises round 1: the
+        # model calls MATH's tool, then tries to stop with an incomplete
+        # answer; verify rejects it, and round 2 picks up CALENDAR.
+        monkeypatch.setattr("tools.router.embed_text", _embed)
+        monkeypatch.setattr(
+            "tools.router.get_tool_domain_catalog_store",
+            _domain_catalog_provider([ToolDomain.MATH.value, ToolDomain.CALENDAR.value]),
+        )
+        monkeypatch.setattr(
+            "tools.router.get_tool_catalog_store",
+            _domain_aware_tool_catalog_provider(
+                {
+                    ToolDomain.MATH.value: ["calculate"],
+                    ToolDomain.CALENDAR.value: ["current_datetime"],
+                }
+            ),
+        )
+        gw = ScriptedGateway(
+            [
+                RouterOutput(reasoning="needs math", domain_id=ToolDomain.MATH.value),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "calculate", "args": {"expression": "12 * 7"}, "id": "c1"}
+                    ],
+                ),
+                RouterOutput(reasoning="still needs today's date", domain_id=None),
+                # Round 1 (streamed): model stops after only the math part.
+                AIMessage(content="12 * 7 is 84."),
+                VerifyAnswerOutput(reasoning="the date part is still missing", complete=False),
+                RouterOutput(reasoning="needs today's date", domain_id=ToolDomain.CALENDAR.value),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "current_datetime", "args": {}, "id": "c2"}],
+                ),
+                RouterOutput(reasoning="nothing left", domain_id=None),
+                AIMessage(content="12 * 7 is 84, and today's date is also included."),
+                VerifyAnswerOutput(reasoning="now complete", complete=True),
+            ]
+        )
+        state = RagState(messages=[HumanMessage(content="What's 12 * 7, and what's today's date?")])
+        produced = await RagFlow(state, RagContext(), gateway=gw).chat_reply()
+
+        tool_messages = [m for m in produced if isinstance(m, ToolMessage)]
+        assert [m.name for m in tool_messages] == ["calculate", "current_datetime"]
+        final = produced[-1]
+        assert isinstance(final, AIMessage)
+        assert final.content == "12 * 7 is 84, and today's date is also included."
+        # The rejected draft was kept in the transcript (it was already
+        # streamed to the client) alongside a nudge explaining why.
+        rejected_draft = next(
+            m for m in produced if isinstance(m, AIMessage) and m.content == "12 * 7 is 84."
+        )
+        assert rejected_draft is not None
 
 
 def _fake_chunk(chunk_id: str) -> Chunk:

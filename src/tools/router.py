@@ -48,6 +48,15 @@ explicit raw tool names to bypass routing entirely and bind exactly those
 wants to pin specific tools without paying for a routing round-trip. Leave
 it empty (the default for every task's `RagSettings.task_tools` entry) to
 always get full-catalog routing.
+
+`select_tools`'s `context` carries what earlier tool-loop rounds already
+produced this turn (see `agents.flows.rag_flow.RagFlow.chat_reply`, which
+calls this once per round rather than once per turn). This is what lets a
+query needing two different domains' tools (e.g. a data lookup, then a
+calculation on the result) get routed and bound one domain at a time across
+rounds, instead of Layer 1 confirming a single domain for the whole turn and
+leaving every other domain's tools unbound no matter how many rounds the
+tool loop has left.
 """
 
 import logging
@@ -152,7 +161,11 @@ class ToolRouter:
 
     @observe(name="select_tools", kind=SpanKind.ROUTING)
     async def select_tools(
-        self, *, query: str, raw_tool_names: list[str] | None = None
+        self,
+        *,
+        query: str,
+        raw_tool_names: list[str] | None = None,
+        context: str | None = None,
     ) -> ToolSelection:
         search_documents = TOOL_REGISTRY[DomainToolName.SEARCH_DOCUMENTS]
         # search_documents has no ToolDomain of its own (it's unconditionally
@@ -170,7 +183,7 @@ class ToolRouter:
         # so surface it as its own step rather than hiding under the caller's
         # "routing".
         emit_status(StatusStage.SELECTING_TOOLS)
-        domain = await self._classify(query)
+        domain = await self._classify(query, context=context)
         if domain is None:
             return ToolSelection(tools=[search_documents], notice=CATEGORY_NOT_SUPPORTED_NOTICE)
 
@@ -184,7 +197,7 @@ class ToolRouter:
         return ToolSelection(tools=[*tools, search_documents], domain_matched=True, domain=domain)
 
     @observe(name="tool_domain_classify", kind=SpanKind.ROUTING)
-    async def _classify(self, query: str) -> ToolDomain | None:
+    async def _classify(self, query: str, *, context: str | None = None) -> ToolDomain | None:
         candidates = await self._domain_candidates()
         if not candidates:
             return None
@@ -203,6 +216,7 @@ class ToolRouter:
                             )
                             for g in candidates
                         ],
+                        context=context,
                     )
                 )
         except GatewayError as exc:

@@ -15,7 +15,13 @@ Reasoning-before-verdict (same idiom as `JudgeModule`) so the domain choice is
 conditioned on a brief rationale rather than guessed; `domain_id` is a bare
 string (not an enum) because the *candidate* set varies per call — the
 caller validates the returned id against the candidates it offered and
-treats anything unrecognized, or `None`, as "domain not found"."""
+treats anything unrecognized, or `None`, as "domain not found".
+
+`agents.flows.rag_flow.RagFlow` calls this module fresh at the top of every
+tool-loop round, not just once per turn — `RouterInput.context` carries what
+earlier rounds' tools already returned, so a query needing two domains (e.g.
+a data lookup then a calculation on it) gets a different domain confirmed
+each round instead of being stuck with round 0's pick for the whole turn."""
 
 from pydantic import BaseModel, Field
 
@@ -37,6 +43,12 @@ class ToolDomainChoice(BaseModel):
 class RouterInput(BaseModel):
     query: str
     domains: list[ToolDomainChoice]
+    # Tool results already produced earlier this turn (rag_flow re-routes
+    # once per tool-loop round, not just at round 0) — lets the router
+    # confirm a *different* domain once the first one's tool has run,
+    # instead of being stuck with whatever it picked before any tool
+    # executed. `None` on round 0, when nothing has run yet.
+    context: str | None = None
 
 
 class RouterOutput(BaseModel):
@@ -63,7 +75,10 @@ class RouterModule(BaseModule[RouterInput, RouterOutput]):
     def render_input(self, data: RouterInput) -> str:
         lines = [f"- {choice.domain_id}: {choice.description}" for choice in data.domains]
         taxonomy = "\n".join(lines)
-        return f"Tool domains:\n{taxonomy}\n\nUser message:\n{data.query}"
+        parts = [f"Tool domains:\n{taxonomy}", f"User message:\n{data.query}"]
+        if data.context:
+            parts.append(f"{data.context}")
+        return "\n\n".join(parts)
 
 
 def default_router_config(model_chain: list[str] | None) -> ModuleConfig:

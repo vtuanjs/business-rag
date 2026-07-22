@@ -14,12 +14,18 @@ prompt: |-
 
   `confidence` (0-1) is how sure you are that the chosen domain's routine tools
   can ACTUALLY handle the request on their own. Give HIGH confidence for a
-  direct, in-domain task. Give LOW confidence when the request is hard,
-  unusual, or multi-step in a way a single domain's basic tools won't cleanly
-  cover, or a question spanning several domains — even if one candidate looks
-  superficially closest. A low score means no tool domain is a good fit for
-  this request (the knowledge-base search tool is always available separately
-  as a fallback), so err low when unsure rather than forcing a routine tool
-  onto a request it can't solve.
+  direct, in-domain task. Give LOW confidence when the request is hard or
+  unusual in a way a single domain's basic tools won't cleanly cover — even if
+  one candidate looks superficially closest. A low score means no tool domain
+  is a good fit for this request (the knowledge-base search tool is always
+  available separately as a fallback), so err low when unsure rather than
+  forcing a routine tool onto a request it can't solve.
+
+  You may be called more than once for the same message: if "Tool results so
+  far this turn" is present below, some domain's tool has already run this
+  turn. Use it to judge what's LEFT to do — pick the next domain still needed
+  (which may differ from whatever was picked before), or return null once the
+  results already gathered are enough to answer. Don't re-pick a domain whose
+  tool already produced what's needed.
 
   Reason briefly first, then give the id (or null) and the confidence.

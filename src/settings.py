@@ -80,6 +80,9 @@ class RagSettings(BaseSettings):
             # LIGHT keeps the added per-search latency/cost small.
             TaskType.QUERY_EXPANSION: ModelTier.LIGHT,
             TaskType.DOC_EXPANSION: ModelTier.LIGHT,
+            # Judging "is this draft answer complete" is a short binary
+            # verdict, same shape as ROUTER — LIGHT is plenty.
+            TaskType.VERIFY_ANSWER: ModelTier.LIGHT,
         }
     )
 
@@ -103,6 +106,7 @@ class RagSettings(BaseSettings):
             TaskType.QUERY_EXPANSION: 400,
             # Up to ~5 short questions + a handful of synonym terms.
             TaskType.DOC_EXPANSION: 400,
+            TaskType.VERIFY_ANSWER: 256,
         }
     )
 
@@ -165,6 +169,20 @@ class RagSettings(BaseSettings):
     # from what it already has. Prevents runaway tool loops. Configurable
     # via env: MAX_TOOL_ROUNDS.
     max_tool_rounds: int = 4
+
+    # Before accepting a tool-loop round's tool-call-free reply as the
+    # turn's final answer, run `modules.verify.VerifyAnswerModule` to judge
+    # whether it actually satisfies the request — catches the loop stopping
+    # one round early (e.g. a query needing two domains' tools where only
+    # the first one ran and the model, having an answer in hand, didn't
+    # think to keep going). Only runs when there's real signal a tool step
+    # was expected (this round's routing matched a domain, or an earlier
+    # round already ran a tool this turn) — a plain conversational reply
+    # with no domain match and no tool history skips it, so the common case
+    # pays no extra latency. A rejection doesn't retry indefinitely: it
+    # shares the same `max_tool_rounds` budget as tool-call rounds.
+    # Configurable via env: VERIFY_ANSWER_ENABLED.
+    verify_answer_enabled: bool = True
 
     # 2-layer tool routing (tools.router.ToolRouter) always runs when a task
     # isn't pinned to explicit tool names — there's no disable switch.
