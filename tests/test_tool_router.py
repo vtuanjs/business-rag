@@ -22,7 +22,6 @@ from modules.router import (
     ToolDomainChoice,
     default_router_config,
 )
-from modules.verify import VerifyAnswerOutput
 from retrieval.fuse import FusedResult
 from retrieval.rerank import RerankOutcome
 from settings import RagSettings
@@ -409,8 +408,9 @@ class TestFlowIntegration:
                 RouterOutput(reasoning="r", domain_id=_DATA),
                 AIMessage(content="done"),
                 # Round 0's routing matched a domain, so the no-tool-calls
-                # reply above goes through verify before being accepted.
-                VerifyAnswerOutput(reasoning="fine", complete=True),
+                # reply above goes through verify_and_route (a RouterModule
+                # call with draft_answer set) before being accepted.
+                RouterOutput(reasoning="fine", complete=True),
             ]
         )
         state = RagState(messages=[HumanMessage(content="how many orders were placed?")])
@@ -509,7 +509,9 @@ class TestFlowIntegration:
                 ),
                 RouterOutput(reasoning="nothing left to look up", domain_id=None),
                 AIMessage(content="12 * 7 is 84, and I've got today's date too."),
-                VerifyAnswerOutput(reasoning="both parts answered", complete=True),
+                # Merged verify_and_route call (a RouterModule call with
+                # draft_answer set) — one round-trip, not a separate verify.
+                RouterOutput(reasoning="both parts answered", complete=True),
             ]
         )
         state = RagState(messages=[HumanMessage(content="What's 12 * 7, and what's today's date?")])
@@ -535,12 +537,11 @@ class TestFlowIntegration:
     async def test_verify_rejects_incomplete_draft_and_loop_continues(
         self, known_settings, monkeypatch
     ):
-        # Round 0 forces a tool call (domain matched, confident), the model
-        # answers with only half the request done, and the model itself
-        # produces no more tool calls at round 0 — wait, force_tool means it
-        # must call *a* tool at round 0, so this exercises round 1: the
-        # model calls MATH's tool, then tries to stop with an incomplete
-        # answer; verify rejects it, and round 2 picks up CALENDAR.
+        # Round 0 calls MATH's tool; round 1 tries to stop with only half
+        # the request done. The merged verify_and_route call rejects that
+        # draft AND picks CALENDAR as the next domain in the SAME LLM call
+        # (no separate reclassify) — round 2 uses those tools directly, with
+        # no classify call of its own.
         monkeypatch.setattr("tools.router.embed_text", _embed)
         monkeypatch.setattr(
             "tools.router.get_tool_domain_catalog_store",
@@ -564,23 +565,37 @@ class TestFlowIntegration:
                         {"name": "calculate", "args": {"expression": "12 * 7"}, "id": "c1"}
                     ],
                 ),
-                RouterOutput(reasoning="still needs today's date", domain_id=None),
+                RouterOutput(reasoning="nothing obviously left yet", domain_id=None),
                 # Round 1 (streamed): model stops after only the math part.
                 AIMessage(content="12 * 7 is 84."),
-                VerifyAnswerOutput(reasoning="the date part is still missing", complete=False),
-                RouterOutput(reasoning="needs today's date", domain_id=ToolDomain.CALENDAR.value),
+                # Merged verify_and_route call: rejects the draft AND picks
+                # CALENDAR as the next domain, in one round-trip.
+                RouterOutput(
+                    reasoning="the date part is still missing",
+                    domain_id=ToolDomain.CALENDAR.value,
+                    complete=False,
+                ),
+                # Round 2 uses that domain's tools directly — no classify
+                # call of its own.
                 AIMessage(
                     content="",
                     tool_calls=[{"name": "current_datetime", "args": {}, "id": "c2"}],
                 ),
                 RouterOutput(reasoning="nothing left", domain_id=None),
                 AIMessage(content="12 * 7 is 84, and today's date is also included."),
-                VerifyAnswerOutput(reasoning="now complete", complete=True),
+                RouterOutput(reasoning="now complete", complete=True),
             ]
         )
         state = RagState(messages=[HumanMessage(content="What's 12 * 7, and what's today's date?")])
         produced = await RagFlow(state, RagContext(), gateway=gw).chat_reply()
 
+        # 9 calls, not 10 — the merged verify_and_route call replaces what
+        # would otherwise be a standalone verify plus a fresh reclassify.
+        assert len(gw.calls) == 9
+        # Round 2 (index 5) bound CALENDAR's tool directly from the merged
+        # call's own pick — no separate classify call preceded it.
+        round2_tools = [t.name for t in gw.calls[5]["tools"]]
+        assert round2_tools == ["current_datetime", DomainToolName.SEARCH_DOCUMENTS.value]
         tool_messages = [m for m in produced if isinstance(m, ToolMessage)]
         assert [m.name for m in tool_messages] == ["calculate", "current_datetime"]
         final = produced[-1]

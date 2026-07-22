@@ -34,13 +34,11 @@ from ai_gateway import (
     was_truncated,
 )
 from ai_gateway.guardrails import GUARDRAIL_REGISTRY, GuardrailName, resolve_guardrails
-from modules.verify import VerifyAnswerInput, VerifyAnswerModule, default_verify_answer_config
 from pkg.utils import message_content_text, short_hash
 from settings import get_settings
-from task_type import TaskType
 from tool_names import DomainToolName
 from tools import TOOL_REGISTRY, resolve_tools, search_document_ids_var, search_principal_ids_var
-from tools.router import ToolRouter, ToolSelection
+from tools.router import ToolRouter, ToolSelection, VerifyRouteResult
 from storages.postgres.models import SpanKind
 
 logger = logging.getLogger(__name__)
@@ -59,11 +57,10 @@ _CONTINUATION_NUDGE = (
 
 
 def _verify_reject_nudge(reasoning: str) -> str:
-    """Model-facing nudge appended after `_verify_draft_answer` rejects a
-    streamed round's draft (round > 0, already shown to the client — see
-    `verify_feedback` in `chat_reply`). Tells the model what's missing so
-    the next round's tool call (if any) targets it, rather than repeating
-    the same draft."""
+    """Model-facing nudge appended after `ToolRouter.verify_and_route` rejects
+    a streamed round's draft (round > 0, already shown to the client).
+    Tells the model what's missing so the next round's tool call (if any)
+    targets it, rather than repeating the same draft."""
     return (
         f"Your answer above was judged incomplete: {reasoning}. Continue — call "
         "another tool if one can supply what's missing — and give a complete "
@@ -232,24 +229,24 @@ class RagFlow:
         # result instead of re-executing, since it's a stuck loop, not new
         # information.
         seen_calls: dict[tuple[str, str], str] = {}
-        # Set when `_verify_draft_answer` rejects a round's tool-call-free
-        # reply as incomplete — folded into the next round's routing context
-        # (so the router knows *why* it's being asked again) and, for a
-        # streamed round whose text already reached the client, into a
-        # nudge appended to `messages` so the model sees its own rejected
-        # draft and why. `None` on round 0 / after an accepted answer.
-        verify_feedback: str | None = None
         # Guards against a non-compliant model repeating the identical draft
         # after a rejection (round budget would otherwise burn re-verifying
         # the same text) — accept on the second occurrence rather than loop.
         last_rejected_text: str | None = None
         # True once any round's routing has confidently matched a tool
-        # domain — gates `_verify_draft_answer` (see its call below) so it
-        # only engages when 2-layer routing was actually in play this turn,
-        # not for a plain search_documents-only reply or a task pinned to
-        # explicit `raw_tool_names` (routing bypassed entirely, so there's
-        # no "did we stop routing too early" question to ask).
+        # domain — gates the verify-and-route call below so it only engages
+        # when 2-layer routing was actually in play this turn, not for a
+        # plain search_documents-only reply or a task pinned to explicit
+        # `raw_tool_names` (routing bypassed entirely, so there's no "did we
+        # stop routing too early" question to ask).
         any_domain_matched = False
+        # Set by `ToolRouter.verify_and_route` when it rejects a round's
+        # draft: the next round's tools it picked in that same LLM call, so
+        # the round after a rejection skips its own classify call entirely
+        # (one round-trip instead of a verify call plus a fresh reclassify).
+        # `None` means "classify fresh at the top of this round" — true on
+        # round 0 and any round following one that actually ran a tool.
+        pending_selection: ToolSelection | None = None
 
         emit_status(StatusStage.ORCHESTRATING)
         max_tool_rounds = get_settings().max_tool_rounds
@@ -260,17 +257,23 @@ class RagFlow:
             )
             if round_num > 0:
                 emit_status(StatusStage.ANSWERING)
-            # Re-route every round rather than once per turn: a query that
-            # needs two different domains' tools (e.g. a data lookup, then a
-            # calculation on the result) only reveals its second need once
-            # the first tool has actually run — routing once up front would
-            # bind only the first domain's tools for the whole turn and
-            # leave the second one permanently unreachable. `context` carries
-            # what earlier rounds already produced so the router can pick a
-            # *different* domain, or none, once earlier needs are satisfied.
-            selection = await self._resolve_chat_tools(
-                history, context=self._round_routing_context(produced, verify_feedback)
-            )
+            if pending_selection is not None:
+                selection = pending_selection
+                pending_selection = None
+            else:
+                # Re-route every round rather than once per turn: a query
+                # that needs two different domains' tools (e.g. a data
+                # lookup, then a calculation on the result) only reveals its
+                # second need once the first tool has actually run —
+                # routing once up front would bind only the first domain's
+                # tools for the whole turn and leave the second one
+                # permanently unreachable. `context` carries what earlier
+                # rounds already produced so the router can pick a
+                # *different* domain, or none, once earlier needs are
+                # satisfied.
+                selection = await self._resolve_chat_tools(
+                    history, context=self._tool_progress_context(produced)
+                )
             if selection.domain_matched:
                 any_domain_matched = True
             tools = selection.tools
@@ -352,37 +355,44 @@ class RagFlow:
                     else:
                         reply = await self._continue_if_truncated_streamed(messages, reply, config)
                     reply = await self._redact_output_pii(reply)
-                    rejection = await self._verify_draft_answer(
+                    draft_text = self._content_text(reply.content)
+                    result = await self._verify_and_route_draft(
                         query=query,
                         produced=produced,
-                        draft=reply,
+                        draft_text=draft_text,
                         domain_matched=any_domain_matched,
                     )
-                    draft_text = self._content_text(reply.content)
-                    if rejection is None or draft_text == last_rejected_text:
-                        # Accepted — either verify says it's complete, or the
-                        # model repeated the same rejected draft again (a
-                        # non-compliant model isn't going to do better with a
-                        # third nudge, so stop burning the round budget).
+                    if result is None or result.complete or draft_text == last_rejected_text:
+                        # Accepted — either verify was skipped/says it's
+                        # complete, or the model repeated the same rejected
+                        # draft again (a non-compliant model isn't going to
+                        # do better with a third nudge, so stop burning the
+                        # round budget).
                         final_reply = reply
                         update_current_span(
                             metadata={
                                 "outcome": "final_answer_after_repeat"
-                                if rejection is not None
+                                if result is not None and not result.complete
                                 else "final_answer"
                             }
                         )
                     else:
                         update_current_span(
-                            metadata={"outcome": "verify_rejected", "verify_reasoning": rejection}
+                            metadata={
+                                "outcome": "verify_rejected",
+                                "verify_reasoning": result.reasoning,
+                            }
                         )
                         logger.info(
                             "tool-loop round %d: verify rejected draft answer: %s",
                             round_num,
-                            rejection,
+                            result.reasoning,
                         )
-                        verify_feedback = rejection
                         last_rejected_text = draft_text
+                        # The same LLM call that rejected this draft already
+                        # picked the next round's tools — skip that round's
+                        # own classify call entirely.
+                        pending_selection = result.selection
                         if round_num > 0:
                             # Already streamed live to the client (see
                             # `_stream_round`) — keep it in history and nudge
@@ -390,11 +400,11 @@ class RagFlow:
                             # silently dropping what the user already saw.
                             messages.append(reply)
                             produced.append(reply)
-                            messages.append(HumanMessage(content=_verify_reject_nudge(rejection)))
+                            messages.append(
+                                HumanMessage(content=_verify_reject_nudge(result.reasoning))
+                            )
                         # Round 0 is buffered — nothing reached the client,
-                        # so the rejected draft is simply discarded; the
-                        # next round re-routes fresh with `verify_feedback`
-                        # folded into its routing context.
+                        # so the rejected draft is simply discarded.
                 else:
                     update_current_span(metadata={"outcome": "tool_calls_requested"})
                     logger.info(
@@ -402,9 +412,6 @@ class RagFlow:
                         round_num,
                         [call["name"] for call in requested_calls],
                     )
-                    # Real progress happened — any earlier rejection is
-                    # stale now, don't keep feeding it into routing context.
-                    verify_feedback = None
                     messages.append(reply)
                     produced.append(reply)
                     for call in reply.tool_calls:
@@ -644,18 +651,6 @@ class RagFlow:
             return None
         return "Tool results so far this turn:\n" + "\n".join(lines)
 
-    @classmethod
-    def _round_routing_context(
-        cls, produced: list[BaseMessage], verify_feedback: str | None
-    ) -> str | None:
-        """The full `context` handed to this round's `ToolRouter.select_tools`
-        call — this turn's tool results so far, plus (when the previous
-        round's draft was rejected by `_verify_draft_answer`) why, so the
-        router is told it's being re-asked rather than guessing why the same
-        query is here again."""
-        parts = [p for p in (cls._tool_progress_context(produced), verify_feedback) if p]
-        return "\n\n".join(parts) if parts else None
-
     @staticmethod
     def _content_text(content: object) -> str:
         """Plain text of a message's content, dropping non-text parts of the
@@ -756,17 +751,15 @@ class RagFlow:
             return reply
         return reply.model_copy(update={"content": verdict.text})
 
-    async def _verify_draft_answer(
-        self, *, query: str, produced: list[BaseMessage], draft: AIMessage, domain_matched: bool
-    ) -> str | None:
-        """Judge a tool-call-free reply before `chat_reply` commits to it as
-        the turn's final answer (`modules.verify.VerifyAnswerModule`,
-        `TaskType.VERIFY_ANSWER`). Returns `None` when the draft is accepted
-        — verify disabled, skipped as unneeded, judged complete, empty
-        draft, or the verify call itself failed (never block a turn on this
-        best-effort check) — or the rejection reasoning when it's judged
-        incomplete, for the caller to fold into the next round's routing
-        context and model-facing nudge.
+    async def _verify_and_route_draft(
+        self, *, query: str, produced: list[BaseMessage], draft_text: str, domain_matched: bool
+    ) -> VerifyRouteResult | None:
+        """Gate for `ToolRouter.verify_and_route`: judges a tool-call-free
+        reply before `chat_reply` commits to it as the turn's final answer,
+        and — in the same LLM call — picks the next round's tools if it
+        doesn't. Returns `None` when the check is skipped entirely (verify
+        disabled, unneeded, or an empty draft) — the caller treats that the
+        same as an accepted/complete verdict.
 
         Skipped (no gateway call, no added latency) unless `domain_matched`
         — this round's or an earlier round's 2-layer routing confidently
@@ -776,30 +769,13 @@ class RagFlow:
         "did routing stop too early" question to ask, so they pay nothing
         extra — this only engages for the domain-routing agent loop it was
         built to catch."""
-        settings = get_settings()
-        if not settings.verify_answer_enabled:
+        if not get_settings().verify_answer_enabled or not domain_matched or not draft_text:
             return None
-        if not domain_matched:
-            return None
-        draft_text = self._content_text(draft.content)
-        if not draft_text:
-            return None
-        model_chain = settings.model_chain_for(TaskType.VERIFY_ANSWER, input_chars=len(query))
-        module = VerifyAnswerModule(default_verify_answer_config(model_chain), gateway=self.gateway)
-        try:
-            with span("verify_answer", kind=SpanKind.FLOW_METHOD):
-                output = await module.run(
-                    VerifyAnswerInput(
-                        query=query,
-                        context=self._tool_progress_context(produced),
-                        draft_answer=draft_text,
-                    )
-                )
-                update_current_span(metadata={"complete": output.complete})
-        except GatewayError:
-            logger.warning("verify_answer: model unavailable, accepting draft as-is")
-            return None
-        return None if output.complete else output.reasoning
+        return await self.tool_router.verify_and_route(
+            query=query,
+            context=self._tool_progress_context(produced),
+            draft_answer=draft_text,
+        )
 
     @observe(name="input_guardrails", kind=SpanKind.GUARDRAIL)
     async def _apply_input_guardrails(self, history: list) -> AIMessage | None:

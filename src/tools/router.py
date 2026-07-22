@@ -57,6 +57,12 @@ calculation on the result) get routed and bound one domain at a time across
 rounds, instead of Layer 1 confirming a single domain for the whole turn and
 leaving every other domain's tools unbound no matter how many rounds the
 tool loop has left.
+
+`verify_and_route` is the other half of that loop: called instead of
+`select_tools` when a round produces a reply with no further tool calls, it
+judges whether that draft actually satisfies the request and — in the same
+LLM call, not a second one — picks the next domain when it doesn't. See its
+own docstring.
 """
 
 import logging
@@ -70,6 +76,7 @@ from ai_gateway.embeddings import embed_text
 from modules.router import (
     RouterInput,
     RouterModule,
+    RouterOutput,
     ToolDomainChoice,
     default_router_config,
 )
@@ -151,6 +158,19 @@ class ToolSelection:
     domain: ToolDomain | None = None
 
 
+@dataclass
+class VerifyRouteResult:
+    """What `ToolRouter.verify_and_route` returns: whether a round's
+    tool-call-free draft answer fully satisfies the request, and — in the
+    same LLM round-trip when it doesn't — the tools to bind for the next
+    round. `selection` is `None` when `complete` is True (nothing more to
+    route to)."""
+
+    complete: bool
+    reasoning: str
+    selection: ToolSelection | None = None
+
+
 class ToolRouter:
     """Selects the tools to bind for one query via 2-layer routing. Holds the
     gateway so its Layer-1 `RouterModule` call shares the caller's gateway
@@ -196,8 +216,61 @@ class ToolRouter:
 
         return ToolSelection(tools=[*tools, search_documents], domain_matched=True, domain=domain)
 
+    @observe(name="verify_and_route", kind=SpanKind.ROUTING)
+    async def verify_and_route(
+        self, *, query: str, context: str | None, draft_answer: str
+    ) -> VerifyRouteResult:
+        """Called instead of a plain `select_tools` re-route when a tool-loop
+        round produced a reply with no further tool calls: judges whether
+        `draft_answer` fully satisfies `query` and, in the SAME LLM call,
+        picks the next domain to route to when it doesn't — one round-trip
+        instead of the two a standalone verify-then-reclassify would cost
+        (see `modules.router.RouterInput.draft_answer` /
+        `RouterOutput.complete`). `agents.flows.rag_flow.RagFlow.chat_reply`
+        is the only caller."""
+        search_documents = TOOL_REGISTRY[DomainToolName.SEARCH_DOCUMENTS]
+        result = await self._confirm(query, context=context, draft_answer=draft_answer)
+        if result is None:
+            # Confirmation unavailable (no candidates, or the model chain
+            # exhausted) — nothing to route to either way, so accept the
+            # draft rather than stall the turn on an unrelated failure.
+            return VerifyRouteResult(complete=True, reasoning="verification unavailable")
+        candidates, output = result
+        if output.complete:
+            return VerifyRouteResult(complete=True, reasoning=output.reasoning)
+        domain = self._resolve_domain(candidates, output)
+        if domain is None:
+            return VerifyRouteResult(
+                complete=False,
+                reasoning=output.reasoning,
+                selection=ToolSelection(tools=[search_documents]),
+            )
+        names = await self._retrieve(query, domain)
+        tools = resolve_tools(names)
+        selection = (
+            ToolSelection(tools=[search_documents])
+            if not tools
+            else ToolSelection(tools=[*tools, search_documents], domain_matched=True, domain=domain)
+        )
+        return VerifyRouteResult(complete=False, reasoning=output.reasoning, selection=selection)
+
     @observe(name="tool_domain_classify", kind=SpanKind.ROUTING)
     async def _classify(self, query: str, *, context: str | None = None) -> ToolDomain | None:
+        result = await self._confirm(query, context=context, draft_answer=None)
+        if result is None:
+            return None
+        candidates, output = result
+        return self._resolve_domain(candidates, output)
+
+    async def _confirm(
+        self, query: str, *, context: str | None, draft_answer: str | None
+    ) -> tuple[list[ToolDomain], RouterOutput] | None:
+        """Layer 1's confirmation call, shared by `_classify` (plain
+        re-route, `draft_answer=None`) and `verify_and_route` (a draft
+        awaiting a completeness verdict). Returns `(candidates, output)`, or
+        `None` when there were no candidates to offer, or the call itself
+        failed — both cases the caller treats as "nothing more to route
+        to"."""
         candidates = await self._domain_candidates()
         if not candidates:
             return None
@@ -217,17 +290,31 @@ class ToolRouter:
                             for g in candidates
                         ],
                         context=context,
+                        draft_answer=draft_answer,
                     )
                 )
         except GatewayError as exc:
-            logger.warning("tool router: confirmation unavailable, domain not found: %s", exc)
+            logger.warning("tool router: confirmation unavailable: %s", exc)
             _emit_router_degraded(RouterDegradedCause.CONFIRM_UNAVAILABLE)
             return None
         update_current_span(
-            metadata={"router_domain_id": output.domain_id, "router_confidence": output.confidence}
+            metadata={
+                "router_domain_id": output.domain_id,
+                "router_confidence": output.confidence,
+                "complete": output.complete,
+            }
         )
+        return candidates, output
+
+    def _resolve_domain(
+        self, candidates: list[ToolDomain], output: RouterOutput
+    ) -> ToolDomain | None:
+        """Validate `RouterOutput.domain_id` against the candidates actually
+        offered (a model may hallucinate an id outside that set) and the
+        confidence threshold. Shared by `_classify`/`verify_and_route`."""
         if not output.domain_id:
             return None
+        settings = get_rag_settings()
         if output.confidence < settings.router_confidence_threshold:
             logger.debug(
                 "tool router: low confidence %.2f < %.2f for domain %r; domain not found",
@@ -236,8 +323,6 @@ class ToolRouter:
                 output.domain_id,
             )
             return None
-        # Validate the returned id against the candidates actually offered —
-        # a model may hallucinate an id outside that set.
         return {g.value: g for g in candidates}.get(output.domain_id)
 
     @observe(name="tool_domain_candidates", kind=SpanKind.ROUTING)

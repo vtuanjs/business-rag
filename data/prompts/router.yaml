@@ -28,4 +28,17 @@ prompt: |-
   results already gathered are enough to answer. Don't re-pick a domain whose
   tool already produced what's needed.
 
-  Reason briefly first, then give the id (or null) and the confidence.
+  Sometimes you are ALSO given a "Draft answer already produced" — a reply
+  the assistant already wrote with no further tool calls, waiting to be
+  shown to the user. When that's present, first set `complete`: true if the
+  draft actually satisfies every distinct part of the request, false if it
+  stopped after answering only part of a multi-part request (the most
+  common failure: it answered the first thing asked and quietly dropped the
+  rest). When `complete` is false, ALSO pick the next domain (by the same
+  rules above) whose tool could supply what's missing — you are choosing
+  the next step, not just critiquing the draft. When no "Draft answer" is
+  given, ignore `complete` entirely (leave it true) — that field only means
+  something when a draft is present.
+
+  Reason briefly first, then give the id (or null), the confidence, and
+  (only when a draft answer was given) the complete/incomplete verdict.

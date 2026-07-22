@@ -21,7 +21,15 @@ treats anything unrecognized, or `None`, as "domain not found".
 tool-loop round, not just once per turn — `RouterInput.context` carries what
 earlier rounds' tools already returned, so a query needing two domains (e.g.
 a data lookup then a calculation on it) gets a different domain confirmed
-each round instead of being stuck with round 0's pick for the whole turn."""
+each round instead of being stuck with round 0's pick for the whole turn.
+
+`RouterInput.draft_answer` is the other half of that: when a round produces
+a reply with no further tool calls, `tools.router.ToolRouter.
+verify_and_route` passes that reply here and asks this SAME call to also
+judge whether it fully satisfies the request (`RouterOutput.complete`) —
+merging what would otherwise be two sequential LLM round-trips (a
+standalone completeness check, then a fresh classify for the next round)
+into one. `None` for a plain classify call with nothing yet to judge."""
 
 from pydantic import BaseModel, Field
 
@@ -49,6 +57,12 @@ class RouterInput(BaseModel):
     # instead of being stuck with whatever it picked before any tool
     # executed. `None` on round 0, when nothing has run yet.
     context: str | None = None
+    # A tool-call-free reply already produced this round, awaiting a
+    # completeness verdict — set only by `ToolRouter.verify_and_route`. When
+    # present, this call does double duty: confirm/reject `RouterOutput.
+    # complete`, AND (if rejected) pick the next domain in the same
+    # response. `None` for an ordinary classify call.
+    draft_answer: str | None = None
 
 
 class RouterOutput(BaseModel):
@@ -67,6 +81,17 @@ class RouterOutput(BaseModel):
         description="0-1 confidence that the chosen domain's routine tools can handle the "
         "request; low for hard/unusual/multi-domain problems.",
     )
+    # Only meaningful when `RouterInput.draft_answer` was set — whether that
+    # draft fully satisfies the request. Defaults True so an ordinary
+    # classify call (nothing to judge) doesn't have to think about this
+    # field at all; `ToolRouter.verify_and_route` is the only caller that
+    # reads it.
+    complete: bool = Field(
+        default=True,
+        description="Only relevant when a draft answer was given: True if it fully addresses "
+        "the request already covered, False if something the request asked for is still "
+        "missing and another tool call could supply it.",
+    )
 
 
 class RouterModule(BaseModule[RouterInput, RouterOutput]):
@@ -77,7 +102,11 @@ class RouterModule(BaseModule[RouterInput, RouterOutput]):
         taxonomy = "\n".join(lines)
         parts = [f"Tool domains:\n{taxonomy}", f"User message:\n{data.query}"]
         if data.context:
-            parts.append(f"{data.context}")
+            parts.append(data.context)
+        if data.draft_answer:
+            parts.append(
+                f"Draft answer already produced (no further tool calls yet):\n{data.draft_answer}"
+            )
         return "\n\n".join(parts)
 
 
