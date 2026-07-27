@@ -22,12 +22,14 @@ import asyncio
 from pydantic import BaseModel, Field
 
 from ai_gateway import AIGateway
+from ingestion.artifacts import ArtifactCache
 from ingestion.chunk import ChunkRecord
 from modules.base import BaseModule, ModuleConfig
 from observability.otel import observe
 from prompts.loader import load_prompt
 from settings import get_settings
-from storages.postgres.models import SpanKind
+from storages.interface import ChunkArtifactStore
+from storages.postgres.models import ChunkArtifactKind, SpanKind
 from task_type import TaskType
 
 DEFAULT_DOC_EXPANSION_PROMPT = load_prompt("doc_expansion").prompt
@@ -74,10 +76,16 @@ async def expand_chunks(
     document_title: str,
     gateway: AIGateway | None = None,
     concurrency: int = _DEFAULT_CONCURRENCY,
+    artifact_store: ChunkArtifactStore | None = None,
 ) -> list[ChunkRecord]:
     """Returns a new list of `ChunkRecord`s with `expansion` set (or left
     `None` on a per-chunk failure). Mutates and returns the same records, like
-    `enrich_chunks`."""
+    `enrich_chunks`.
+
+    The cached payload is the model's raw questions/synonyms rather than the
+    joined string, which is why `doc_expansion_max_questions` is deliberately
+    absent from the cache key: retuning the cap re-slices the artifacts
+    already stored instead of paying to regenerate every one of them."""
     settings = get_settings()
     max_questions = settings.doc_expansion_max_questions
     module = _ExpansionModule(
@@ -89,8 +97,22 @@ async def expand_chunks(
         gateway=gateway,
     )
     semaphore = asyncio.Semaphore(concurrency)
+    cache = ArtifactCache(
+        artifact_store,
+        kind=ChunkArtifactKind.EXPANSION,
+        prompt=DEFAULT_DOC_EXPANSION_PROMPT,
+        salt=document_title,
+    )
+    keys = [cache.key(c.text) for c in chunks]
+    cached = await cache.load(keys)
 
-    async def _one(chunk: ChunkRecord) -> ChunkRecord:
+    async def _one(chunk: ChunkRecord, key: str) -> ChunkRecord:
+        hit = cached.get(key)
+        if hit is not None:
+            chunk.expansion = format_expansion(
+                hit.get("questions") or [], hit.get("synonyms") or [], max_questions=max_questions
+            )
+            return chunk
         async with semaphore:
             try:
                 result = await module.run(
@@ -99,8 +121,11 @@ async def expand_chunks(
                 chunk.expansion = format_expansion(
                     result.questions, result.synonyms, max_questions=max_questions
                 )
+                cache.stage(key, {"questions": result.questions, "synonyms": result.synonyms})
             except Exception:  # noqa: BLE001 — best-effort, chunk stays unexpanded
                 chunk.expansion = None
         return chunk
 
-    return list(await asyncio.gather(*(_one(c) for c in chunks)))
+    expanded = list(await asyncio.gather(*(_one(c, k) for c, k in zip(chunks, keys))))
+    await cache.flush()
+    return expanded

@@ -50,6 +50,7 @@ class _Stores:
         self.figure_store = object()
         self.entity_store = object()
         self.ingestion_job_store = job_store
+        self.chunk_artifact_store = object()
 
 
 def _install(monkeypatch, *, stores, object_bytes=b"# body", get_raises=False):

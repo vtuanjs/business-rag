@@ -518,6 +518,61 @@ class Chunk(SQLModel, table=True):
     created_at: datetime = Field(default_factory=naive_utcnow)
 
 
+class ChunkArtifactKind(StrEnum):
+    """Which of ingestion's per-unit LLM passes a `ChunkArtifact` row caches.
+    One kind per pass that costs a model call and whose output is a pure
+    function of its input text plus its prompt."""
+
+    CONTEXT = "CONTEXT"
+    EXPANSION = "EXPANSION"
+    ENTITIES = "ENTITIES"
+    CAPTION = "CAPTION"
+
+
+class ChunkArtifact(SQLModel, table=True):
+    """Content-addressed cache of ingestion's per-chunk/per-figure LLM output
+    (ADR 0023), so re-ingesting a corrected document only pays for the parts
+    that actually changed. Without it, editing one paragraph re-runs
+    `enrich` + `expand` + `entities` for *every* chunk in the file — three
+    model calls per chunk — because `DocumentFile.content_hash` is all-or-
+    nothing over the whole parsed markdown.
+
+    `cache_key` is the entire identity: a sha256 folding the kind, the
+    prompt's own hash, the pass's config salt, the document title (all three
+    text passes put it in the prompt), and the chunk text (or the figure
+    PNG's bytes hash, for `CAPTION`). Editing a prompt file or a chunk's text
+    therefore misses rather than serving a stale artifact. Deliberately *not*
+    keyed on the model id: a chain has fallbacks, so which member answered
+    isn't deterministic between runs, and keying on it would mean a cache
+    that only ever hits when the primary provider was up both times.
+
+    Corpus-wide rather than scoped to a document or file — identical
+    boilerplate (a shared cover page, a repeated legal footer) is extracted
+    once no matter how many documents carry it. `payload` holds that pass's
+    raw output, in the shape the pass itself re-reads (`ingestion.artifacts`
+    owns both directions).
+
+    A cache row is written only for a *successful* call. The best-effort
+    passes (`enrich`/`expand`/`entities`/`figures`) all degrade to `None` on
+    failure, and caching that would freeze a transient provider outage into
+    the corpus permanently."""
+
+    __tablename__ = "chunk_artifacts"
+    __table_args__ = (UniqueConstraint("cache_key", name="uq_chunk_artifacts_cache_key"),)
+
+    id: str = Field(default_factory=uuid7, primary_key=True)
+    # No `index=True`: the unique constraint below already provides the index
+    # every lookup uses, and a second one on the same column would only be
+    # more to write on each insert.
+    cache_key: str
+    # Written but never read back — the payload shape is the caller's own.
+    # Kept so the table is legible to a human staring at a page of sha256s,
+    # and so age-based pruning can be scoped per pass if it's ever needed.
+    kind: ChunkArtifactKind = Field(sa_column=Column(String, nullable=False))
+    payload: dict = Field(sa_column=Column("payload", MetadataType, nullable=False))
+    created_at: datetime = Field(default_factory=naive_utcnow)
+
+
 class Figure(SQLModel, table=True):
     """A cropped+captioned image extracted from a source document
     (`ingestion.figures`). `object_key` is the `ObjectStore` key the cropped

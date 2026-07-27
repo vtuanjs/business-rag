@@ -18,6 +18,7 @@ from ingestion.sync import recompute_document_status, sync_document_file
 from observability.otel import open_session
 from pkg.utils import uuid7
 from storages.interface import (
+    ChunkArtifactStore,
     ChunkStore,
     DocumentFileStore,
     DocumentStore,
@@ -128,6 +129,7 @@ async def run_tracked_sync(
     entity_store: EntityStore,
     object_store: ObjectStore,
     ingestion_job_store: IngestionJobStore,
+    chunk_artifact_store: ChunkArtifactStore | None = None,
     gateway: AIGateway | None = None,
     parse_path: str | None = None,
     job: IngestionJob | None = None,
@@ -150,6 +152,7 @@ async def run_tracked_sync(
                 figure_store=figure_store,
                 entity_store=entity_store,
                 object_store=object_store,
+                chunk_artifact_store=chunk_artifact_store,
                 gateway=gateway,
                 parse_path=parse_path,
             )
@@ -185,6 +188,7 @@ async def create_and_run_tracked_sync(
     entity_store: EntityStore,
     object_store: ObjectStore,
     ingestion_job_store: IngestionJobStore,
+    chunk_artifact_store: ChunkArtifactStore | None = None,
     gateway: AIGateway | None = None,
     owner_user_id: str | None = None,
 ) -> tuple[Document, list[IngestionJob]]:
@@ -215,6 +219,7 @@ async def create_and_run_tracked_sync(
                 entity_store=entity_store,
                 object_store=object_store,
                 ingestion_job_store=ingestion_job_store,
+                chunk_artifact_store=chunk_artifact_store,
                 gateway=gateway,
             )
         )

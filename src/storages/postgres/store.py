@@ -27,6 +27,7 @@ from storages.postgres.models import (
     ChatMessageFeedback,
     ChatThreadOwner,
     Chunk,
+    ChunkArtifact,
     ChunkEntity,
     DailyStat,
     Document,
@@ -1324,6 +1325,40 @@ class PostgresChunkStore:
             stmt = stmt.where(acl_filter)
         result = await self._session.exec(stmt.order_by(sa.desc(rank)).limit(limit))
         return [(row[0], row[1]) for row in result.all()]
+
+
+class PostgresChunkArtifactStore:
+    """`storages.interface.ChunkArtifactStore` over the `chunk_artifacts`
+    table — ingestion's content-addressed LLM-output cache (ADR 0023)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_many(self, cache_keys: Sequence[str]) -> dict[str, dict]:
+        if not cache_keys:
+            return {}
+        result = await self._session.exec(
+            select(ChunkArtifact).where(ChunkArtifact.cache_key.in_(list(cache_keys)))  # type: ignore[attr-defined]
+        )
+        return {row.cache_key: row.payload for row in result.all()}
+
+    async def put_many(self, artifacts: Sequence[ChunkArtifact]) -> None:
+        if not artifacts:
+            return
+        # Savepoint per row rather than one transaction for the batch: a
+        # concurrent run that already wrote this exact key is the expected
+        # race (two files can share chunk text), and one loser must not
+        # discard the rest of the batch — nor poison the caller's session,
+        # which the ingest pipeline goes on using to write chunks.
+        for artifact in artifacts:
+            try:
+                async with self._session.begin_nested():
+                    self._session.add(artifact)
+            except IntegrityError:
+                logger.debug(
+                    "chunk artifact %s already cached by a concurrent run", artifact.cache_key
+                )
+        await self._session.commit()
 
 
 class PostgresFigureStore:

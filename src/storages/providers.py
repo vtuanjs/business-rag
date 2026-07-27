@@ -49,6 +49,7 @@ from storages.interface import (
 from storages.postgres import (
     PostgresChatFeedbackStore,
     PostgresChatThreadStore,
+    PostgresChunkArtifactStore,
     PostgresChunkStore,
     PostgresDailyStatStore,
     PostgresDocumentFileStore,
@@ -450,6 +451,7 @@ async def get_ingestion_stores() -> AsyncIterator[IngestionStores]:
             document_store=PostgresDocumentStore(session),
             document_file_store=PostgresDocumentFileStore(session),
             chunk_store=PostgresChunkStore(session),
+            chunk_artifact_store=PostgresChunkArtifactStore(session),
             figure_store=PostgresFigureStore(session),
             entity_store=PostgresEntityStore(session),
             ingestion_job_store=PostgresIngestionJobStore(session),

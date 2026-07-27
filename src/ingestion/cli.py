@@ -11,6 +11,7 @@ from ingestion.jobs import create_and_run_tracked_sync
 from storages.postgres.models import IngestionJobState
 from storages.postgres.session import new_session_factory
 from storages.postgres.store import (
+    PostgresChunkArtifactStore,
     PostgresChunkStore,
     PostgresDocumentFileStore,
     PostgresDocumentStore,
@@ -44,6 +45,7 @@ async def _main(path: str, *, title: str | None, collection_id: str | None) -> i
             entity_store=PostgresEntityStore(session),
             object_store=object_store,
             ingestion_job_store=PostgresIngestionJobStore(session),
+            chunk_artifact_store=PostgresChunkArtifactStore(session),
         )
     job = jobs[0]
     if job.state == IngestionJobState.DONE:

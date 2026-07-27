@@ -353,6 +353,18 @@ class RagSettings(BaseSettings):
     doc_expansion_enabled: bool = True
     doc_expansion_max_questions: int = 5
 
+    # Content-addressed reuse of ingestion's per-chunk/per-figure LLM output
+    # (`chunk_artifacts`, ADR 0023): with it on, re-ingesting a corrected
+    # document only pays for the chunks whose text actually changed instead of
+    # re-running enrich + expand + entities (+ figure captions) over the whole
+    # file. On by default — the file-level `content_hash` alone makes a
+    # one-paragraph correction cost the same as a fresh upload. Turn it off to
+    # force every pass to re-derive: the only reasons to are A/B'ing a prompt
+    # or model change whose effect the cache would otherwise mask on already-
+    # ingested text, or reproducing a bug in a pass. Env:
+    # INGESTION_ARTIFACT_CACHE_ENABLED.
+    ingestion_artifact_cache_enabled: bool = True
+
     # Per-channel candidate caps for `search_documents` (tools.documents.search).
     # `retrieval_dense_limit`/`retrieval_sparse_limit` bound how many rows each
     # dense (incl. every expansion query) and sparse search returns before RRF

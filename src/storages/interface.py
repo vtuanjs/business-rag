@@ -21,6 +21,7 @@ from storages.postgres.models import (
     ChatMessageFeedback,
     ChatThreadOwner,
     Chunk,
+    ChunkArtifact,
     ChunkEntity,
     DailyStat,
     Document,
@@ -712,6 +713,27 @@ class ChunkStore(Protocol):
         ...
 
 
+class ChunkArtifactStore(Protocol):
+    """Contract for `chunk_artifacts` — the content-addressed cache of
+    ingestion's per-chunk/per-figure LLM output (ADR 0023). Batch-shaped on
+    purpose: a pass looks up every chunk's key in one round-trip before
+    deciding which chunks still need a model call, then writes back the
+    misses it filled in one more. Per-key calls would put N queries on the
+    critical path of a pipeline whose whole point here is to get cheaper."""
+
+    async def get_many(self, cache_keys: Sequence[str]) -> dict[str, dict]:
+        """Maps each *found* key to its payload; missing keys are simply
+        absent, so the caller's miss set is `keys - result.keys()`."""
+        ...
+
+    async def put_many(self, artifacts: Sequence[ChunkArtifact]) -> None:
+        """Inserts freshly computed artifacts, ignoring any whose `cache_key`
+        a concurrent run already wrote — two files ingesting in parallel can
+        contain the same chunk text, and losing that race is a cache hit next
+        time, not an error worth failing an ingest over."""
+        ...
+
+
 class FigureStore(Protocol):
     """Contract for `figures` — cropped+captioned images extracted from a
     source document (`ingestion.figures`), linked onto their nearest chunk
@@ -1387,7 +1409,7 @@ class DriftReportStore(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class IngestionStores:
-    """The six stores one ingestion run needs, bundled because they must share
+    """The stores one ingestion run needs, bundled because they must share
     a single session: the pipeline writes chunks/figures/entities and then
     rolls the container `Document.status` up from its files, so splitting them
     across sessions would let a status recompute read a sibling file's
@@ -1401,3 +1423,4 @@ class IngestionStores:
     figure_store: FigureStore
     entity_store: EntityStore
     ingestion_job_store: IngestionJobStore
+    chunk_artifact_store: ChunkArtifactStore

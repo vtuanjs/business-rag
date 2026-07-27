@@ -1,14 +1,26 @@
-"""The core per-file sync loop: sha256 `content_hash` (computed over
-`parsed.markdown()` plus the file's `valid_from` as-of date, not raw bytes)
-→ unchanged hash = skip entirely (zero
-embed calls); changed = update the `document_files` row + replace that file's
-child `chunks`/`figures`/`entities` via the `replace_for_document_file`
-methods (scoped to one file, so a sibling file in the same `Document`
-container is never touched), then roll the container `Document.status` up from
-its files. Deliberately diverges from the tool/example catalog's best-effort
-embedding: any embedding failure marks the file `FAILED` and re-raises — a
-systemic embedding failure must abort loudly, not persist a null vector and
-silently degrade retrieval quality for the whole file."""
+"""The core per-file sync loop, with change detection at two granularities.
+
+**File level:** a sha256 `content_hash` (over `parsed.markdown()` plus the
+file's `valid_from` as-of date, not raw bytes) — unchanged hash = skip
+entirely (zero embed calls); changed = update the `document_files` row +
+replace that file's child `chunks`/`figures`/`entities` via the
+`replace_for_document_file` methods (scoped to one file, so a sibling file in
+the same `Document` container is never touched), then roll the container
+`Document.status` up from its files.
+
+**Chunk level:** that hash is all-or-nothing, so on its own it makes a
+one-paragraph correction cost exactly as much as a fresh upload — every chunk
+re-enriched, re-expanded, re-extracted. The `chunk_artifact_store` threaded
+into the passes below is the finer answer (ADR 0023): each pass's output is
+content-addressed, so only genuinely-changed chunks pay for a model call.
+Chunk *rows* are still rewritten wholesale (boundaries can shift anywhere in
+a file, and `tsv` is a generated column — see ADR 0019); it's the expensive
+derivation, not the persistence, that's made incremental.
+
+Deliberately diverges from the tool/example catalog's best-effort embedding:
+any embedding failure marks the file `FAILED` and re-raises — a systemic
+embedding failure must abort loudly, not persist a null vector and silently
+degrade retrieval quality for the whole file."""
 
 import hashlib
 import logging
@@ -34,6 +46,7 @@ from ingestion.status import aggregate_document_status
 from observability.otel import observe
 from settings import RagSettings, get_settings
 from storages.interface import (
+    ChunkArtifactStore,
     ChunkStore,
     DocumentFileStore,
     DocumentStore,
@@ -145,6 +158,7 @@ async def sync_document_file(
     figure_store: FigureStore,
     entity_store: EntityStore,
     object_store: ObjectStore,
+    chunk_artifact_store: ChunkArtifactStore | None = None,
     gateway: AIGateway | None = None,
     parse_path: str | None = None,
     parse: Callable[[str], ParsedDocument] = parse_document,
@@ -191,12 +205,17 @@ async def sync_document_file(
 
     try:
         settings = get_settings()
+        # Chunk-level reuse of the LLM passes below (ADR 0023): the file-level
+        # `content_hash` above only answers "did anything change", so without
+        # this a one-paragraph correction re-derives every chunk in the file.
+        artifact_store = chunk_artifact_store if settings.ingestion_artifact_cache_enabled else None
         records = chunk(parsed)
         records = await enrich(
             records,
             document_title=title or source_uri,
             valid_from=document_file.valid_from,
             gateway=gateway,
+            artifact_store=artifact_store,
         )
         # Doc2Query expansion (best-effort, gated) — folds predicted questions +
         # synonyms into each chunk's `expansion`, picked up by `_embed_chunks`
@@ -207,6 +226,7 @@ async def sync_document_file(
                 records,
                 document_title=title or source_uri,
                 gateway=gateway,
+                artifact_store=artifact_store,
             )
         figures = await process_figures(
             parsed,
@@ -215,9 +235,13 @@ async def sync_document_file(
             document_file_id=document_file.id,
             object_store=object_store,
             gateway=gateway,
+            artifact_store=artifact_store,
         )
         entity_records, relation_records = await process_entities(
-            records, document_title=title or source_uri, gateway=gateway
+            records,
+            document_title=title or source_uri,
+            gateway=gateway,
+            artifact_store=artifact_store,
         )
         # Admin-curated naming corrections (`/admin/entity-aliases`) take
         # priority over the algorithmic fuzzy-merge inside `process_entities`

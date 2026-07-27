@@ -125,6 +125,7 @@ async def _ingest_file(input: IngestFileInput) -> None:
                 entity_store=stores.entity_store,
                 object_store=object_store,
                 ingestion_job_store=stores.ingestion_job_store,
+                chunk_artifact_store=stores.chunk_artifact_store,
                 parse_path=tmp.name,
                 job=job,
             )

@@ -21,13 +21,21 @@ from pydantic import BaseModel, Field
 
 from ai_gateway import AIGateway
 from ai_gateway.embeddings import embed_text
+from ingestion.artifacts import ArtifactCache
 from ingestion.chunk import ChunkRecord
 from modules.base import BaseModule, ModuleConfig
 from observability.otel import observe
 from pkg.utils import uuid7
 from prompts.loader import load_prompt
 from settings import RagSettings, get_settings
-from storages.postgres.models import ChunkEntity, Entity, EntityRelation, SpanKind
+from storages.interface import ChunkArtifactStore
+from storages.postgres.models import (
+    ChunkArtifactKind,
+    ChunkEntity,
+    Entity,
+    EntityRelation,
+    SpanKind,
+)
 from task_type import TaskType
 
 DEFAULT_ENTITY_EXTRACTION_PROMPT = load_prompt("entity_extraction").prompt
@@ -150,6 +158,7 @@ async def extract_entities(
     document_title: str,
     gateway: AIGateway | None = None,
     concurrency: int = _DEFAULT_CONCURRENCY,
+    artifact_store: ChunkArtifactStore | None = None,
 ) -> tuple[list[EntityRecord], list[RelationRecord]]:
     """Runs one extraction call per chunk, best-effort (a per-chunk failure
     contributes nothing but never aborts the document, same as
@@ -157,7 +166,13 @@ async def extract_entities(
     Relations reference entities by `(name, type)` — resolved into ids by
     `build_entity_rows` after all chunks have been extracted. Each entity
     records the ordinals of the chunks it came from, so `build_entity_rows`
-    can later link it (`ChunkEntity`) to those chunks for graph retrieval."""
+    can later link it (`ChunkEntity`) to those chunks for graph retrieval.
+
+    What's cached (ADR 0023) is each chunk's *raw* extraction output, before
+    any merging — the per-chunk call is the only pure function here. The
+    dedup, fuzzy-merge, and admin-alias passes below all run over the whole
+    document and stay in play on every ingest, so a cache hit never freezes a
+    naming decision that later corpus-wide evidence would have changed."""
     settings = get_settings()
     module = _EntityExtractionModule(
         ModuleConfig(
@@ -168,17 +183,31 @@ async def extract_entities(
         gateway=gateway,
     )
     semaphore = asyncio.Semaphore(concurrency)
+    cache = ArtifactCache(
+        artifact_store,
+        kind=ChunkArtifactKind.ENTITIES,
+        prompt=DEFAULT_ENTITY_EXTRACTION_PROMPT,
+        salt=document_title,
+    )
+    keys = [cache.key(c.text) for c in chunks]
+    cached = await cache.load(keys)
 
-    async def _one(chunk: ChunkRecord) -> _EntityExtractionOutput | None:
+    async def _one(chunk: ChunkRecord, key: str) -> _EntityExtractionOutput | None:
+        hit = cached.get(key)
+        if hit is not None:
+            return _EntityExtractionOutput.model_validate(hit)
         async with semaphore:
             try:
-                return await module.run(
+                result = await module.run(
                     _EntityExtractionInput(document_title=document_title, chunk_text=chunk.text)
                 )
             except Exception:  # noqa: BLE001 — best-effort, this chunk contributes nothing
                 return None
+        cache.stage(key, result.model_dump())
+        return result
 
-    results = await asyncio.gather(*(_one(c) for c in chunks))
+    results = await asyncio.gather(*(_one(c, k) for c, k in zip(chunks, keys)))
+    await cache.flush()
 
     # Merge per-chunk extractions into one record per (name, type), unioning
     # the chunk ordinals each occurrence came from.
